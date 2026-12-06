@@ -55,6 +55,7 @@ struct LumixDiscoveredCamera: Identifiable, Equatable {
     let isPairingMode: Bool
     let hasLumixService: Bool
     let hasPanasonicManufacturerData: Bool
+    let addressToken: String?
     let manufacturerDataHex: String?
     let lastSeen: Date
 }
@@ -100,6 +101,7 @@ protocol LumixBLEManagerDelegate: AnyObject {
         _ manager: LumixBLEManager,
         didUpdateDiscoveredCameras cameras: [LumixDiscoveredCamera]
     )
+    func bleManager(_ manager: LumixBLEManager, didResolvePeripheralID id: UUID)
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
     func bleManager(
         _ manager: LumixBLEManager,
@@ -147,9 +149,14 @@ final class LumixBLEManager: NSObject, ObservableObject {
     private var discoveredByID: [UUID: LumixDiscoveredCamera] = [:]
     private var loggedDiscoveryIDs: Set<UUID> = []
     private var wantsScan = false
+    private var isConnectAssistScan = false
+    private var connectAssistWorkItem: DispatchWorkItem?
+    private var connectAssistStopWorkItem: DispatchWorkItem?
+    private var connectAssistLoggedIDs: Set<UUID> = []
     private var primaryService: CBService?
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
     private var targetPeripheralID: UUID?
+    private var targetAddressToken: String?
     private var clientUUID: UUID?
 
     private var pendingRequests: [GATTRequest] = []
@@ -164,10 +171,12 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
     func start(
         targetPeripheralID: UUID?,
+        targetAddressToken: String? = nil,
         clientUUID: UUID,
         shouldRestoreCentral: Bool = false
     ) {
         self.targetPeripheralID = targetPeripheralID
+        self.targetAddressToken = targetAddressToken
         self.clientUUID = clientUUID
 
         if targetPeripheralID == nil {
@@ -181,7 +190,11 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
     }
 
-    func updateTarget(peripheralID: UUID?, clientUUID: UUID) {
+    func updateTarget(
+        peripheralID: UUID?,
+        addressToken: String? = nil,
+        clientUUID: UUID
+    ) {
         stopScanning()
         let targetChanged = targetPeripheralID != peripheralID
         if targetChanged {
@@ -192,6 +205,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
         self.clientUUID = clientUUID
         targetPeripheralID = peripheralID
+        targetAddressToken = addressToken
 
         guard let peripheralID else {
             clearTarget()
@@ -212,8 +226,10 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     func clearTarget() {
+        stopConnectAssist()
         stopScanning()
         targetPeripheralID = nil
+        targetAddressToken = nil
         cameraIdentity = LumixCameraIdentity()
         cancelReconnect()
         isFailingConnection = false
@@ -248,6 +264,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     func startScanning() {
+        stopConnectAssist()
         ensureCentral()
         discoveredPeripherals.removeAll()
         discoveredByID.removeAll()
@@ -289,6 +306,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         cameraIdentity = LumixCameraIdentity()
         self.clientUUID = clientUUID
         targetPeripheralID = id
+        targetAddressToken = discovered?.addressToken
         ensureCentral()
 
         if let currentPeripheral = peripheral,
@@ -403,14 +421,21 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         guard let retrieved else {
             setConnectionState(.waitingForCamera)
-            log("尚未从系统配件库取回相机，稍后重试。")
-            scheduleReconnect(after: 5)
+            log("尚未从系统缓存取回相机，启动广播探测。")
+            if targetAddressToken != nil {
+                scheduleConnectAssist(delay: 0)
+            } else {
+                scheduleReconnect(after: 5)
+            }
             return
         }
 
         peripheral = retrieved
         retrieved.delegate = self
-        log("已取回相机外设（state=\(retrieved.state.rawValue)）。")
+        let shortID = String(retrieved.identifier.uuidString.prefix(8))
+        log(
+            "已取回相机外设（name=\(retrieved.name ?? "无"), id=\(shortID), state=\(retrieved.state.rawValue)）。"
+        )
         usePeripheral(retrieved, central: central)
     }
 
@@ -432,6 +457,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             setConnectionState(.waitingForCamera)
             log("已发起 BLE 连接请求。")
             central.connect(peripheral, options: nil)
+            scheduleConnectAssist()
         @unknown default:
             setConnectionState(.waitingForCamera)
             scheduleReconnect(after: 2)
@@ -451,6 +477,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
 
         peripheral.delegate = self
+        stopConnectAssist()
         isFailingConnection = false
         nextReconnectDelay = 0
         resetPeripheralSession()
@@ -495,6 +522,64 @@ final class LumixBLEManager: NSObject, ObservableObject {
     private func cancelReconnect() {
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+    }
+
+    private func scheduleConnectAssist(delay: TimeInterval = 2) {
+        stopConnectAssist()
+        guard targetPeripheralID != nil, !wantsScan else {
+            return
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else {
+                return
+            }
+            self.connectAssistWorkItem = nil
+            guard let central = self.central,
+                  central.state == .poweredOn,
+                  let targetID = self.targetPeripheralID,
+                  !self.isConnected,
+                  !self.wantsScan else {
+                return
+            }
+
+            let stateRaw = self.peripheral?.state.rawValue ?? -1
+            self.log("未立即建立连接（state=\(stateRaw)），启动 6 秒广播探测。")
+            self.isConnectAssistScan = true
+            self.connectAssistLoggedIDs.removeAll()
+            central.scanForPeripherals(
+                withServices: [LumixBLEUUIDs.advertisingService],
+                options: nil
+            )
+
+            let stopItem = DispatchWorkItem { [weak self] in
+                guard let self, self.isConnectAssistScan else {
+                    return
+                }
+                let seen = self.connectAssistLoggedIDs.count
+                self.stopConnectAssist()
+                self.log(
+                    "辅助扫描结束（共探测到 \(seen) 个外设，目标 \(String(targetID.uuidString.prefix(8)))）。"
+                )
+            }
+            self.connectAssistStopWorkItem = stopItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: stopItem)
+        }
+        connectAssistWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func stopConnectAssist() {
+        connectAssistWorkItem?.cancel()
+        connectAssistWorkItem = nil
+        connectAssistStopWorkItem?.cancel()
+        connectAssistStopWorkItem = nil
+        if isConnectAssistScan {
+            isConnectAssistScan = false
+            if !wantsScan, let central, central.state == .poweredOn, central.isScanning {
+                central.stopScan()
+            }
+        }
     }
 
     private func failConnection(_ error: Error) {
@@ -851,6 +936,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             }
 
         case .poweredOff, .resetting, .unauthorized, .unsupported:
+            stopConnectAssist()
             stopScanning()
             cancelReconnect()
             isFailingConnection = false
@@ -889,6 +975,16 @@ final class LumixBLEManager: NSObject, ObservableObject {
         advertisementData: [String: Any],
         rssi: NSNumber
     ) {
+        if isConnectAssistScan {
+            handleConnectAssistDiscover(
+                central,
+                peripheral: peripheral,
+                advertisementData: advertisementData,
+                rssi: rssi
+            )
+            return
+        }
+
         guard wantsScan else {
             return
         }
@@ -900,21 +996,10 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         let manufacturerData =
             advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        let hasPanasonicManufacturerData: Bool
-        let isPairingMode: Bool
-        if let manufacturerData, manufacturerData.count >= 2 {
-            let base = manufacturerData.startIndex
-            let companyID =
-                UInt16(manufacturerData[base]) |
-                (UInt16(manufacturerData[base + 1]) << 8)
-            hasPanasonicManufacturerData =
-                companyID == LumixBLEConstants.panasonicCompanyIdentifier
-            let payload = manufacturerData.dropFirst(2)
-            isPairingMode = hasPanasonicManufacturerData && payload.contains(0x03)
-        } else {
-            hasPanasonicManufacturerData = false
-            isPairingMode = false
-        }
+        let panasonicInfo = Self.parsePanasonicManufacturerData(manufacturerData)
+        let hasPanasonicManufacturerData = panasonicInfo.isPanasonic
+        let isPairingMode = panasonicInfo.isPairingMode
+        let addressToken = panasonicInfo.addressToken
 
         let rawLocalName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let rawName = rawLocalName ?? peripheral.name
@@ -939,6 +1024,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             isPairingMode: isPairingMode,
             hasLumixService: hasLumixService,
             hasPanasonicManufacturerData: hasPanasonicManufacturerData,
+            addressToken: addressToken,
             manufacturerDataHex: manufacturerData?.lumixHexString,
             lastSeen: Date()
         )
@@ -954,6 +1040,82 @@ final class LumixBLEManager: NSObject, ObservableObject {
                 "发现相机 \(item.name) · RSSI \(rssiValue) dBm · 配对态=\(isPairingMode) · 服务=[\(serviceList)] · 厂商=[\(mfgSummary)]"
             )
         }
+    }
+
+    private func handleConnectAssistDiscover(
+        _ central: CBCentralManager,
+        peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi: NSNumber
+    ) {
+        let serviceUUIDs =
+            (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []) +
+            (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+        let manufacturerData =
+            advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let panasonicInfo = Self.parsePanasonicManufacturerData(manufacturerData)
+        let connectable =
+            (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
+        let rawName =
+            (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
+        let cleanName = Self.cleanAdvertisedName(rawName) ?? rawName ?? "无"
+        let shortID = String(peripheral.identifier.uuidString.prefix(8))
+
+        if connectAssistLoggedIDs.insert(peripheral.identifier).inserted {
+            let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ",")
+            let mfgSummary = manufacturerData?.lumixHexString ?? "无"
+            log(
+                "探测到外设 id=\(shortID) name=\(cleanName) connectable=\(connectable.map(String.init) ?? "nil") RSSI=\(rssi.intValue) services=[\(serviceList)] mfg=[\(mfgSummary)]"
+            )
+        }
+
+        let matchedByID = peripheral.identifier == targetPeripheralID
+        let matchedByToken =
+            targetAddressToken != nil &&
+            panasonicInfo.addressToken == targetAddressToken
+        guard matchedByID || matchedByToken else {
+            return
+        }
+
+        stopConnectAssist()
+        if !matchedByID {
+            targetPeripheralID = peripheral.identifier
+            delegate?.bleManager(self, didResolvePeripheralID: peripheral.identifier)
+            log("通过松下地址标识匹配到相机新随机地址，更新外设 ID。")
+        }
+        self.peripheral = peripheral
+        peripheral.delegate = self
+        if peripheral.state == .connected {
+            beginConnection(with: peripheral)
+        } else {
+            log("探测命中目标相机，发起 BLE 连接请求。")
+            central.cancelPeripheralConnection(peripheral)
+            central.connect(peripheral, options: nil)
+        }
+    }
+
+    private static func parsePanasonicManufacturerData(
+        _ data: Data?
+    ) -> (isPanasonic: Bool, isPairingMode: Bool, addressToken: String?) {
+        guard let data, data.count >= 2 else {
+            return (false, false, nil)
+        }
+        let base = data.startIndex
+        let companyID = UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
+        guard companyID == LumixBLEConstants.panasonicCompanyIdentifier else {
+            return (false, false, nil)
+        }
+
+        let payload = data.dropFirst(2)
+        let isPairingMode = payload.contains(0x03)
+        let token: String?
+        if payload.count == 6 {
+            let suffix = Data(payload.dropFirst(2))
+            token = suffix.lumixHexString
+        } else {
+            token = nil
+        }
+        return (true, isPairingMode, token)
     }
 
     private func publishDiscoveredCameras() {

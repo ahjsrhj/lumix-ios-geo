@@ -50,8 +50,8 @@ xcodebuild test \
 工作流位于 `.github/workflows/build-ipa.yml`，触发方式：
 
 ```sh
-git tag v0.3.3
-git push origin v0.3.3
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 构建任务会：

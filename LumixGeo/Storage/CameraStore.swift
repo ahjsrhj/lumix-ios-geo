@@ -22,6 +22,7 @@ struct PairedCamera: Codable, Equatable {
     var model: String?
     var serialNumber: String?
     var firmwareVersion: String?
+    var addressToken: String?
     let pairedAt: Date
     var pairingMethod: CameraPairingMethod
 
@@ -31,6 +32,7 @@ struct PairedCamera: Codable, Equatable {
         model: String?,
         serialNumber: String?,
         firmwareVersion: String?,
+        addressToken: String? = nil,
         pairedAt: Date,
         pairingMethod: CameraPairingMethod = .coreBluetooth
     ) {
@@ -39,6 +41,7 @@ struct PairedCamera: Codable, Equatable {
         self.model = model
         self.serialNumber = serialNumber
         self.firmwareVersion = firmwareVersion
+        self.addressToken = addressToken
         self.pairedAt = pairedAt
         self.pairingMethod = pairingMethod
     }
@@ -49,6 +52,7 @@ struct PairedCamera: Codable, Equatable {
         case model
         case serialNumber
         case firmwareVersion
+        case addressToken
         case pairedAt
         case pairingMethod
     }
@@ -63,11 +67,12 @@ struct PairedCamera: Codable, Equatable {
             String.self,
             forKey: .firmwareVersion
         )
+        addressToken = try container.decodeIfPresent(String.self, forKey: .addressToken)
         pairedAt = try container.decode(Date.self, forKey: .pairedAt)
         pairingMethod = try container.decodeIfPresent(
             CameraPairingMethod.self,
             forKey: .pairingMethod
-        ) ?? .accessorySetupKit
+        ) ?? .coreBluetooth
     }
 }
 
@@ -209,10 +214,14 @@ final class CameraStore: ObservableObject {
     func bindCamera(
         id: UUID,
         name: String,
+        addressToken: String? = nil,
         pairingMethod: CameraPairingMethod = .coreBluetooth
     ) {
         if var existing = camera, existing.id == id {
             existing.name = name
+            if let addressToken, !addressToken.isEmpty {
+                existing.addressToken = addressToken
+            }
             existing.pairingMethod = pairingMethod
             camera = existing
         } else {
@@ -222,10 +231,28 @@ final class CameraStore: ObservableObject {
                 model: nil,
                 serialNumber: nil,
                 firmwareVersion: nil,
+                addressToken: addressToken,
                 pairedAt: Date(),
                 pairingMethod: pairingMethod
             )
         }
+        persist(camera, key: Keys.camera)
+    }
+
+    func updatePeripheralID(_ newID: UUID) {
+        guard let existing = camera, existing.id != newID else {
+            return
+        }
+        camera = PairedCamera(
+            id: newID,
+            name: existing.name,
+            model: existing.model,
+            serialNumber: existing.serialNumber,
+            firmwareVersion: existing.firmwareVersion,
+            addressToken: existing.addressToken,
+            pairedAt: existing.pairedAt,
+            pairingMethod: existing.pairingMethod
+        )
         persist(camera, key: Keys.camera)
     }
 

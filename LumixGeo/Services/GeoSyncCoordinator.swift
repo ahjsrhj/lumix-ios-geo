@@ -154,10 +154,10 @@ final class GeoSyncCoordinator: ObservableObject {
             category: "生命周期"
         )
 
-        pairingService.activate()
         locationAuthorization = locationService.authorizationStatus
         bleManager.start(
             targetPeripheralID: pairedCamera?.id,
+            targetAddressToken: pairedCamera?.addressToken,
             clientUUID: cameraStore.clientUUID,
             shouldRestoreCentral: restoringBluetooth
         )
@@ -198,6 +198,7 @@ final class GeoSyncCoordinator: ObservableObject {
         cameraStore.bindCamera(
             id: camera.id,
             name: camera.name,
+            addressToken: camera.addressToken,
             pairingMethod: .coreBluetooth
         )
         pairedCamera = cameraStore.camera
@@ -214,7 +215,7 @@ final class GeoSyncCoordinator: ObservableObject {
             clientUUID: cameraStore.clientUUID
         )
         eventLog.log(
-            "已通过蓝牙直连绑定相机 \(camera.name)。",
+            "已通过蓝牙绑定相机 \(camera.name)。",
             category: "配对"
         )
 
@@ -228,43 +229,8 @@ final class GeoSyncCoordinator: ObservableObject {
             return
         }
 
-        guard camera.pairingMethod == .accessorySetupKit else {
-            clearBoundCamera()
-            eventLog.log("已解除蓝牙相机 \(camera.name) 绑定。", category: "配对")
-            return
-        }
-
-        eventLog.log("正在解除 \(camera.name) 的系统配件绑定。", category: "配对")
-        isRemovingCamera = true
         clearBoundCamera()
-
-        pairingService.removeAccessory(id: camera.id) { [weak self] result in
-            guard let self else {
-                return
-            }
-            self.isRemovingCamera = false
-            if case .failure(let error) = result {
-                if case AccessoryPairingError.notFound = error {
-                    self.eventLog.log(
-                        "系统配件库中已无该相机，本地绑定已清除。",
-                        category: "配对"
-                    )
-                    return
-                }
-                self.cameraStore.restoreCamera(camera)
-                self.pairedCamera = self.cameraStore.camera
-                self.bleManager.updateTarget(
-                    peripheralID: camera.id,
-                    clientUUID: self.cameraStore.clientUUID
-                )
-                self.gpsState = self.idleGPSState
-                self.eventLog.log(
-                    "系统配件移除未完成，已恢复本地绑定：\(error.localizedDescription)",
-                    level: .warning,
-                    category: "配对"
-                )
-            }
-        }
+        eventLog.log("已解除相机 \(camera.name) 绑定。", category: "配对")
     }
 
     func setSyncEnabled(_ enabled: Bool) {
@@ -345,7 +311,7 @@ final class GeoSyncCoordinator: ObservableObject {
 
     func reconnectNow() {
         guard pairedCamera != nil else {
-            showPairingPicker()
+            startBluetoothScan()
             return
         }
         bleManager.reconnectNow()
@@ -967,6 +933,11 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
         didUpdateDiscoveredCameras cameras: [LumixDiscoveredCamera]
     ) {
         discoveredCameras = cameras
+    }
+
+    func bleManager(_ manager: LumixBLEManager, didResolvePeripheralID id: UUID) {
+        cameraStore.updatePeripheralID(id)
+        pairedCamera = cameraStore.camera
     }
 
     func bleManager(
