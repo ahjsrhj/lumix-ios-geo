@@ -3,7 +3,7 @@
     "app": "LUMIX Lab",
     "version": "3.1.0",
     "package": "com.panasonic.jp.lumixlab",
-    "evidence": "static-jadx-decompile"
+    "evidence": "static-jadx-decompile+dc-s9-fw2.01-verified"
   },
   "ble": {
     "advertisingServiceUUID": "054ac620-3214-11e6-ac0d-0002a5d5c51b",
@@ -37,11 +37,15 @@
       },
       "ACTION_MODE_RESULT": {
         "uuid": "6c875728-7636-425e-818a-f1d93a39e075",
-        "ops": ["notify"]
+        "ops": ["notify"],
+        "notes": "DC-S9 FW 2.01 omits standard CCCD (0x2902); ignore 'attribute could not be found' on setNotifyValue"
       },
       "GPS_INFORMATION": {
         "uuid": "565b4253-8bac-46ae-8c5d-ec6f94fc8714",
-        "ops": ["writeWithoutResponse"],
+        "ops": ["write"],
+        "androidWriteType": "WRITE_TYPE_NO_RESPONSE",
+        "iosVerifiedProperties": ["write"],
+        "notes": "DC-S9 FW 2.01 only advertises GATT Write (no WriteWithoutResponse); iOS CoreBluetooth must use .withResponse (~60ms ACK) or packets are silently dropped",
         "payloadBytes": 16,
         "layout": [
           { "offset": 0, "size": 4, "type": "int32_le", "field": "gpsEpochSeconds", "formula": "unixSeconds - 315964800" },
@@ -55,6 +59,7 @@
       "GPS_ACTION_NOTIFICATION": {
         "uuid": "437e6512-321a-4a94-9281-fab1bff49a91",
         "ops": ["notify"],
+        "notes": "DC-S9 FW 2.01 omits CCCD (0x2902) yet still pushes 0x01 automatically right after FRIENDLY_NAME handshake",
         "values": {
           "0x01": "GPS_ON",
           "0x02": "GPS_OFF",
@@ -63,7 +68,10 @@
       },
       "GPS_ACTION_START_CMD": {
         "uuid": "c289b6a4-b9ee-49ab-ab06-7099bb5edaa8",
-        "ops": ["writeWithoutResponse"],
+        "ops": ["write"],
+        "androidWriteType": "WRITE_TYPE_NO_RESPONSE",
+        "iosVerifiedProperties": ["write"],
+        "notes": "DC-S9 FW 2.01 only advertises GATT Write; iOS CoreBluetooth must select writeType from characteristic.properties (prefer .withResponse)",
         "values": {
           "0x01": "START_GPS",
           "0x02": "STOP_GPS"
@@ -72,11 +80,13 @@
       "TIME_INFORMATION": {
         "uuid": "39a02c41-c6e3-4b73-a3ea-537f23f0085a",
         "ops": ["write"],
+        "iosVerifiedProperties": ["write"],
         "payloadBytes": 10
       },
       "TIME_ACTION_NOTIFICATION": {
         "uuid": "289270d6-c07d-46de-bf70-70f5120234d1",
-        "ops": ["notify"]
+        "ops": ["notify"],
+        "notes": "DC-S9 FW 2.01 omits standard CCCD (0x2902)"
       },
       "CAMERA_MODEL_NAME": {
         "uuid": "c623f9bd-beae-443b-b5e6-af4652b81343",

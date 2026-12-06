@@ -714,6 +714,9 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
     }
 
+    /// 根据相机实际声明的 GATT 属性选择写入方式，切勿按 Android 反编译硬编码 `.withoutResponse`：
+    /// DC-S9（FW 2.01）实测 `GPS_INFORMATION` / `GPS_ACTION_START_CMD` / `TIME_INFORMATION` 仅声明 `.write`（无 `.writeWithoutResponse`），
+    /// iOS CoreBluetooth 对仅 `.write` 的特征传 `.withoutResponse` 会静默丢包，而 `.withResponse` 约 60 ms 即可收到相机确认。
     private func preferredWriteType(
         for characteristic: CBCharacteristic,
         preferWithResponse: Bool
@@ -1125,14 +1128,6 @@ final class LumixBLEManager: NSObject, ObservableObject {
         let cleanName = Self.cleanAdvertisedName(rawName) ?? rawName ?? "无"
         let shortID = String(peripheral.identifier.uuidString.prefix(8))
 
-        if standbyLoggedIDs.insert(peripheral.identifier).inserted {
-            let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ",")
-            let mfgSummary = manufacturerData?.lumixHexString ?? "无"
-            log(
-                "后台监听发现相机 id=\(shortID) name=\(cleanName) connectable=\(connectable.map(String.init) ?? "nil") RSSI=\(rssi.intValue) services=[\(serviceList)] mfg=[\(mfgSummary)]"
-            )
-        }
-
         let matchedByID = peripheral.identifier == targetPeripheralID
         let matchedByToken =
             targetAddressToken != nil &&
@@ -1141,6 +1136,20 @@ final class LumixBLEManager: NSObject, ObservableObject {
             targetAddressToken == nil &&
             serviceUUIDs.contains(LumixBLEUUIDs.advertisingService) &&
             panasonicInfo.isPanasonic
+        let isLumixAdvertisement =
+            matchedByID ||
+            matchedByToken ||
+            matchedByUnboundASK ||
+            serviceUUIDs.contains(LumixBLEUUIDs.advertisingService) ||
+            panasonicInfo.isPanasonic
+        if isLumixAdvertisement, standbyLoggedIDs.insert(peripheral.identifier).inserted {
+            let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ",")
+            let mfgSummary = manufacturerData?.lumixHexString ?? "无"
+            log(
+                "后台监听发现相机 id=\(shortID) name=\(cleanName) connectable=\(connectable.map(String.init) ?? "nil") RSSI=\(rssi.intValue) services=[\(serviceList)] mfg=[\(mfgSummary)]"
+            )
+        }
+
         guard matchedByID || matchedByToken || matchedByUnboundASK else {
             return
         }

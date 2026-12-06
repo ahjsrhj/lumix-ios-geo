@@ -1,13 +1,13 @@
 # lumix-ios-geo 实施计划（`plan.md`）
 
-> **实施状态（2026-12-06）**：Phase 0–2 源码已落地，协议单元测试与静态工程校验通过。当前开发环境为 Linux、无 Xcode，因此尚未完成 iOS 编译和 S9 真机验收。下文中 `[x]` 表示源码/静态验证完成，`[ ]` 表示仍需 macOS/Xcode 或 S9 实机确认。
+> **实施状态（2026-12-06）**：Phase 0–2 源码已落地并在 **iPhone + Panasonic LUMIX DC-S9（FW 2.01）** 上完成前台配对、异或握手、GPS 实时同步与实拍照片 EXIF 验证。下文中 `[x]` 表示已完成源码实现及对应阶段验证，`[ ]` 表示仍待真机长时间/后台场景确认。
 
 ## 1. 项目目标
 
 开发一款极简、省电、隐私优先的原生 iOS 应用，面向 **Panasonic LUMIX S9**（及兼容 LUMIX Lab BLE 协议的机型），实现：
 
-1. **原生配件绑定**：使用 iOS `AccessorySetupKit` 完成 S9 蓝牙绑定，纳入系统级配件管理。
-2. **无感后台自动重连**：日常无需手动打开 App；S9 电源一拨开，iPhone 通过系统底层蓝牙守护进程自动建链并后台唤醒 App。
+1. **标准 CoreBluetooth 稳定直连**：通过扫描 LUMIX 广播服务（`054AC620-...`）与松下厂商标识（`0x003A`）绑定相机，并持久化 4 字节稳定地址标识（`addressToken`）以兼容 S9 重启轮换 BLE 随机地址（RPA）。（注：已真机验证 `AccessorySetupKit` 与无 SMP Bonding 的 S9 不兼容，详见第 5 节。）
+2. **无感后台自动重连**：日常无需手动打开 App；待机期间在 `bluetoothd` 硬件层挂起连接与带 Service UUID 过滤的低功耗广播监听（`scanForPeripherals(withServices: [054AC620-...], options: nil)`），S9 电源一拨开即自动认回随机地址并建链唤醒 App。
 3. **严格按需开关 GPS（核心差异化目标）**：
    - **相机未连接 / 关机时**：完全关闭 `CLLocationManager`，**零 GPS 请求、无蓝标常驻、零定位耗电**（解决类似 LumiGeo 未连相机仍持续请求定位耗电的问题）。
    - **相机开机连上时**：仅在蓝牙已连接且相机处于定位接收态时在后台启动定位，实时将坐标写入相机，照片直出带精确 EXIF 地理信息。
@@ -27,47 +27,47 @@
 
 ```text
 [未绑定 Unpaired]
-    │ 用户点击“添加 LUMIX 相机” -> ASAccessorySession 系统弹窗完成绑定
-    │ 持久化 cameraPeripheralUUID + clientUUID(16B)
+    │ 用户点击“添加 LUMIX 相机” -> CoreBluetooth 扫描并选中 LUMIX 相机
+    │ 持久化 cameraPeripheralUUID + addressToken(4B) + clientUUID(16B)
     ▼
-[待机等待 Idle / PendingConnect]   ◀── GPS 彻底关闭 (stopUpdatingLocation)
-    │ centralManager.connect(peripheral, options: nil)  (永不超时，由 bluetoothd 托管)
-    │ App 可休眠、锁屏、甚至被系统 Jetsam 回收
+[待机等待 Idle / WaitingForCamera] ◀── GPS 彻底关闭 (stopUpdatingLocation)
+    │ centralManager.connect(peripheral, options: nil)
+    │ + scanForPeripherals(withServices: [054ac620-...], options: nil) (硬件过滤，应对 S9 RPA 轮换)
+    │ App 可休眠、锁屏、甚至被系统 Jetsam 回收（willRestoreState 恢复扫描与连接）
     │
-    │ ──► [用户打开 S9 电源] ──► iOS 后台唤醒 / 冷启 (willRestoreState -> didConnect)
+    │ ──► [用户打开 S9 电源] ──► iOS 后台唤醒 / 冷启 (didDiscover/addressToken -> didConnect)
     ▼
 [连接握手 Handshaking]
-    │ 1. discoverServices([054ac620-...]) -> discoverCharacteristics
-    │ 2. 开启 Notify (GPS_ACTION_NOTIFICATION 等)
+    │ 1. discoverServices([1fe71b85-...]) -> discoverCharacteristics (38 个特征)
+    │ 2. 开启 Notify (忽略无 CCCD 导致的属性不存在报错)
     │ 3. Read INITIAL_INFORM (4B key) -> 写加密 APP_UUID -> 写 APP_INFO -> 写加密 FRIENDLY_NAME
-    │ 4. 若相机未主动发 0x01，按策略写 GPS_ACTION_START_CMD([0x01])
+    │ 4. 相机主动推送 GPS_ACTION_NOTIFICATION = 0x01（若 1 秒未收到再兜底写 GPS_ACTION_START_CMD([0x01])）
     ▼
-[定位同步中 SyncingGPS]            ◀── 主线程启动 startUpdatingLocation()
+[定位同步中 SyncingGPS]            ◀── 主线程启动 startUpdatingLocation() + 5s/25s 心跳保活
     │ 收到 GPS_ACTION_NOTIFICATION:
     │   - 0x01: 确保 GPS 开启
     │   - 0x02: 停止 GPS（保留蓝牙连接）
     │   - 0x03: 立即补发当前/最新坐标
-    │ 每次 didUpdateLocations:
+    │ 每次 didUpdateLocations / 周期心跳:
     │   - 先校验 peripheral.state == .connected（否则强停 GPS 防泄漏）
-    │   - 编码 16 字节 LE 包写入 GPS_INFORMATION (565b4253-...)
+    │   - 编码 16 字节 LE 包按特征真实属性（S9 为 WriteWithResponse）写入 GPS_INFORMATION (565b4253-...)
     │
     │ ──► [用户关闭 S9 电源 / 蓝牙超时断连] ──► didDisconnectPeripheral
     ▼
 [断开清理 Disconnected]
-    │ 1. 立即 stopUpdatingLocation()（秒级释放 GPS，蓝标消失）
-    │ 2. 立即重新挂起 centralManager.connect(peripheral) -> 回到 [待机等待]
+    │ 1. 立即 stopUpdatingLocation() + 停止心跳（秒级释放 GPS，蓝标消失）
+    │ 2. 立即重新挂起 connect + 低功耗服务过滤监听 -> 回到 [待机等待]
 ```
 
 ### 2.2 iOS 系统能力与 `Info.plist` 配置
 
-- **最低部署目标**：iOS 18.0+（完整支持 `AccessorySetupKit`；兼容 iOS 26 后台状态恢复新规）
+- **最低部署目标**：iOS 18.0+（兼容 iOS 26 后台状态恢复）
 - **Capabilities / `Info.plist`**：
   - `UIBackgroundModes`：`bluetooth-central`、`location`
-  - `NSAccessorySetupKitSupports`：`["Bluetooth"]`
-  - `NSAccessorySetupBluetoothServices`：`["054ac620-3214-11e6-ac0d-0002a5d5c51b"]`
   - `NSLocationAlwaysAndWhenInUseUsageDescription`
   - `NSLocationWhenInUseUsageDescription`
   - `NSBluetoothAlwaysUsageDescription`
+  - *不配置 `NSAccessorySetupKitSupports`*：实测该键会接管蓝牙授权流程并使无 SMP Bonding 的 S9 无法在 CoreBluetooth 中建立连接。
 
 ---
 
@@ -113,23 +113,24 @@ lumix-ios-geo/
 - [x] 实现 `LumixHandshakeCodec` 与 `LumixGPSPacket`，编写单元测试校验：
   - `pad()` + `xorTransform()` 与 `LUMIX Lab` `C1768k2.d/e` 字节输出完全一致。
   - `GPS_INFORMATION` 16 字节小端序报文（GPS Epoch、Lat/Lon `* 1e7`、Alt、`0x41 0x00`）完全一致。
-- [x] 实现系统配件配对与 GATT 读写串行队列（逐条执行 Read/Write，避免并发丢包；扫描由 AccessorySetupKit picker 完成）。
-- [ ] **真机 S9 关键验证项**（实测记录回写到 `references/lumix-lab/ble-gps-protocol.md`）：
-  1. 首次配对是否需要相机屏幕点击确认，配对后重连是否还必须重走 `INITIAL_INFORM -> APP_UUID -> APP_INFO -> FRIENDLY_NAME` 全链。
-  2. 开启 Notify 后，S9 开机是否会自动发 `GPS_ACTION_NOTIFICATION = 0x01`，还是需要 App 主动写 `GPS_ACTION_START_CMD = [0x01]`。
-  3. 写入 `GPS_INFORMATION` 后，S9 屏幕上的 GPS 图标是否亮起；实拍照片导入手机/电脑后，检查 EXIF 的经纬度、海拔、GPS 时间戳是否准确（确认是否需要 18s 闰秒补偿）。
+- [x] 实现标准 CoreBluetooth 扫描绑定、GATT 读写串行队列与基于特征真实属性的写入选择（`preferredWriteType(for:preferWithResponse: true)`）。
+- [x] **真机 S9（FW 2.01）前台关键验证项**（已回写到 `references/lumix-lab/ble-gps-protocol.md`）：
+  1. 首次直连无需 BLE SMP 绑定，连接后发现 `1fe71b85-...` 下 38 个特征，完成 `INITIAL_INFORM -> APP_UUID -> APP_INFO -> FRIENDLY_NAME` 握手即可就绪。
+  2. Notify 特征无 CCCD（`0x2902`），但忽略 `setNotifyValue` 报错后 S9 仍会在握手完成后立刻主动发 `GPS_ACTION_NOTIFICATION = 0x01`。
+  3. S9 的 `GPS_INFORMATION` / `GPS_ACTION_START_CMD` / `TIME_INFORMATION` 真实属性仅为 `Write`（无 `WriteWithoutResponse`），以 `.withResponse` 写入约 60 ms 确认，相机 GPS 图标点亮，实拍照片 EXIF 成功写入经纬度。
+- [ ] **真机 S9 遗留细节**：核对实拍照片 EXIF `GPSTimeStamp` 是否需要 18 秒 GPS 闰秒补偿。
 
-### Phase 1：AccessorySetupKit + 无感后台重连 + 按需零耗电 GPS（P1，核心体验）
+### Phase 1：无感后台重连 + 按需零耗电 GPS（P1，核心体验）
 **目标**：跑通“平时零定位耗电 → 退后台/锁屏 → S9 开机自动连上写坐标 → S9 关机秒停定位”。
 
-- [x] 接入 `AccessorySetupKit`（`ASAccessorySession` + `ASDiscoveryDescriptor` 过滤 `054ac620-...`），替换原始扫描配对流程。
+- [x] 放弃不兼容的 `AccessorySetupKit`，改为标准 CoreBluetooth 扫描绑定 + `addressToken` 持久化（应对 S9 重启轮换随机地址）。
 - [x] 实现 CoreBluetooth 状态保存与恢复：
   - `AppDelegate` 的 `didFinishLaunchingWithOptions` 中**同步**重建 `CBCentralManager(restoreIdentifier:)`。
-  - 实现 `willRestoreState`，无缝接管被系统恢复的已连接/待连接外设与代理。
-  - 断连、蓝牙重新开启、启动就绪时统一只挂 `centralManager.connect(peripheral, options: nil)`，不做后台轮询扫描。
+  - 实现 `willRestoreState`，无缝接管被系统恢复的已连接/待连接外设及后台广播监听（`CBCentralManagerRestoredStateScanServicesKey`），并将所有 BLE 调用延迟到 `.poweredOn` 后执行。
+  - 待机期仅挂起 `centralManager.connect(peripheral, options: nil)` + 单一广播 UUID 过滤扫描（`054AC620-...`, `options: nil`），完全交给 `bluetoothd` 硬件层过滤，不唤醒 App CPU。
 - [x] 实现 `OnDemandLocationService`：
-  - 严格在主线程创建与启停 `CLLocationManager`。
-  - 仅在 `GeoSyncCoordinator` 进入 `SyncingGPS` 时调用 `startUpdatingLocation()`（高精度 `Best / 5m`，均衡 `NearestTenMeters / 15m`，写入节流最小间隔 2 秒）。
+  - 严格在主线程创建与启停 `CLLocationManager`，并用两步权限请求（`使用期间` → 自动弹 `始终允许`）降低用户配置门槛（已真机验证 2 秒完成授权）。
+  - 仅在 `GeoSyncCoordinator` 进入 `SyncingGPS` 时调用 `startUpdatingLocation()`（高精度 `Best / 5m`，均衡 `NearestTenMeters / 15m`，写入节流最小间隔 2 秒）+ 5 秒/25 秒心跳保活。
   - 连上瞬间若存在 5 分钟内且精度 `<= 100m` 的缓存坐标，先立即写入一次缓解冷启动首张照片丢定位问题。
   - `didDisconnectPeripheral` / `GPS_ACTION_NOTIFICATION == 0x02` / 异常校验失败时立即调用 `stopUpdatingLocation()`。
 - [ ] **真机后台与功耗验收**：
@@ -153,7 +154,8 @@ lumix-ios-geo/
 | **用户手动划掉 App 导致无法唤醒** | iOS 安全铁律：Force Quit 会禁用 CoreBluetooth 状态恢复 | UI 引导提示“日常切回桌面即可，不要上滑强杀”；无第三方绕过手段 |
 | **定位权限只给了“使用期间”** | 蓝牙后台唤醒时无法冷启 `startUpdatingLocation()` | 在 `PairingView` 明确分步引导授予「始终允许」，并在主界面醒目提示权限缺失 |
 | **与官方 LUMIX Lab 抢占蓝牙** | S9 同一时间仅维持一个 BLE 主控连接 | 使用前关闭官方 LUMIX Lab 后台自动连接，或单独在 S9 蓝牙菜单中管理配对设备 |
-| **首次配对需要 BLE Bonding / 相机弹窗** | 取决于 S9 固件是否强制加密链路绑定 | P0 阶段直接真机验证：确认是否需要进入 S9 的「配对新设备」界面完成系统级 BLE 绑定 |
+| **首次配对 / `AccessorySetupKit` 兼容性** | DC-S9 不支持 BLE SMP Bonding 且重启轮换 RPA，`AccessorySetupKit` 实测无法建立 GATT 连接 | 采用标准 CoreBluetooth（与官方 LUMIX Lab 一致），持久化松下厂商数据中的 4 字节 `addressToken` 以在 RPA 轮换后自动认回相机 |
+| **Android 与 iOS 写入类型差异** | Android `LUMIX Lab` 用 `setWriteType(1)`，但 S9 特征属性仅声明 `Write`（无 `WriteWithoutResponse`） | iOS 端按 `characteristic.properties` 动态选择并优先 `.withResponse`，避免 CoreBluetooth 静默丢包 |
 | **开机 1~3 秒冷定位导致首张照片缺坐标** | 待机期间 GPS 完全关闭 | 连上瞬间先发新鲜缓存坐标兜底，精确 GPS 锁定后立即覆写 |
 | **后台位置回调卡死泄漏耗电** | 极端断连异常或状态机错乱 | 在 `didDisconnect`、`centralManagerDidUpdateState != .poweredOn`、`didUpdateLocations` 三处同时设置强制停 GPS 护栏 |
 
@@ -187,11 +189,17 @@ xcodebuild test \
 
 重点检查 `AccessorySetupKit` SDK 签名、Swift 并发隔离警告，以及真实编译错误。
 
-### 待 S9 真机完成
+### 已在 DC-S9（FW 2.01）真机完成
 
-- [ ] AccessorySetupKit 首次配对是否需相机屏幕确认；重连是否必须重走完整握手。
-- [ ] 相机是否主动发送 `GPS_ACTION_NOTIFICATION = 0x01`，1 秒兜底命令是否有效。
-- [ ] 写入后 S9 GPS 图标、照片 EXIF 经纬度/海拔/GPS 时间戳是否准确，是否需要 18 秒闰秒补偿。
-- [ ] 后台锁屏唤醒、Jetsam 冷启状态恢复、断连 2–6 秒内停止定位。
+- [x] 两步定位权限弹窗（`使用期间` → 自动升级 `始终允许`）。
+- [x] 标准 CoreBluetooth 发现 S9、建立连接、发现 `1fe71b85-...` 下 38 个特征并完成 4 步异或握手。
+- [x] 实测确认 S9 主动发送 `GPS_ACTION_NOTIFICATION = 0x01`，且 `GPS_INFORMATION` / `GPS_ACTION_START_CMD` / `TIME_INFORMATION` 属性仅为 `Write`。
+- [x] `.withResponse` 写入约 60 ms 确认，S9 GPS 图标点亮，实拍照片 EXIF 出现地理位置。
+
+### 待 S9 真机继续完成
+
+- [ ] 核对照片 EXIF `GPSTimeStamp` 是否需要 18 秒 GPS 闰秒补偿。
+- [ ] 关机断连 2–6 秒内停止定位、状态栏蓝标消失。
+- [ ] 后台锁屏唤醒、S9 重启切换 RPA 后自动重连、Jetsam 冷启状态恢复。
 - [ ] 待机 1 小时零定位蓝标、零定位回调、无异常定位耗电。
 - [ ] `TIME_INFORMATION` 年份/时区偏移/夏令时字节序。

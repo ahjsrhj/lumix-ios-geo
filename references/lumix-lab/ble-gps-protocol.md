@@ -1,18 +1,26 @@
-# LUMIX Lab 3.1.0 BLE 握手、定位与时钟同步协议规范（静态证据）
+# LUMIX Lab 3.1.0 BLE 握手、定位与时钟同步协议规范（静态证据 + DC-S9 FW 2.01 实测）
 
-> 样本来源：`references/lumix-lab/Panasonic LUMIX Lab_3.1.0.apk`（`classes2.dex`，通过 `jadx` 反编译，关键类保留在本地 `references/lumix-lab/decompiled/`）。  
-> **注意**：以下为静态代码证据，首次连上真实 LUMIX S9 时需通过调试日志确认每个特征的读写权限、加密握手是否为重连必经步骤，以及写入频率对相机响应的影响。
+> 静态样本来源：`references/lumix-lab/Panasonic LUMIX Lab_3.1.0.apk`（`classes2.dex`，通过 `jadx` 反编译，关键类保留在本地 `references/lumix-lab/decompiled/`）。
+>
+> 真机实测样本：**Panasonic LUMIX DC-S9（FW 2.01）+ iPhone（iOS CoreBluetooth）**。下文中凡标注“实测”的内容均来自真机诊断日志与实拍照片 EXIF 验证。
 
 ---
 
 ## 1. BLE 广播与主服务
 
-- **广播过滤服务 UUID**（见 `H5/j.java:342`，仅出现在广播包中用于扫描 / `AccessorySetupKit` 匹配）：
+- **广播过滤服务 UUID**（见 `H5/j.java:342`，仅出现在广播包中用于低功耗扫描过滤）：
   - `054ac620-3214-11e6-ac0d-0002a5d5c51b`
 - **GATT 主服务 UUID**（见 `H5/d.java:929`，连接后 `discoverServices` 必须发现此服务，以下所有 Characteristic 均归属该服务）：
   - `1fe71b85-8344-4e6a-bf1a-ac7acdb3f8af`
-- **厂商广播数据**（见 `H5/g.java`）：
-  - 松下 Company ID：`0x003A`（十进制 `58`），6 字节载荷中含 `0x03` 表示相机处于蓝牙待配对界面，`0x00` 表示常规广播。
+- **厂商广播数据**（见 `H5/g.java` + DC-S9 实测 `3A 00 03 3E 05 F9 E3 FE`）：
+  - 松下 Company ID：`0x003A`（小端字节 `3A 00`，十进制 `58`）；
+  - 6 字节载荷中首字节 `0x03` 表示相机处于蓝牙待配对界面，`0x00` 表示常规广播；
+  - 载荷后 4 字节（如 `05 F9 E3 FE`）为稳定设备地址标识（`addressToken`），可用于在相机重启切换 BLE 随机地址（RPA）后自动认回同一台相机。
+- **Local Name 清洗规则**（见 `H5/g.java` + DC-S9 实测）：
+  - 相机广播的 Local Name 末尾常附带 `0x0A ('\n') + 1 字节状态/机型码`（如 `"S9-FA7843\n..."`），展示前需剥离末尾 2 字节。
+- **SMP 绑定与 iOS `AccessorySetupKit` 实测结论**：
+  - DC-S9（FW 2.01）**不支持 BLE SMP Bonding**（`LUMIX Lab` Android 侧亦无 `createBond()`），且重启后会轮换 BLE 随机地址（RPA）。
+  - 实测 iOS `AccessorySetupKit` 无论是否开启 `.bluetoothPairingLE` 均无法与 S9 建立 GATT 连接（开启返回 `ASErrorDomain 150`，关闭则授权后沙箱内 `connect` 与 `scan` 均无回调）。iOS 端应使用标准 `CoreBluetooth`（与官方 `LUMIX Lab` iOS 版一致）。
 
 ---
 
@@ -31,11 +39,16 @@
 
 ### 2.2 定位同步（GPS）
 
-| 名称 | UUID | 方向 / 属性 | 用途 |
+| 名称 | UUID | 方向 / 属性（DC-S9 FW 2.01 实测） | 用途 |
 | --- | --- | --- | --- |
-| `GPS_ACTION_NOTIFICATION` | `437e6512-321a-4a94-9281-fab1bff49a91` | **Notify**（相机 → 手机） | 相机主动通知定位状态变化或请求刷新 |
-| `GPS_ACTION_START_CMD` | `c289b6a4-b9ee-49ab-ab06-7099bb5edaa8` | **WriteWithoutResponse**（手机 → 相机） | 开关相机端定位同步（`0x01` 开 / `0x02` 关） |
-| `GPS_INFORMATION` | `565b4253-8bac-46ae-8c5d-ec6f94fc8714` | **WriteWithoutResponse**（手机 → 相机） | 写入 16 字节小端序定位数据 |
+| `GPS_ACTION_NOTIFICATION` | `437e6512-321a-4a94-9281-fab1bff49a91` | **Notify (`N`)**（相机 → 手机） | 相机主动通知定位状态变化或请求刷新 |
+| `GPS_ACTION_START_CMD` | `c289b6a4-b9ee-49ab-ab06-7099bb5edaa8` | **Write (`W`)**（手机 → 相机；详见下方说明） | 开关相机端定位同步（`0x01` 开 / `0x02` 关） |
+| `GPS_INFORMATION` | `565b4253-8bac-46ae-8c5d-ec6f94fc8714` | **Write (`W`)**（手机 → 相机；详见下方说明） | 写入 16 字节小端序定位数据 |
+
+> **iOS 重要实测差异（请勿按 Android 反编译硬编码 `.withoutResponse`）**：
+> - Android 版 `LUMIX Lab` 在 `H5/j.java` 与 `C1768k2.java:827` 中调用了 `setWriteType(1)`（`WRITE_TYPE_NO_RESPONSE`），但 **DC-S9 FW 2.01 真实 GATT 属性为 `GPS_INFO=W, GPS_CMD=W, GPS_NOTIFY=N, TIME_INFO=W`，并未声明 `WriteWithoutResponse`（`WNR`）**。
+> - **iOS CoreBluetooth 严格校验特征属性位**：对只有 `.write`（无 `.writeWithoutResponse`）的特征强制调用 `.withoutResponse` 会被系统静默丢弃（导致相机 GPS 图标不亮、照片无 EXIF）。
+> - 使用 `.withResponse` 时，S9 会在约 **60 ms** 内返回 ATT Write Response，相机 GPS 图标正常点亮且照片 EXIF 写入成功。iOS 实现应根据特征属性选择写入方式并优先 `.withResponse`（仅在某机型只声明 `.writeWithoutResponse` 时回退）。
 
 ### 2.3 时钟同步（可选附带）
 
@@ -57,8 +70,9 @@
 ## 3. 连接与身份握手流程（见 `RunnableC1846s1` → `S1` → `C1698d2` → `C1688c2` → `C1708e2`）
 
 1. **发现服务并开启通知**（`H5/d.java` `onServicesDiscovered`）：
-   - 发现 GATT 主服务 `1fe71b85-8344-4e6a-bf1a-ac7acdb3f8af` 下的所有特征（注意不是广播 UUID `054ac620-...`）。
+   - 发现 GATT 主服务 `1fe71b85-8344-4e6a-bf1a-ac7acdb3f8af` 下的所有特征（DC-S9 实测共 38 个特征；注意不是广播 UUID `054ac620-...`）。
    - 对具有 Notify 属性的特征调用开启通知（至少包括 `GPS_ACTION_NOTIFICATION`、`TIME_ACTION_NOTIFICATION`、`ACTION_MODE_RESULT`）。
+   - *DC-S9 FW 2.01 实测*：上述 3 个 Notify 特征缺少标准 CCCD（`0x2902`）描述符，CoreBluetooth 会回调 `The attribute could not be found.`；**不能将其视为致命错误**——跳过错误继续握手后，相机仍会正常推送 `GPS_ACTION_NOTIFICATION` 通知。
 2. **读取 `INITIAL_INFORM`（`S1.java`）**：
    - 读出 4 字节密钥 `key[0..3]`。
 3. **填充与异或编码算法（`C1768k2.d` & `C1768k2.e`）**：
@@ -95,13 +109,13 @@
 
 ### 4.2 主动启停命令（`GPS_ACTION_START_CMD`，见 `C1766k0.java:88-96`、`C1768k2.java:616`）
 
-App 向 `c289b6a4-b9ee-49ab-ab06-7099bb5edaa8` 以 `WriteWithoutResponse` 写入 1 字节：
-- `[0x01]`：开启相机端 GPS 接收
+App 向 `c289b6a4-b9ee-49ab-ab06-7099bb5edaa8` 写入 1 字节（iOS 按特征属性使用 `WriteWithResponse`）：
+- `[0x01]`：开启相机端 GPS 接收（DC-S9 实测握手写完 `FRIENDLY_NAME` 后相机通常在 1–5 ms 内主动推送 `GPS_ACTION_NOTIFICATION = 0x01`，此时无需重复发 `[0x01]`；仅当相机未主动开启时作为兜底命令发送）
 - `[0x02]`：关闭相机端 GPS 接收
 
 ### 4.3 16 字节定位数据报文（`GPS_INFORMATION`，见 `C1768k2.java:355-397`）
 
-向 `565b4253-8bac-46ae-8c5d-ec6f94fc8714` 以 `WriteWithoutResponse` 写入 **固定 16 字节（Little-Endian 小端序）**：
+向 `565b4253-8bac-46ae-8c5d-ec6f94fc8714` 写入 **固定 16 字节（Little-Endian 小端序）**（DC-S9 FW 2.01 实测属性仅为 `Write`，iOS 必须使用 `WriteWithResponse`，单次往返确认约 60 ms）：
 
 ```text
 Offset  Size  Type      Description
@@ -116,8 +130,8 @@ Offset  Size  Type      Description
 ```
 
 > 实机注意：
-> - `C1768k2.s()` 使用的 `unixTimestampSec - 315964800` 未额外加 18 秒 GPS 闰秒；建议第一版严格对齐 LUMIX Lab 官方实现（即直接减去 `315964800`），实机拍一张照片检查 EXIF 中的 `GPSDateStamp` / `GPSTimeStamp` 后再决定是否需要调整。
-> - `C1768k2` 在 Android 侧还带有 10m 距离过滤与 25s 周期兜底策略；iOS 侧可在连接期间结合 `distanceFilter = 10` 米 + 每次位置回调写入（并按需做节流，如最小间隔 2 秒）以兼顾实时性与电量。
+> - `C1768k2.s()` 使用的 `unixTimestampSec - 315964800` 未额外加 18 秒 GPS 闰秒；当前实现严格对齐 LUMIX Lab 官方公式，已验证 S9 照片可写入地理位置 EXIF，是否需要 18 秒闰秒微调可在对比 EXIF `GPSTimeStamp` 后确认。
+> - `C1768k2` 与 `C1.java` 在连接期间还维持 **5 秒首次心跳 + 25 秒周期补发**（刷新当前时间戳），防止相机长时间静止未移动时丢失 GPS 锁定态；iOS 端已按同样周期实现。
 
 ---
 
@@ -158,4 +172,15 @@ unix = 1796548110, lat = 31.230416, lon = 121.473701, alt = 12.9
 
 时间报文的时区字段按 Android 侧 `TimeZone.getRawOffset()` 语义写入，即**不包含夏令时**的原始偏移；夏令时单独写入第 9 字节。例如 `America/New_York` 夏令时期间写入 `-300` 分钟并置 `daylightSaving = 1`。
 
-已验证范围仅限协议单元测试与 Swift 语法/工程文件解析。S9 上的握手必要性、GPS 图标、EXIF 时间戳、闰秒、通知时序与后台恢复行为仍需真机记录，本文件不包含伪造的实机结果。
+### 已在 DC-S9（FW 2.01）真机验证项
+
+- 广播 UUID（`054ac620-...`）与 GATT 主服务 UUID（`1fe71b85-...`，38 个特征）分离。
+- `INITIAL_INFORM -> APP_UUID -> APP_INFO -> FRIENDLY_NAME` 异或握手闭环与相机信息读取（`DC-S9 · FW 2.01`）。
+- 特征真实属性：`GPS_INFO=W, GPS_CMD=W, GPS_NOTIFY=N, TIME_INFO=W`；Notify 特征无 CCCD（`0x2902`）但仍正常推送 `GPS_ACTION_NOTIFICATION = 0x01`。
+- `GPS_INFORMATION` 以 `.withResponse` 写入约 60 ms 确认，S9 屏幕 GPS 图标点亮，实拍照片 EXIF 包含地理坐标。
+
+### 仍待真机补充验证项
+
+- EXIF `GPSTimeStamp` 是否存在 18 秒 GPS 闰秒偏差。
+- 后台锁屏状态下的相机开机自动重连、Jetsam 冷启恢复及 1 小时待机零定位耗电实测。
+- `TIME_INFORMATION` 字节序与相机对时结果。
