@@ -73,6 +73,7 @@ enum LumixBLEError: LocalizedError {
     }
 }
 
+@MainActor
 protocol LumixBLEManagerDelegate: AnyObject {
     func bleManager(
         _ manager: LumixBLEManager,
@@ -926,7 +927,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
                 continue
             }
             guard characteristic.properties.contains(.notify) ||
-                    characteristic.properties.contains(.indicates) else {
+                    characteristic.properties.contains(.indicate) else {
                 log("\(uuid.uuidString) 不支持通知。")
                 continue
             }
