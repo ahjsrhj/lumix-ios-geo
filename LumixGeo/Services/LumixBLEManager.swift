@@ -340,7 +340,10 @@ final class LumixBLEManager: NSObject, ObservableObject {
         writeGPSCommand(0x02)
     }
 
-    func writeGPS(_ data: Data) throws {
+    func writeGPS(
+        _ data: Data,
+        completion: ((Result<CBCharacteristicWriteType, Error>) -> Void)? = nil
+    ) throws {
         guard data.count == 16 else {
             throw LumixBLEError.invalidPayload("GPS_INFORMATION 必须为 16 字节")
         }
@@ -351,8 +354,16 @@ final class LumixBLEManager: NSObject, ObservableObject {
             throw LumixBLEError.missingCharacteristic("GPS_INFORMATION")
         }
 
-        enqueue(.write(characteristic, data, .withoutResponse)) { [weak self] result in
-            if case .failure(let error) = result {
+        let writeType = preferredWriteType(
+            for: characteristic,
+            preferWithResponse: true
+        )
+        enqueue(.write(characteristic, data, writeType)) { [weak self] result in
+            switch result {
+            case .success:
+                completion?(.success(writeType))
+            case .failure(let error):
+                completion?(.failure(error))
                 self?.report(error)
             }
         }
@@ -369,7 +380,11 @@ final class LumixBLEManager: NSObject, ObservableObject {
             throw LumixBLEError.missingCharacteristic("TIME_INFORMATION")
         }
 
-        enqueue(.write(characteristic, data, .withResponse)) { [weak self] result in
+        let writeType = preferredWriteType(
+            for: characteristic,
+            preferWithResponse: true
+        )
+        enqueue(.write(characteristic, data, writeType)) { [weak self] result in
             if case .failure(let error) = result {
                 self?.report(error)
             }
@@ -692,11 +707,46 @@ final class LumixBLEManager: NSObject, ObservableObject {
             return
         }
 
-        enqueue(.write(characteristic, Data([value]), .withoutResponse)) { [weak self] result in
+        let writeType = preferredWriteType(
+            for: characteristic,
+            preferWithResponse: true
+        )
+        enqueue(.write(characteristic, Data([value]), writeType)) { [weak self] result in
             if case .failure(let error) = result {
                 self?.report(error)
             }
         }
+    }
+
+    private func preferredWriteType(
+        for characteristic: CBCharacteristic,
+        preferWithResponse: Bool
+    ) -> CBCharacteristicWriteType {
+        let props = characteristic.properties
+        if preferWithResponse {
+            if props.contains(.write) {
+                return .withResponse
+            }
+            if props.contains(.writeWithoutResponse) {
+                return .withoutResponse
+            }
+            return .withResponse
+        } else {
+            if props.contains(.writeWithoutResponse) {
+                return .withoutResponse
+            }
+            return .withResponse
+        }
+    }
+
+    private static func describeProperties(_ props: CBCharacteristicProperties) -> String {
+        var flags: [String] = []
+        if props.contains(.read) { flags.append("R") }
+        if props.contains(.writeWithoutResponse) { flags.append("WNR") }
+        if props.contains(.write) { flags.append("W") }
+        if props.contains(.notify) { flags.append("N") }
+        if props.contains(.indicate) { flags.append("I") }
+        return flags.isEmpty ? "0x\(String(format: "%02X", props.rawValue))" : flags.joined(separator: "/")
     }
 
     private func beginHandshake() {
@@ -1327,6 +1377,19 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
 
         log("已发现 \(characteristics.count) 个 GATT 特征，开始开启通知与身份握手。")
+        let inspectList: [(CBUUID, String)] = [
+            (LumixBLEUUIDs.gpsInformation, "GPS_INFO"),
+            (LumixBLEUUIDs.gpsActionStartCommand, "GPS_CMD"),
+            (LumixBLEUUIDs.gpsActionNotification, "GPS_NOTIFY"),
+            (LumixBLEUUIDs.timeInformation, "TIME_INFO")
+        ]
+        let propSummary = inspectList.compactMap { uuid, label -> String? in
+            guard let char = characteristics[uuid] else { return nil }
+            return "\(label)=\(Self.describeProperties(char.properties))"
+        }.joined(separator: ", ")
+        if !propSummary.isEmpty {
+            log("特征属性：\(propSummary)")
+        }
         setConnectionState(.handshaking)
         enableNotifications()
         beginHandshake()

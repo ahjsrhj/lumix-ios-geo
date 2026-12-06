@@ -66,11 +66,15 @@ final class GeoSyncCoordinator: ObservableObject {
     private var hasStarted = false
     private var pendingWriteTask: Task<Void, Never>?
     private var fallbackStartTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
     private var latestPendingLocation: CachedLocation?
     private var lastWriteTimestamp = Date.distantPast
     private var lastRoutineGPSLogTimestamp = Date.distantPast
+    private var hasLoggedLiveGPSThisConnection = false
     private let minimumWriteInterval: TimeInterval = 2
     private let routineGPSLogInterval: TimeInterval = 30
+    private let gpsHeartbeatInitialDelay: TimeInterval = 5
+    private let gpsHeartbeatInterval: TimeInterval = 25
     private let appGPSStopEchoWindow: TimeInterval = 5
     private var hasNotifiedThisConnection = false
     private var cameraRequestedGPSOff = false
@@ -294,8 +298,15 @@ final class GeoSyncCoordinator: ObservableObject {
         }
 
         if let cached = bestCachedLocation() {
+            let refreshed = CachedLocation(
+                latitude: cached.latitude,
+                longitude: cached.longitude,
+                altitude: cached.altitude,
+                horizontalAccuracy: cached.horizontalAccuracy,
+                timestamp: Date()
+            )
             transmit(
-                cached,
+                refreshed,
                 reason: "手动补发",
                 markSyncing: isActivelySyncing
             )
@@ -575,23 +586,57 @@ final class GeoSyncCoordinator: ObservableObject {
 
         if enteringSync {
             lastWriteTimestamp = .distantPast
+            hasLoggedLiveGPSThisConnection = false
             pendingWriteTask?.cancel()
             pendingWriteTask = nil
             latestPendingLocation = nil
             gpsState = .starting
             eventLog.log("开始定位：\(reason)。", category: "GPS")
             sendCachedLocationIfAvailable()
+            startGPSHeartbeat()
         }
     }
 
     private func stopSyncing(state: GPSSyncState) {
         fallbackStartTask?.cancel()
         fallbackStartTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         pendingWriteTask?.cancel()
         pendingWriteTask = nil
         latestPendingLocation = nil
         locationService.stop()
         gpsState = state
+    }
+
+    private func startGPSHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            try? await Task.sleep(
+                nanoseconds: UInt64(gpsHeartbeatInitialDelay * 1_000_000_000)
+            )
+            while !Task.isCancelled {
+                guard isActivelySyncing else {
+                    break
+                }
+                if let cached = bestCachedLocation() {
+                    let refreshed = CachedLocation(
+                        latitude: cached.latitude,
+                        longitude: cached.longitude,
+                        altitude: cached.altitude,
+                        horizontalAccuracy: cached.horizontalAccuracy,
+                        timestamp: Date()
+                    )
+                    transmit(refreshed, reason: "周期保活", markSyncing: true)
+                }
+                try? await Task.sleep(
+                    nanoseconds: UInt64(gpsHeartbeatInterval * 1_000_000_000)
+                )
+            }
+        }
     }
 
     private func sendCachedLocationIfAvailable() {
@@ -689,8 +734,38 @@ final class GeoSyncCoordinator: ObservableObject {
             altitude: location.altitude
         )
 
+        let packetHex = packet.encoded.lumixHexString
+        let isRoutineUpdate =
+            reason == "定位更新" || reason == "节流补写" || reason == "周期保活"
+        let isFirstLiveWrite = reason == "定位更新" && !hasLoggedLiveGPSThisConnection
+        let shouldLogNow =
+            !isRoutineUpdate ||
+            isFirstLiveWrite ||
+            Date().timeIntervalSince(lastRoutineGPSLogTimestamp) >= routineGPSLogInterval
+
         do {
-            try bleManager.writeGPS(packet.encoded)
+            try bleManager.writeGPS(packet.encoded) { [weak self] result in
+                guard let self else {
+                    return
+                }
+                switch result {
+                case .success(let writeType):
+                    if shouldLogNow {
+                        let mode = writeType == .withResponse ? "WithResp" : "NoResp"
+                        self.eventLog.log(
+                            "\(reason)[\(mode)]：\(packetHex)",
+                            level: .debug,
+                            category: "GPS"
+                        )
+                    }
+                case .failure(let error):
+                    self.eventLog.log(
+                        "GPS 写入被相机拒绝：\(error.localizedDescription)",
+                        level: .error,
+                        category: "GPS"
+                    )
+                }
+            }
         } catch {
             lastError = error.localizedDescription
             eventLog.log(
@@ -705,7 +780,7 @@ final class GeoSyncCoordinator: ObservableObject {
         lastWrittenLocation = location
         lastWriteDate = Date()
         lastWriteTimestamp = lastWriteDate ?? Date()
-        lastPacketHex = packet.encoded.lumixHexString
+        lastPacketHex = packetHex
         lastPacketSummary = String(
             format: "Epoch %d · %.6f, %.6f · %.0f m · 0x41",
             Int(packet.gpsEpochSeconds),
@@ -716,13 +791,12 @@ final class GeoSyncCoordinator: ObservableObject {
         if markSyncing {
             gpsState = .syncing
         }
+        if isFirstLiveWrite {
+            hasLoggedLiveGPSThisConnection = true
+        }
         lastError = nil
 
-        let isRoutineUpdate = reason == "定位更新" || reason == "节流补写"
-        let shouldLogRoutine =
-            Date().timeIntervalSince(lastRoutineGPSLogTimestamp) >=
-            routineGPSLogInterval
-        if !isRoutineUpdate || shouldLogRoutine {
+        if shouldLogNow {
             lastRoutineGPSLogTimestamp = Date()
             eventLog.log(
                 "\(reason)：\(lastPacketSummary)",
@@ -981,6 +1055,15 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
             firmwareVersion: identity.firmwareVersion
         )
         pairedCamera = cameraStore.camera
+        if let model = identity.model,
+           let fw = identity.firmwareVersion,
+           let serial = identity.serialNumber {
+            eventLog.log(
+                "相机信息：\(model) · FW \(fw) · SN \(serial)",
+                level: .debug,
+                category: "BLE"
+            )
+        }
     }
 
     func bleManager(

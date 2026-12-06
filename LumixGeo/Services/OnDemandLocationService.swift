@@ -16,6 +16,7 @@ final class OnDemandLocationService: NSObject, ObservableObject {
 
     private let manager = CLLocationManager()
     private var oneShotCompletion: ((Result<CLLocation, Error>) -> Void)?
+    private var pendingAlwaysUpgrade = false
 
     override init() {
         super.init()
@@ -28,11 +29,17 @@ final class OnDemandLocationService: NSObject, ObservableObject {
     }
 
     func requestAlwaysAuthorization() {
-        guard authorizationStatus == .notDetermined ||
-                authorizationStatus == .authorizedWhenInUse else {
-            return
+        switch authorizationStatus {
+        case .notDetermined:
+            // iOS 13.4+ 需先请求 WhenInUse，授权通过后再紧接着请求 Always 才能立即弹出“更改为始终允许”。
+            pendingAlwaysUpgrade = true
+            manager.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse:
+            pendingAlwaysUpgrade = false
+            manager.requestAlwaysAuthorization()
+        default:
+            pendingAlwaysUpgrade = false
         }
-        manager.requestAlwaysAuthorization()
     }
 
     @discardableResult
@@ -123,6 +130,16 @@ final class OnDemandLocationService: NSObject, ObservableObject {
         let status = manager.authorizationStatus
         authorizationStatus = status
         onAuthorizationChange?(status)
+
+        if status == .authorizedWhenInUse, pendingAlwaysUpgrade {
+            pendingAlwaysUpgrade = false
+            manager.requestAlwaysAuthorization()
+            return
+        }
+
+        if status != .notDetermined {
+            pendingAlwaysUpgrade = false
+        }
 
         if status != .authorizedAlways && isUpdating {
             stop()
