@@ -11,6 +11,7 @@ enum GPSSyncState: Equatable {
     case starting
     case syncing
     case pausedByCamera
+    case pausedForTransfer
 
     var displayName: String {
         switch self {
@@ -28,6 +29,8 @@ enum GPSSyncState: Equatable {
             return "正在同步"
         case .pausedByCamera:
             return "相机已暂停 GPS"
+        case .pausedForTransfer:
+            return "已让出连接（供 Wi-Fi 传图）"
         }
     }
 }
@@ -62,11 +65,14 @@ final class GeoSyncCoordinator: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var discoveredCameras: [LumixDiscoveredCamera] = []
     @Published private(set) var lastError: String?
+    @Published private(set) var yieldResumeDate: Date?
 
     private var hasStarted = false
     private var pendingWriteTask: Task<Void, Never>?
     private var fallbackStartTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
+    private var yieldResumeWorkItem: DispatchWorkItem?
+    private var hasLoggedIdentityThisConnection = false
     private var latestPendingLocation: CachedLocation?
     private var lastWriteTimestamp = Date.distantPast
     private var lastRoutineGPSLogTimestamp = Date.distantPast
@@ -93,11 +99,14 @@ final class GeoSyncCoordinator: ObservableObject {
         powerMode = cameraStore.powerMode
         autoTimeSyncEnabled = cameraStore.autoTimeSyncEnabled
         notificationsEnabled = cameraStore.notificationsEnabled
+        yieldResumeDate = cameraStore.yieldResumeDate
         locationAuthorization = locationService.authorizationStatus
         if cameraStore.camera == nil {
             gpsState = .off
         } else if !cameraStore.syncEnabled {
             gpsState = .disabled
+        } else if cameraStore.yieldResumeDate != nil {
+            gpsState = .pausedForTransfer
         } else if locationService.authorizationStatus != .authorizedAlways {
             gpsState = .permissionRequired
         } else {
@@ -131,19 +140,30 @@ final class GeoSyncCoordinator: ObservableObject {
         )
 
         locationAuthorization = locationService.authorizationStatus
+        if let yieldResumeDate, yieldResumeDate > Date() {
+            scheduleYieldResumeTimer(until: yieldResumeDate)
+        } else if yieldResumeDate != nil {
+            cancelYieldTimer()
+        }
         bleManager.start(
             targetPeripheralID: pairedCamera?.id,
             targetAddressToken: pairedCamera?.addressToken,
             clientUUID: cameraStore.clientUUID,
-            shouldRestoreCentral: restoringBluetooth
+            shouldRestoreCentral: restoringBluetooth,
+            isPaused: !syncEnabled,
+            yieldUntil: yieldResumeDate
         )
     }
 
     func refreshLocationAuthorization() {
+        if let yieldResumeDate, yieldResumeDate <= Date() {
+            resumeFromYield()
+        }
         locationAuthorization = locationService.authorizationStatus
         if locationAuthorization != .authorizedAlways,
            pairedCamera != nil,
            syncEnabled,
+           !isYieldingConnection,
            gpsState == .waitingForCamera {
             gpsState = .permissionRequired
         }
@@ -164,6 +184,7 @@ final class GeoSyncCoordinator: ObservableObject {
     }
 
     func bindDiscoveredCamera(_ camera: LumixDiscoveredCamera) {
+        cancelYieldTimer()
         let previousID = pairedCamera?.id
         cameraStore.bindCamera(
             id: camera.id,
@@ -216,11 +237,15 @@ final class GeoSyncCoordinator: ObservableObject {
         )
 
         guard enabled else {
-            sendGPSStopCommandFromApp()
+            cancelYieldTimer()
             cameraGPSEnabled = false
             stopSyncing(state: .disabled)
+            bleManager.setPaused(true, reason: "自动同步已关闭")
             return
         }
+
+        cancelYieldTimer()
+        bleManager.setPaused(false, reason: "自动同步已开启")
 
         if cameraRequestedGPSOff {
             gpsState = .pausedByCamera
@@ -229,6 +254,54 @@ final class GeoSyncCoordinator: ObservableObject {
         } else {
             gpsState = idleGPSState
         }
+    }
+
+    func pauseConnectionForTransfer(minutes: Int = 15) {
+        guard pairedCamera != nil else {
+            return
+        }
+        let duration = TimeInterval(max(1, minutes) * 60)
+        cancelYieldTimer()
+        let resumeAt = Date().addingTimeInterval(duration)
+        yieldResumeDate = resumeAt
+        cameraStore.setYieldResumeDate(resumeAt)
+        cameraGPSEnabled = false
+        stopSyncing(state: .pausedForTransfer)
+        bleManager.setYieldUntil(resumeAt, reason: "让出给 Wi-Fi 传图 \(minutes) 分钟")
+        scheduleYieldResumeTimer(until: resumeAt)
+    }
+
+    func resumeFromYield() {
+        guard yieldResumeDate != nil || yieldResumeWorkItem != nil else {
+            return
+        }
+        cancelYieldTimer()
+        guard pairedCamera != nil else {
+            return
+        }
+        guard syncEnabled else {
+            gpsState = .disabled
+            return
+        }
+        gpsState = idleGPSState
+        bleManager.setYieldUntil(nil, reason: "让出时间结束或用户恢复")
+    }
+
+    private func scheduleYieldResumeTimer(until resumeAt: Date) {
+        yieldResumeWorkItem?.cancel()
+        let remaining = max(0, resumeAt.timeIntervalSinceNow)
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.resumeFromYield()
+        }
+        yieldResumeWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: workItem)
+    }
+
+    private func cancelYieldTimer() {
+        yieldResumeWorkItem?.cancel()
+        yieldResumeWorkItem = nil
+        yieldResumeDate = nil
+        cameraStore.setYieldResumeDate(nil)
     }
 
     func setPowerMode(_ mode: LocationPowerMode) {
@@ -282,6 +355,14 @@ final class GeoSyncCoordinator: ObservableObject {
     func reconnectNow() {
         guard pairedCamera != nil else {
             startBluetoothScan()
+            return
+        }
+        if isYieldingConnection {
+            resumeFromYield()
+            return
+        }
+        if !syncEnabled {
+            setSyncEnabled(true)
             return
         }
         bleManager.reconnectNow()
@@ -340,6 +421,17 @@ final class GeoSyncCoordinator: ObservableObject {
 
     var isPaired: Bool {
         pairedCamera != nil
+    }
+
+    var isYieldingConnection: Bool {
+        yieldResumeDate != nil
+    }
+
+    var yieldResumeTimeText: String {
+        guard let yieldResumeDate else {
+            return ""
+        }
+        return yieldResumeDate.formatted(date: .omitted, time: .shortened)
     }
 
     var cameraStatusText: String {
@@ -509,6 +601,7 @@ final class GeoSyncCoordinator: ObservableObject {
     }
 
     private func clearBoundCamera() {
+        cancelYieldTimer()
         clearAppInitiatedGPSStopEcho()
         cameraRequestedGPSOff = false
         cameraGPSEnabled = false
@@ -535,6 +628,9 @@ final class GeoSyncCoordinator: ObservableObject {
         }
         if !syncEnabled {
             return .disabled
+        }
+        if isYieldingConnection {
+            return .pausedForTransfer
         }
         if locationAuthorization != .authorizedAlways {
             return .permissionRequired
@@ -1006,17 +1102,19 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
                 stopSyncing(state: idleGPSState)
             }
 
-        case .idle, .bluetoothUnavailable:
+        case .idle, .paused, .bluetoothUnavailable:
             cancelFallbackStart()
             clearAppInitiatedGPSStopEcho()
             cameraRequestedGPSOff = false
             cameraGPSEnabled = false
+            hasLoggedIdentityThisConnection = false
             stopSyncing(state: idleGPSState)
 
         case .waitingForCamera,
              .connecting:
             cancelFallbackStart()
             clearAppInitiatedGPSStopEcho()
+            hasLoggedIdentityThisConnection = false
             if gpsState == .starting ||
                 gpsState == .syncing ||
                 gpsState == .pausedByCamera ||
@@ -1027,8 +1125,16 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
         }
     }
 
+    func bleManagerDidEndYield(_ manager: LumixBLEManager) {
+        cancelYieldTimer()
+        if pairedCamera != nil, syncEnabled, gpsState == .pausedForTransfer {
+            gpsState = idleGPSState
+        }
+    }
+
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager) {
         hasNotifiedThisConnection = false
+        hasLoggedIdentityThisConnection = false
         lastError = nil
         eventLog.log("相机握手完成。", category: "BLE")
         sendCameraTimeIfEnabled()
@@ -1059,9 +1165,11 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
             firmwareVersion: identity.firmwareVersion
         )
         pairedCamera = cameraStore.camera
-        if let model = identity.model,
+        if !hasLoggedIdentityThisConnection,
+           let model = identity.model,
            let fw = identity.firmwareVersion,
            let serial = identity.serialNumber {
+            hasLoggedIdentityThisConnection = true
             eventLog.log(
                 "相机信息：\(model) · FW \(fw) · SN \(serial)",
                 level: .debug,

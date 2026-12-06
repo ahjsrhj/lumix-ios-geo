@@ -175,6 +175,7 @@ final class CameraStore: ObservableObject {
     @Published private(set) var autoTimeSyncEnabled: Bool
     @Published private(set) var notificationsEnabled: Bool
     @Published private(set) var cachedLocation: CachedLocation?
+    @Published private(set) var yieldResumeDate: Date?
 
     let clientUUID: UUID
 
@@ -190,6 +191,7 @@ final class CameraStore: ObservableObject {
         static let autoTimeSyncEnabled = "lumixgeo.autoTimeSyncEnabled"
         static let notificationsEnabled = "lumixgeo.notificationsEnabled"
         static let cachedLocation = "lumixgeo.cachedLocation"
+        static let yieldResumeDate = "lumixgeo.yieldResumeDate"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -209,6 +211,13 @@ final class CameraStore: ObservableObject {
             key: Keys.cachedLocation,
             defaults: defaults
         )
+        if let storedYield = defaults.object(forKey: Keys.yieldResumeDate) as? Date,
+           storedYield > Date() {
+            yieldResumeDate = storedYield
+        } else {
+            yieldResumeDate = nil
+            defaults.removeObject(forKey: Keys.yieldResumeDate)
+        }
     }
 
     func bindCamera(
@@ -291,9 +300,21 @@ final class CameraStore: ObservableObject {
     func clearCamera() {
         camera = nil
         cachedLocation = nil
+        yieldResumeDate = nil
         lastCachePersistDate = .distantPast
         defaults.removeObject(forKey: Keys.camera)
         defaults.removeObject(forKey: Keys.cachedLocation)
+        defaults.removeObject(forKey: Keys.yieldResumeDate)
+    }
+
+    func setYieldResumeDate(_ date: Date?) {
+        if let date, date > Date() {
+            yieldResumeDate = date
+            defaults.set(date, forKey: Keys.yieldResumeDate)
+        } else {
+            yieldResumeDate = nil
+            defaults.removeObject(forKey: Keys.yieldResumeDate)
+        }
     }
 
     func setSyncEnabled(_ enabled: Bool) {

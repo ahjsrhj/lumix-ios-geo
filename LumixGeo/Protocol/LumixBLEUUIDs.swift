@@ -14,6 +14,11 @@ enum LumixBLEUUIDs {
     static let friendlyName = CBUUID(string: "05A797B6-9C2F-4D18-99A7-FA61A3880BFE")
     static let actionMode = CBUUID(string: "7644371C-1DDC-4B16-832F-F07C322E311B")
     static let actionModeResult = CBUUID(string: "6C875728-7636-425E-818A-F1D93A39E075")
+    static let apState = CBUUID(string: "DCBA3A74-80BC-4919-8EF4-0C9F99CC20DD")
+    static let autoTransferStartNotify = CBUUID(string: "52F8C131-DD62-4E34-9283-3086DB261FAD")
+    static let cameraOperateNotification = CBUUID(string: "16726C35-52EF-4D00-868D-099549A90D9B")
+    static let imageTransferNotification = CBUUID(string: "0B29969B-A89A-4636-8E63-575D416663D6")
+    static let currentSSID = CBUUID(string: "AD390B65-5607-4C01-9A9F-73E9006F9635")
 
     static let gpsActionNotification = CBUUID(string: "437E6512-321A-4A94-9281-FAB1BFF49A91")
     static let gpsActionStartCommand = CBUUID(string: "C289B6A4-B9EE-49AB-AB06-7099BB5EDAA8")
@@ -45,9 +50,36 @@ enum LumixBLEUUIDs {
 
     static let notifyCharacteristicUUIDs: [CBUUID] = [
         actionModeResult,
+        apState,
+        autoTransferStartNotify,
+        cameraOperateNotification,
         gpsActionNotification,
+        imageTransferNotification,
         timeActionNotification
     ]
+
+    static func displayName(for uuid: CBUUID) -> String {
+        switch uuid {
+        case actionModeResult:
+            return "ACTION_MODE_RESULT"
+        case apState:
+            return "AP_STATE"
+        case autoTransferStartNotify:
+            return "AUTO_TRANSFER_START_NOTIFY"
+        case cameraOperateNotification:
+            return "CAMERA_OPERATE_NOTIFICATION"
+        case gpsActionNotification:
+            return "GPS_ACTION_NOTIFICATION"
+        case imageTransferNotification:
+            return "IMAGE_TRANSFER_NOTIFICATION"
+        case timeActionNotification:
+            return "TIME_ACTION_NOTIFICATION"
+        case currentSSID:
+            return "CURRENT_SSID"
+        default:
+            return uuid.uuidString
+        }
+    }
 }
 
 enum LumixBLEConstants {

@@ -138,18 +138,26 @@ struct ContentView: View {
     }
 
     private var connectionBadge: some View {
-        Text(coordinator.connectionState == .ready ? "在线" : "待机")
+        let title: String
+        let tint: Color
+        switch coordinator.connectionState {
+        case .ready:
+            title = "在线"
+            tint = .green
+        case .paused:
+            title = "已暂停"
+            tint = .orange
+        default:
+            title = "待机"
+            tint = .secondary
+        }
+        return Text(title)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(
-                coordinator.connectionState == .ready
-                    ? Color.green
-                    : Color.secondary
-            )
+            .foregroundStyle(tint)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(
-                (coordinator.connectionState == .ready ? Color.green : Color.secondary)
-                    .opacity(0.12),
+                tint.opacity(0.12),
                 in: Capsule()
             )
     }
@@ -222,13 +230,38 @@ struct ContentView: View {
                 Button {
                     coordinator.reconnectNow()
                 } label: {
-                    Label("重新连接", systemImage: "bolt.horizontal")
-                        .frame(maxWidth: .infinity)
+                    Label(
+                        coordinator.isYieldingConnection ? "立即恢复" : "重新连接",
+                        systemImage: "bolt.horizontal"
+                    )
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
             }
 
-            Text("仅当相机已连接、自动同步开启且相机请求 GPS 时，才会启动 CoreLocation。")
+            if coordinator.isYieldingConnection {
+                Button {
+                    coordinator.resumeFromYield()
+                } label: {
+                    Label(
+                        "已让出连接（至 \(coordinator.yieldResumeTimeText)）· 点此恢复",
+                        systemImage: "play.circle.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            } else if coordinator.syncEnabled {
+                Button {
+                    coordinator.pauseConnectionForTransfer(minutes: 15)
+                } label: {
+                    Label("让出连接 15 分钟（给 Wi-Fi 传图）", systemImage: "wifi")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+            }
+
+            Text("仅当相机已连接、自动同步开启且相机请求 GPS 时，才会启动 CoreLocation。使用 Wi-Fi 同步照片前可一键让出蓝牙，避免相机提示被其他设备占用。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

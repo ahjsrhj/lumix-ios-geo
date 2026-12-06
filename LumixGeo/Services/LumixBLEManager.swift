@@ -11,6 +11,7 @@ enum LumixBLEConnectionState: Equatable {
     case discoveringCharacteristics
     case handshaking
     case ready
+    case paused
     case bluetoothUnavailable
 
     var displayName: String {
@@ -29,6 +30,8 @@ enum LumixBLEConnectionState: Equatable {
             return "正在完成握手"
         case .ready:
             return "已连接"
+        case .paused:
+            return "已暂停连接"
         case .bluetoothUnavailable:
             return "蓝牙不可用"
         }
@@ -107,6 +110,7 @@ protocol LumixBLEManagerDelegate: AnyObject {
         addressToken: String?
     )
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
+    func bleManagerDidEndYield(_ manager: LumixBLEManager)
     func bleManager(
         _ manager: LumixBLEManager,
         didUpdateIdentity identity: LumixCameraIdentity
@@ -171,23 +175,145 @@ final class LumixBLEManager: NSObject, ObservableObject {
     private var reconnectWorkItem: DispatchWorkItem?
     private var nextReconnectDelay: TimeInterval = 0
     private var isFailingConnection = false
+    private var isPaused = false
+    private var yieldUntil: Date?
+
+    private var isYielding: Bool {
+        guard let yieldUntil else {
+            return false
+        }
+        return Date() < yieldUntil
+    }
+
+    private func expireYieldIfNeeded() {
+        guard let yieldUntil, Date() >= yieldUntil else {
+            return
+        }
+        self.yieldUntil = nil
+        delegate?.bleManagerDidEndYield(self)
+    }
 
     func start(
         targetPeripheralID: UUID?,
         targetAddressToken: String? = nil,
         clientUUID: UUID,
-        shouldRestoreCentral: Bool = false
+        shouldRestoreCentral: Bool = false,
+        isPaused: Bool = false,
+        yieldUntil: Date? = nil
     ) {
         self.targetPeripheralID = targetPeripheralID
         self.targetAddressToken = targetAddressToken
         self.clientUUID = clientUUID
+        self.isPaused = isPaused
+        if let yieldUntil, yieldUntil > Date() {
+            self.yieldUntil = yieldUntil
+        } else {
+            self.yieldUntil = nil
+        }
 
         if targetPeripheralID == nil {
             if shouldRestoreCentral {
                 ensureCentral()
             }
             setConnectionState(.idle)
+        } else if isPaused {
+            if shouldRestoreCentral {
+                ensureCentral()
+            }
+            setConnectionState(.paused)
+        } else if isYielding {
+            ensureCentral()
+            setConnectionState(.paused)
+            refreshConnection()
         } else {
+            ensureCentral()
+            refreshConnection()
+        }
+    }
+
+    func setPaused(_ paused: Bool, reason: String? = nil) {
+        if paused {
+            yieldUntil = nil
+        }
+        guard isPaused != paused else {
+            return
+        }
+        isPaused = paused
+
+        if paused {
+            stopStandbyScan()
+            cancelReconnect()
+            isFailingConnection = false
+            nextReconnectDelay = 0
+            if let peripheral, let central, central.state == .poweredOn {
+                central.cancelPeripheralConnection(peripheral)
+            } else if let peripheral {
+                pendingCancelPeripherals.append(peripheral)
+            }
+            resetPeripheralSession()
+            setConnectionState(targetPeripheralID == nil ? .idle : .paused)
+            if let reason, !reason.isEmpty {
+                log("已断开蓝牙并暂停自动重连（\(reason)）。")
+            } else {
+                log("已断开蓝牙并暂停自动重连。")
+            }
+        } else {
+            if let reason, !reason.isEmpty {
+                log("已恢复蓝牙自动连接（\(reason)）。")
+            } else {
+                log("已恢复蓝牙自动连接。")
+            }
+            guard targetPeripheralID != nil else {
+                setConnectionState(.idle)
+                return
+            }
+            ensureCentral()
+            refreshConnection()
+        }
+    }
+
+    /// 临时让出 BLE 连接（用于 Wi-Fi 传图）：
+    /// 立刻断开 BLE 且不发起 `connect()`，但保留硬件层被动广播监听，
+    /// 满期后即使 App 在后台/被挂起，相机开机或切换随机地址时也能自动唤醒并恢复重连。
+    func setYieldUntil(_ until: Date?, reason: String? = nil) {
+        if let until, until > Date() {
+            yieldUntil = until
+            cancelReconnect()
+            isFailingConnection = false
+            nextReconnectDelay = 0
+            if let peripheral, let central, central.state == .poweredOn {
+                central.cancelPeripheralConnection(peripheral)
+            } else if let peripheral {
+                pendingCancelPeripherals.append(peripheral)
+            }
+            resetPeripheralSession()
+            setConnectionState(targetPeripheralID == nil ? .idle : .paused)
+            if let reason, !reason.isEmpty {
+                log("已断开蓝牙并临时让出（\(reason)），到期后将在后台自动恢复重连。")
+            } else {
+                log("已断开蓝牙并临时让出，到期后将在后台自动恢复重连。")
+            }
+            if !isPaused, targetPeripheralID != nil {
+                ensureCentral()
+                startStandbyScan()
+            }
+        } else {
+            let hadYield = yieldUntil != nil
+            yieldUntil = nil
+            guard !isPaused else {
+                return
+            }
+            if hadYield {
+                if let reason, !reason.isEmpty {
+                    log("已结束让出并恢复蓝牙自动连接（\(reason)）。")
+                } else {
+                    log("已结束让出并恢复蓝牙自动连接。")
+                }
+            }
+            guard targetPeripheralID != nil else {
+                setConnectionState(.idle)
+                return
+            }
             ensureCentral()
             refreshConnection()
         }
@@ -231,6 +357,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     func clearTarget() {
         stopStandbyScan()
         stopScanning()
+        yieldUntil = nil
         targetPeripheralID = nil
         targetAddressToken = nil
         cameraIdentity = LumixCameraIdentity()
@@ -250,6 +377,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
         guard targetPeripheralID != nil else {
             return
         }
+        isPaused = false
+        yieldUntil = nil
         ensureCentral()
         cancelReconnect()
 
@@ -306,6 +435,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
         let scannedPeripheral = discoveredPeripherals[id]
 
         stopScanning()
+        isPaused = false
+        yieldUntil = nil
         cameraIdentity = LumixCameraIdentity()
         self.clientUUID = clientUUID
         targetPeripheralID = id
@@ -422,6 +553,27 @@ final class LumixBLEManager: NSObject, ObservableObject {
             setConnectionState(.idle)
             return
         }
+        if isPaused {
+            stopStandbyScan()
+            cancelReconnect()
+            if let peripheral, central.state == .poweredOn {
+                central.cancelPeripheralConnection(peripheral)
+            }
+            resetPeripheralSession()
+            setConnectionState(.paused)
+            return
+        }
+        expireYieldIfNeeded()
+        if isYielding {
+            cancelReconnect()
+            if let peripheral, central.state == .poweredOn {
+                central.cancelPeripheralConnection(peripheral)
+            }
+            resetPeripheralSession()
+            setConnectionState(.paused)
+            startStandbyScan()
+            return
+        }
 
         cancelReconnect()
 
@@ -519,7 +671,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
     private func scheduleReconnect(after delay: TimeInterval) {
         cancelReconnect()
-        guard targetPeripheralID != nil else {
+        guard targetPeripheralID != nil, !isPaused, !isYielding else {
             return
         }
         guard delay > 0 else {
@@ -546,6 +698,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         guard let central,
               central.state == .poweredOn,
               targetPeripheralID != nil,
+              !isPaused,
               !isConnected,
               !wantsScan else {
             return
@@ -572,6 +725,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             }
             self.standbyResumeWorkItem = nil
             guard self.targetPeripheralID != nil,
+                  !self.isPaused,
                   !self.isConnected,
                   !self.wantsScan else {
                 return
@@ -958,8 +1112,14 @@ final class LumixBLEManager: NSObject, ObservableObject {
         case LumixBLEUUIDs.actionModeResult:
             log("相机动作模式结果：\(value.lumixHexString)")
 
+        case LumixBLEUUIDs.apState,
+             LumixBLEUUIDs.cameraOperateNotification,
+             LumixBLEUUIDs.autoTransferStartNotify,
+             LumixBLEUUIDs.imageTransferNotification:
+            log("收到相机状态通知 \(LumixBLEUUIDs.displayName(for: characteristic.uuid))：\(value.lumixHexString)")
+
         default:
-            log("收到未处理通知：\(characteristic.uuid.uuidString)")
+            log("收到未处理通知 \(LumixBLEUUIDs.displayName(for: characteristic.uuid))：\(value.lumixHexString)")
         }
     }
     private func handleCentralDidUpdateState(_ central: CBCentralManager) {
@@ -1110,7 +1270,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         advertisementData: [String: Any],
         rssi: NSNumber
     ) {
-        guard targetPeripheralID != nil, !isConnected else {
+        guard targetPeripheralID != nil, !isPaused, !isConnected else {
             stopStandbyScan()
             return
         }
@@ -1152,6 +1312,15 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         guard matchedByID || matchedByToken || matchedByUnboundASK else {
             return
+        }
+
+        if let until = yieldUntil {
+            if Date() < until {
+                return
+            }
+            yieldUntil = nil
+            log("让出时间已满，后台检测到目标相机广播，自动恢复连接。")
+            delegate?.bleManagerDidEndYield(self)
         }
 
         stopStandbyScan()
@@ -1293,6 +1462,22 @@ final class LumixBLEManager: NSObject, ObservableObject {
         selected.delegate = self
         log("已接管系统恢复的相机连接。")
 
+        expireYieldIfNeeded()
+        if isPaused || isYielding {
+            if central.state == .poweredOn {
+                central.cancelPeripheralConnection(selected)
+                if isPaused {
+                    stopStandbyScan()
+                } else {
+                    startStandbyScan()
+                }
+            } else {
+                pendingCancelPeripherals.append(selected)
+            }
+            setConnectionState(.paused)
+            return
+        }
+
         if central.state == .poweredOn {
             usePeripheral(selected, central: central)
         }
@@ -1302,7 +1487,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
         _ central: CBCentralManager,
         peripheral: CBPeripheral
     ) {
-        guard peripheral.identifier == targetPeripheralID else {
+        expireYieldIfNeeded()
+        guard peripheral.identifier == targetPeripheralID, !isPaused, !isYielding else {
             central.cancelPeripheralConnection(peripheral)
             return
         }
@@ -1325,6 +1511,14 @@ final class LumixBLEManager: NSObject, ObservableObject {
             report(error)
         }
         isFailingConnection = false
+        expireYieldIfNeeded()
+        if isPaused || isYielding {
+            setConnectionState(.paused)
+            if isYielding {
+                startStandbyScan()
+            }
+            return
+        }
         setConnectionState(.waitingForCamera)
         scheduleReconnect(after: 2)
     }
@@ -1340,6 +1534,21 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         resetPeripheralSession()
         isFailingConnection = false
+        expireYieldIfNeeded()
+
+        if isPaused {
+            setConnectionState(.paused)
+            log("蓝牙连接已释放，保持暂停状态。")
+            return
+        }
+
+        if isYielding {
+            setConnectionState(.paused)
+            startStandbyScan()
+            log("蓝牙连接已让出，保留低功耗被动监听等待到期自动恢复。")
+            return
+        }
+
         setConnectionState(.waitingForCamera)
 
         if let error {
@@ -1428,7 +1637,10 @@ final class LumixBLEManager: NSObject, ObservableObject {
             (LumixBLEUUIDs.gpsInformation, "GPS_INFO"),
             (LumixBLEUUIDs.gpsActionStartCommand, "GPS_CMD"),
             (LumixBLEUUIDs.gpsActionNotification, "GPS_NOTIFY"),
-            (LumixBLEUUIDs.timeInformation, "TIME_INFO")
+            (LumixBLEUUIDs.timeInformation, "TIME_INFO"),
+            (LumixBLEUUIDs.apState, "AP_STATE"),
+            (LumixBLEUUIDs.cameraOperateNotification, "CAM_OP"),
+            (LumixBLEUUIDs.currentSSID, "CURRENT_SSID")
         ]
         let propSummary = inspectList.compactMap { uuid, label -> String? in
             guard let char = characteristics[uuid] else { return nil }
@@ -1443,21 +1655,23 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     private func enableNotifications() {
-        for uuid in LumixBLEUUIDs.notifyCharacteristicUUIDs {
-            guard let characteristic = characteristics[uuid] else {
-                continue
+        let notifyCharacteristics = characteristics.values
+            .filter {
+                $0.properties.contains(.notify) ||
+                $0.properties.contains(.indicate)
             }
-            guard characteristic.properties.contains(.notify) ||
-                    characteristic.properties.contains(.indicate) else {
-                log("\(uuid.uuidString) 不支持通知。")
-                continue
-            }
+            .sorted { $0.uuid.uuidString < $1.uuid.uuidString }
 
+        for characteristic in notifyCharacteristics {
+            let uuid = characteristic.uuid
             enqueue(.setNotify(characteristic, true)) { [weak self] result in
                 if case .failure(let error) = result {
-                    self?.log(
-                        "开启 \(uuid.uuidString) 通知失败：\(error.localizedDescription)"
-                    )
+                    let isMissingCCCD = (error as? CBATTError)?.code == .attributeNotFound
+                    if !isMissingCCCD {
+                        self?.log(
+                            "开启 \(LumixBLEUUIDs.displayName(for: uuid)) 通知失败：\(error.localizedDescription)"
+                        )
+                    }
                 }
             }
         }
