@@ -233,6 +233,17 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
         ensureCentral()
         cancelReconnect()
+
+        if let central,
+           central.state == .poweredOn,
+           let peripheral,
+           peripheral.state == .connecting {
+            log("正在重置挂起中的 BLE 连接请求。")
+            central.cancelPeripheralConnection(peripheral)
+            scheduleReconnect(after: 0.5)
+            return
+        }
+
         refreshConnection()
     }
 
@@ -383,9 +394,14 @@ final class LumixBLEManager: NSObject, ObservableObject {
             return
         }
 
-        guard let retrieved = central.retrievePeripherals(
-            withIdentifiers: [targetPeripheralID]
-        ).first else {
+        let retrieved =
+            central.retrieveConnectedPeripherals(withServices: [
+                LumixBLEUUIDs.gattService,
+                LumixBLEUUIDs.advertisingService
+            ]).first(where: { $0.identifier == targetPeripheralID }) ??
+            central.retrievePeripherals(withIdentifiers: [targetPeripheralID]).first
+
+        guard let retrieved else {
             setConnectionState(.waitingForCamera)
             log("尚未从系统配件库取回相机，稍后重试。")
             scheduleReconnect(after: 5)
@@ -394,6 +410,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         peripheral = retrieved
         retrieved.delegate = self
+        log("已取回相机外设（state=\(retrieved.state.rawValue)）。")
         usePeripheral(retrieved, central: central)
     }
 
@@ -413,6 +430,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             scheduleReconnect(after: 1)
         case .disconnected:
             setConnectionState(.waitingForCamera)
+            log("已发起 BLE 连接请求。")
             central.connect(peripheral, options: nil)
         @unknown default:
             setConnectionState(.waitingForCamera)
@@ -619,7 +637,9 @@ final class LumixBLEManager: NSObject, ObservableObject {
                     )
                     return
                 }
-                self.performIdentityHandshake(key: Data(data.prefix(4)))
+                let key = Data(data.prefix(4))
+                self.log("已读取 INITIAL_INFORM 密钥（\(key.count) 字节），开始写入身份信息。")
+                self.performIdentityHandshake(key: key)
             }
         }
     }
@@ -1029,6 +1049,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
 
         self.peripheral = peripheral
+        log("BLE 物理链路已连接，开始发现 GATT 服务。")
         beginConnection(with: peripheral)
     }
 
@@ -1105,6 +1126,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
 
         primaryService = service
+        log("已发现 LUMIX GATT 服务，开始发现特征。")
         setConnectionState(.discoveringCharacteristics)
         peripheral.discoverCharacteristics(nil, for: service)
     }
@@ -1142,6 +1164,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             return
         }
 
+        log("已发现 \(characteristics.count) 个 GATT 特征，开始开启通知与身份握手。")
         setConnectionState(.handshaking)
         enableNotifications()
         beginHandshake()

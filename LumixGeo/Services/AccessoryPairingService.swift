@@ -37,6 +37,8 @@ final class AccessoryPairingService: ObservableObject {
     private var session = ASAccessorySession()
     private var hasActivated = false
     private var pendingPickerRequest = false
+    private var pendingAddedAccessory: AccessorySetupAccessory?
+    private var postDismissWorkItem: DispatchWorkItem?
 
     func activate() {
         guard !hasActivated else {
@@ -89,13 +91,16 @@ final class AccessoryPairingService: ObservableObject {
 
         let serviceDescriptor = ASDiscoveryDescriptor()
         serviceDescriptor.bluetoothServiceUUID = CBUUID(
-            string: LumixBLEUUIDs.primaryService.uuidString
+            string: LumixBLEUUIDs.advertisingService.uuidString
         )
+        serviceDescriptor.supportedOptions = .bluetoothPairingLE
+
         let panasonicDescriptor = ASDiscoveryDescriptor()
         panasonicDescriptor.bluetoothCompanyIdentifier =
             ASBluetoothCompanyIdentifier(
                 rawValue: LumixBLEConstants.panasonicCompanyIdentifier
             )
+        panasonicDescriptor.supportedOptions = .bluetoothPairingLE
 
         let image = UIImage(
             systemName: "camera.fill",
@@ -138,27 +143,60 @@ final class AccessoryPairingService: ObservableObject {
 
         case .accessoryAdded:
             if let accessory = event.accessory.flatMap(mapAccessory) {
-                onAccessoryAdded?(accessory)
+                if isPickerVisible {
+                    pendingAddedAccessory = accessory
+                } else {
+                    onAccessoryAdded?(accessory)
+                    refreshAccessories()
+                }
+            }
+
+        case .accessoryChanged:
+            guard pendingAddedAccessory == nil else {
+                return
             }
             refreshAccessories()
 
-        case .accessoryChanged:
-            refreshAccessories()
-
         case .accessoryRemoved:
+            pendingAddedAccessory = nil
+            postDismissWorkItem?.cancel()
+            postDismissWorkItem = nil
             onAccessoryRemoved?(event.accessory?.bluetoothIdentifier)
             refreshAccessories()
 
         case .pickerDidPresent:
+            postDismissWorkItem?.cancel()
+            postDismissWorkItem = nil
             setPickerVisible(true)
 
         case .pickerDidDismiss:
             setPickerVisible(false)
-            refreshAccessories()
+            let added = pendingAddedAccessory
+            pendingAddedAccessory = nil
+
+            postDismissWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self else {
+                    return
+                }
+                self.postDismissWorkItem = nil
+                if let added {
+                    self.onAccessoryAdded?(added)
+                }
+                self.refreshAccessories()
+            }
+            postDismissWorkItem = workItem
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + (added == nil ? 0 : 0.4),
+                execute: workItem
+            )
 
         case .invalidated:
             isActive = false
             hasActivated = false
+            pendingAddedAccessory = nil
+            postDismissWorkItem?.cancel()
+            postDismissWorkItem = nil
             setPickerVisible(false)
             publishError(event.error?.localizedDescription ?? "配件会话已失效。")
             session = ASAccessorySession()
