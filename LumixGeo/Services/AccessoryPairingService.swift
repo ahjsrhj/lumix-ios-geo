@@ -93,14 +93,12 @@ final class AccessoryPairingService: ObservableObject {
         serviceDescriptor.bluetoothServiceUUID = CBUUID(
             string: LumixBLEUUIDs.advertisingService.uuidString
         )
-        serviceDescriptor.supportedOptions = .bluetoothPairingLE
 
         let panasonicDescriptor = ASDiscoveryDescriptor()
         panasonicDescriptor.bluetoothCompanyIdentifier =
             ASBluetoothCompanyIdentifier(
                 rawValue: LumixBLEConstants.panasonicCompanyIdentifier
             )
-        panasonicDescriptor.supportedOptions = .bluetoothPairingLE
 
         let image = UIImage(
             systemName: "camera.fill",
