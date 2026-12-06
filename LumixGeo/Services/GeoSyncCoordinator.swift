@@ -48,6 +48,7 @@ final class GeoSyncCoordinator: ObservableObject {
     @Published private(set) var powerMode: LocationPowerMode
     @Published private(set) var autoTimeSyncEnabled: Bool
     @Published private(set) var notificationsEnabled: Bool
+    @Published private(set) var autoYieldOnWiFiEnabled: Bool
 
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var connectionState: LumixBLEConnectionState = .idle
@@ -99,6 +100,7 @@ final class GeoSyncCoordinator: ObservableObject {
         powerMode = cameraStore.powerMode
         autoTimeSyncEnabled = cameraStore.autoTimeSyncEnabled
         notificationsEnabled = cameraStore.notificationsEnabled
+        autoYieldOnWiFiEnabled = cameraStore.autoYieldOnWiFiEnabled
         yieldResumeDate = cameraStore.yieldResumeDate
         locationAuthorization = locationService.authorizationStatus
         if cameraStore.camera == nil {
@@ -256,7 +258,10 @@ final class GeoSyncCoordinator: ObservableObject {
         }
     }
 
-    func pauseConnectionForTransfer(minutes: Int = 15) {
+    func pauseConnectionForTransfer(
+        minutes: Int = 15,
+        reason: String? = nil
+    ) {
         guard pairedCamera != nil else {
             return
         }
@@ -267,7 +272,8 @@ final class GeoSyncCoordinator: ObservableObject {
         cameraStore.setYieldResumeDate(resumeAt)
         cameraGPSEnabled = false
         stopSyncing(state: .pausedForTransfer)
-        bleManager.setYieldUntil(resumeAt, reason: "让出给 Wi-Fi 传图 \(minutes) 分钟")
+        let yieldReason = reason ?? "让出给 Wi-Fi 传图 \(minutes) 分钟"
+        bleManager.setYieldUntil(resumeAt, reason: yieldReason)
         scheduleYieldResumeTimer(until: resumeAt)
     }
 
@@ -350,6 +356,18 @@ final class GeoSyncCoordinator: ObservableObject {
                 self.lastError = "通知权限未授予，无法发送同步提示。"
             }
         }
+    }
+
+    func setAutoYieldOnWiFiEnabled(_ enabled: Bool) {
+        guard autoYieldOnWiFiEnabled != enabled else {
+            return
+        }
+        autoYieldOnWiFiEnabled = enabled
+        cameraStore.setAutoYieldOnWiFiEnabled(enabled)
+        eventLog.log(
+            "相机开启 Wi-Fi 时自动让出已\(enabled ? "开启" : "关闭")。",
+            category: "设置"
+        )
     }
 
     func reconnectNow() {
@@ -1183,6 +1201,28 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
         didReceiveGPSAction action: LumixGPSAction
     ) {
         handleGPSAction(action)
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveAPState state: UInt8
+    ) {
+        // DC-S9 FW 2.01 实测：相机手动开启 Wi-Fi 进入连接/待配对时推送 AP_STATE = 0x01；
+        // 若继续占用 BLE，其他设备通过 Wi-Fi 配对（req_acc_e）会收到 err_others_requesting。
+        guard state == 0x01,
+              autoYieldOnWiFiEnabled,
+              syncEnabled,
+              !isYieldingConnection else {
+            return
+        }
+        eventLog.log(
+            "检测到相机已开启 Wi-Fi（AP_STATE=0x01），自动让出蓝牙连接 15 分钟。",
+            category: "BLE"
+        )
+        pauseConnectionForTransfer(
+            minutes: 15,
+            reason: "检测到相机开启 Wi-Fi，自动让出 15 分钟"
+        )
     }
 
     func bleManager(

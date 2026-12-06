@@ -116,6 +116,7 @@ protocol LumixBLEManagerDelegate: AnyObject {
         didUpdateIdentity identity: LumixCameraIdentity
     )
     func bleManager(_ manager: LumixBLEManager, didReceiveGPSAction action: LumixGPSAction)
+    func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8)
     func bleManager(_ manager: LumixBLEManager, didFailWithError error: Error)
     func bleManager(_ manager: LumixBLEManager, didLog message: String)
 }
@@ -1112,8 +1113,11 @@ final class LumixBLEManager: NSObject, ObservableObject {
         case LumixBLEUUIDs.actionModeResult:
             log("相机动作模式结果：\(value.lumixHexString)")
 
-        case LumixBLEUUIDs.apState,
-             LumixBLEUUIDs.cameraOperateNotification,
+        case LumixBLEUUIDs.apState:
+            log("收到相机状态通知 AP_STATE：\(value.lumixHexString)")
+            delegate?.bleManager(self, didReceiveAPState: firstByte)
+
+        case LumixBLEUUIDs.cameraOperateNotification,
              LumixBLEUUIDs.autoTransferStartNotify,
              LumixBLEUUIDs.imageTransferNotification:
             log("收到相机状态通知 \(LumixBLEUUIDs.displayName(for: characteristic.uuid))：\(value.lumixHexString)")

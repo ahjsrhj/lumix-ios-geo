@@ -295,6 +295,20 @@ struct ContentView: View {
 
             Toggle(
                 isOn: Binding(
+                    get: { coordinator.autoYieldOnWiFiEnabled },
+                    set: { coordinator.setAutoYieldOnWiFiEnabled($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("相机开 Wi-Fi 时自动让出 15 分钟")
+                    Text("检测到相机启动 Wi-Fi 时自动断开蓝牙，避免其他传图工具提示被占用，15 分钟后后台自动恢复。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle(
+                isOn: Binding(
                     get: { coordinator.autoTimeSyncEnabled },
                     set: { coordinator.setAutoTimeSyncEnabled($0) }
                 )

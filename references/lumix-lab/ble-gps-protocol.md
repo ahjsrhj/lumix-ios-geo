@@ -178,6 +178,8 @@ unix = 1796548110, lat = 31.230416, lon = 121.473701, alt = 12.9
 - `INITIAL_INFORM -> APP_UUID -> APP_INFO -> FRIENDLY_NAME` 异或握手闭环与相机信息读取（`DC-S9 · FW 2.01`）。
 - 特征真实属性：`GPS_INFO=W, GPS_CMD=W, GPS_NOTIFY=N, TIME_INFO=W`；Notify 特征无 CCCD（`0x2902`）但仍正常推送 `GPS_ACTION_NOTIFICATION = 0x01`。
 - `GPS_INFORMATION` 以 `.withResponse` 写入约 60 ms 确认，S9 屏幕 GPS 图标点亮，实拍照片 EXIF 包含地理坐标。
+- `AP_STATE`（`dcba3a74-80bc-4919-8ef4-0c9f99cc20dd`，属性 `N`）：相机手动开启 Wi-Fi 进入连接/待配对态时推送 `0x01`，关机前推送 `0x05`；若 BLE 继续占用，其他 Wi-Fi 客户端发 `req_acc_e` 会收到 `err_others_requesting`。据此 iOS 端在收到 `AP_STATE = 0x01` 时自动断开 BLE 并让出 15 分钟。
+- 关机断连（`GPS_ACTION_NOTIFICATION = 0x02` → 2 秒后断开）与重启轮换随机地址（RPA）后台自动认回重连均已通过真机实测。
 
 ### 仍待真机补充验证项
 

@@ -16,6 +16,7 @@ enum LumixBLEUUIDs {
     static let actionModeResult = CBUUID(string: "6C875728-7636-425E-818A-F1D93A39E075")
     static let apState = CBUUID(string: "DCBA3A74-80BC-4919-8EF4-0C9F99CC20DD")
     static let autoTransferStartNotify = CBUUID(string: "52F8C131-DD62-4E34-9283-3086DB261FAD")
+    static let sdCardRemovedNotify = CBUUID(string: "CA1B02CB-0CDD-42FB-ABA4-A4212E019FFB")
     static let cameraOperateNotification = CBUUID(string: "16726C35-52EF-4D00-868D-099549A90D9B")
     static let imageTransferNotification = CBUUID(string: "0B29969B-A89A-4636-8E63-575D416663D6")
     static let currentSSID = CBUUID(string: "AD390B65-5607-4C01-9A9F-73E9006F9635")
@@ -66,6 +67,8 @@ enum LumixBLEUUIDs {
             return "AP_STATE"
         case autoTransferStartNotify:
             return "AUTO_TRANSFER_START_NOTIFY"
+        case sdCardRemovedNotify:
+            return "SD_CARD_REMOVED_NOTIFY"
         case cameraOperateNotification:
             return "CAMERA_OPERATE_NOTIFICATION"
         case gpsActionNotification:

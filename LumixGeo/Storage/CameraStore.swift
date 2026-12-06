@@ -174,6 +174,7 @@ final class CameraStore: ObservableObject {
     @Published private(set) var powerMode: LocationPowerMode
     @Published private(set) var autoTimeSyncEnabled: Bool
     @Published private(set) var notificationsEnabled: Bool
+    @Published private(set) var autoYieldOnWiFiEnabled: Bool
     @Published private(set) var cachedLocation: CachedLocation?
     @Published private(set) var yieldResumeDate: Date?
 
@@ -190,6 +191,7 @@ final class CameraStore: ObservableObject {
         static let powerMode = "lumixgeo.powerMode"
         static let autoTimeSyncEnabled = "lumixgeo.autoTimeSyncEnabled"
         static let notificationsEnabled = "lumixgeo.notificationsEnabled"
+        static let autoYieldOnWiFiEnabled = "lumixgeo.autoYieldOnWiFiEnabled"
         static let cachedLocation = "lumixgeo.cachedLocation"
         static let yieldResumeDate = "lumixgeo.yieldResumeDate"
     }
@@ -206,6 +208,8 @@ final class CameraStore: ObservableObject {
             defaults.object(forKey: Keys.autoTimeSyncEnabled) as? Bool ?? false
         notificationsEnabled =
             defaults.object(forKey: Keys.notificationsEnabled) as? Bool ?? false
+        autoYieldOnWiFiEnabled =
+            defaults.object(forKey: Keys.autoYieldOnWiFiEnabled) as? Bool ?? true
         cachedLocation = Self.decode(
             CachedLocation.self,
             key: Keys.cachedLocation,
@@ -335,6 +339,11 @@ final class CameraStore: ObservableObject {
     func setNotificationsEnabled(_ enabled: Bool) {
         notificationsEnabled = enabled
         defaults.set(enabled, forKey: Keys.notificationsEnabled)
+    }
+
+    func setAutoYieldOnWiFiEnabled(_ enabled: Bool) {
+        autoYieldOnWiFiEnabled = enabled
+        defaults.set(enabled, forKey: Keys.autoYieldOnWiFiEnabled)
     }
 
     func saveCachedLocation(_ location: CachedLocation) {
