@@ -149,10 +149,9 @@ final class LumixBLEManager: NSObject, ObservableObject {
     private var discoveredByID: [UUID: LumixDiscoveredCamera] = [:]
     private var loggedDiscoveryIDs: Set<UUID> = []
     private var wantsScan = false
-    private var isConnectAssistScan = false
-    private var connectAssistWorkItem: DispatchWorkItem?
-    private var connectAssistStopWorkItem: DispatchWorkItem?
-    private var connectAssistLoggedIDs: Set<UUID> = []
+    private var isStandbyScanActive = false
+    private var standbyResumeWorkItem: DispatchWorkItem?
+    private var standbyLoggedIDs: Set<UUID> = []
     private var primaryService: CBService?
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
     private var targetPeripheralID: UUID?
@@ -226,7 +225,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     func clearTarget() {
-        stopConnectAssist()
+        stopStandbyScan()
         stopScanning()
         targetPeripheralID = nil
         targetAddressToken = nil
@@ -264,7 +263,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     func startScanning() {
-        stopConnectAssist()
+        stopStandbyScan()
         ensureCentral()
         discoveredPeripherals.removeAll()
         discoveredByID.removeAll()
@@ -436,12 +435,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         guard let retrieved else {
             setConnectionState(.waitingForCamera)
-            log("尚未从系统缓存取回相机，启动广播探测。")
-            if targetAddressToken != nil {
-                scheduleConnectAssist(delay: 0)
-            } else {
-                scheduleReconnect(after: 5)
-            }
+            log("尚未从系统缓存取回相机，开启低功耗服务过滤等待相机广播。")
+            startStandbyScan()
             return
         }
 
@@ -465,6 +460,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             beginConnection(with: peripheral)
         case .connecting:
             setConnectionState(.waitingForCamera)
+            startStandbyScan()
         case .disconnecting:
             setConnectionState(.waitingForCamera)
             scheduleReconnect(after: 1)
@@ -472,7 +468,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             setConnectionState(.waitingForCamera)
             log("已发起 BLE 连接请求。")
             central.connect(peripheral, options: nil)
-            scheduleConnectAssist()
+            startStandbyScan()
         @unknown default:
             setConnectionState(.waitingForCamera)
             scheduleReconnect(after: 2)
@@ -492,7 +488,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
 
         peripheral.delegate = self
-        stopConnectAssist()
+        stopStandbyScan()
         isFailingConnection = false
         nextReconnectDelay = 0
         resetPeripheralSession()
@@ -539,58 +535,54 @@ final class LumixBLEManager: NSObject, ObservableObject {
         reconnectWorkItem = nil
     }
 
-    private func scheduleConnectAssist(delay: TimeInterval = 2) {
-        stopConnectAssist()
-        guard targetPeripheralID != nil, !wantsScan else {
+    private func startStandbyScan() {
+        standbyResumeWorkItem?.cancel()
+        standbyResumeWorkItem = nil
+
+        guard let central,
+              central.state == .poweredOn,
+              targetPeripheralID != nil,
+              !isConnected,
+              !wantsScan else {
             return
         }
 
+        if isStandbyScanActive && central.isScanning {
+            return
+        }
+
+        isStandbyScanActive = true
+        standbyLoggedIDs.removeAll()
+        central.scanForPeripherals(
+            withServices: [LumixBLEUUIDs.advertisingService],
+            options: nil
+        )
+        log("已开启低功耗后台广播监听，等待相机开机自动重连。")
+    }
+
+    private func scheduleStandbyScanResume(after delay: TimeInterval) {
+        standbyResumeWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else {
                 return
             }
-            self.connectAssistWorkItem = nil
-            guard let central = self.central,
-                  central.state == .poweredOn,
-                  let targetID = self.targetPeripheralID,
+            self.standbyResumeWorkItem = nil
+            guard self.targetPeripheralID != nil,
                   !self.isConnected,
                   !self.wantsScan else {
                 return
             }
-
-            let stateRaw = self.peripheral?.state.rawValue ?? -1
-            self.log("未立即建立连接（state=\(stateRaw)），启动 6 秒广播探测。")
-            self.isConnectAssistScan = true
-            self.connectAssistLoggedIDs.removeAll()
-            central.scanForPeripherals(
-                withServices: [LumixBLEUUIDs.advertisingService],
-                options: nil
-            )
-
-            let stopItem = DispatchWorkItem { [weak self] in
-                guard let self, self.isConnectAssistScan else {
-                    return
-                }
-                let seen = self.connectAssistLoggedIDs.count
-                self.stopConnectAssist()
-                self.log(
-                    "辅助扫描结束（共探测到 \(seen) 个外设，目标 \(String(targetID.uuidString.prefix(8)))）。"
-                )
-            }
-            self.connectAssistStopWorkItem = stopItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: stopItem)
+            self.startStandbyScan()
         }
-        connectAssistWorkItem = workItem
+        standbyResumeWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    private func stopConnectAssist() {
-        connectAssistWorkItem?.cancel()
-        connectAssistWorkItem = nil
-        connectAssistStopWorkItem?.cancel()
-        connectAssistStopWorkItem = nil
-        if isConnectAssistScan {
-            isConnectAssistScan = false
+    private func stopStandbyScan() {
+        standbyResumeWorkItem?.cancel()
+        standbyResumeWorkItem = nil
+        if isStandbyScanActive {
+            isStandbyScanActive = false
             if !wantsScan, let central, central.state == .poweredOn, central.isScanning {
                 central.stopScan()
             }
@@ -986,7 +978,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             }
 
         case .poweredOff, .resetting, .unauthorized, .unsupported:
-            stopConnectAssist()
+            stopStandbyScan()
             stopScanning()
             cancelReconnect()
             isFailingConnection = false
@@ -1025,8 +1017,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
         advertisementData: [String: Any],
         rssi: NSNumber
     ) {
-        if isConnectAssistScan {
-            handleConnectAssistDiscover(
+        if wantsScan {
+            handleManualScanDiscover(
                 central,
                 peripheral: peripheral,
                 advertisementData: advertisementData,
@@ -1035,9 +1027,22 @@ final class LumixBLEManager: NSObject, ObservableObject {
             return
         }
 
-        guard wantsScan else {
-            return
+        if isStandbyScanActive || (targetPeripheralID != nil && !isConnected) {
+            handleStandbyDiscover(
+                central,
+                peripheral: peripheral,
+                advertisementData: advertisementData,
+                rssi: rssi
+            )
         }
+    }
+
+    private func handleManualScanDiscover(
+        _ central: CBCentralManager,
+        peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi: NSNumber
+    ) {
 
         let serviceUUIDs =
             (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []) +
@@ -1092,12 +1097,17 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
     }
 
-    private func handleConnectAssistDiscover(
+    private func handleStandbyDiscover(
         _ central: CBCentralManager,
         peripheral: CBPeripheral,
         advertisementData: [String: Any],
         rssi: NSNumber
     ) {
+        guard targetPeripheralID != nil, !isConnected else {
+            stopStandbyScan()
+            return
+        }
+
         let serviceUUIDs =
             (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []) +
             (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
@@ -1111,11 +1121,11 @@ final class LumixBLEManager: NSObject, ObservableObject {
         let cleanName = Self.cleanAdvertisedName(rawName) ?? rawName ?? "无"
         let shortID = String(peripheral.identifier.uuidString.prefix(8))
 
-        if connectAssistLoggedIDs.insert(peripheral.identifier).inserted {
+        if standbyLoggedIDs.insert(peripheral.identifier).inserted {
             let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ",")
             let mfgSummary = manufacturerData?.lumixHexString ?? "无"
             log(
-                "探测到外设 id=\(shortID) name=\(cleanName) connectable=\(connectable.map(String.init) ?? "nil") RSSI=\(rssi.intValue) services=[\(serviceList)] mfg=[\(mfgSummary)]"
+                "后台监听发现相机 id=\(shortID) name=\(cleanName) connectable=\(connectable.map(String.init) ?? "nil") RSSI=\(rssi.intValue) services=[\(serviceList)] mfg=[\(mfgSummary)]"
             )
         }
 
@@ -1127,20 +1137,23 @@ final class LumixBLEManager: NSObject, ObservableObject {
             return
         }
 
-        stopConnectAssist()
+        stopStandbyScan()
+        if let previous = self.peripheral, previous.identifier != peripheral.identifier {
+            central.cancelPeripheralConnection(previous)
+        }
         if !matchedByID {
             targetPeripheralID = peripheral.identifier
             delegate?.bleManager(self, didResolvePeripheralID: peripheral.identifier)
-            log("通过松下地址标识匹配到相机新随机地址，更新外设 ID。")
+            log("相机重启切换随机地址，已通过松下地址标识自动认回。")
         }
         self.peripheral = peripheral
         peripheral.delegate = self
         if peripheral.state == .connected {
             beginConnection(with: peripheral)
         } else {
-            log("探测命中目标相机，发起 BLE 连接请求。")
-            central.cancelPeripheralConnection(peripheral)
+            log("发现目标相机开机，自动发起 BLE 连接。")
             central.connect(peripheral, options: nil)
+            scheduleStandbyScanResume(after: 10)
         }
     }
 
@@ -1209,6 +1222,13 @@ final class LumixBLEManager: NSObject, ObservableObject {
         _ central: CBCentralManager,
         dict: [String: Any]
     ) {
+        if let restoredScanServices = dict[
+            CBCentralManagerRestoredStateScanServicesKey
+        ] as? [CBUUID], !restoredScanServices.isEmpty {
+            isStandbyScanActive = true
+            log("已接管系统恢复的后台蓝牙广播监听。")
+        }
+
         guard let restored = dict[
             CBCentralManagerRestoredStatePeripheralsKey
         ] as? [CBPeripheral], !restored.isEmpty else {
