@@ -21,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -58,22 +58,27 @@ jobs:
           mkdir -p "$PACKAGE_ROOT/Payload"
           cp -R "$APP_PATH" "$PACKAGE_ROOT/Payload/"
 
-          IPA_PATH="$RUNNER_TEMP/LumixGeo-${GITHUB_REF_NAME}.ipa"
+          IPA_NAME="LumixGeo-${GITHUB_REF_NAME}.ipa"
+          IPA_PATH="$RUNNER_TEMP/$IPA_NAME"
           (
             cd "$PACKAGE_ROOT"
             zip -qry "$IPA_PATH" Payload
           )
 
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
-          shasum -a 256 "$IPA_PATH" | tee "$IPA_PATH.sha256"
+          echo "IPA_SHA256_PATH=$IPA_PATH.sha256" >> "$GITHUB_ENV"
+          (
+            cd "$RUNNER_TEMP"
+            shasum -a 256 "$IPA_NAME" | tee "$IPA_NAME.sha256"
+          )
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LumixGeo-${{ github.ref_name }}
           path: |
             ${{ env.IPA_PATH }}
-            ${{ env.IPA_PATH }}.sha256
+            ${{ env.IPA_SHA256_PATH }}
           if-no-files-found: error
           retention-days: 14
 
@@ -84,9 +89,9 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$IPA_PATH" "$IPA_PATH.sha256" --clobber
+            gh release upload "$GITHUB_REF_NAME" "$IPA_PATH" "$IPA_SHA256_PATH" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$IPA_PATH" "$IPA_PATH.sha256" \
+            gh release create "$GITHUB_REF_NAME" "$IPA_PATH" "$IPA_SHA256_PATH" \
               --title "$GITHUB_REF_NAME" \
               --generate-notes
           fi
