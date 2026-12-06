@@ -38,7 +38,6 @@ final class GeoSyncCoordinator: ObservableObject {
     let eventLog: EventLogStore
     let locationService: OnDemandLocationService
     let bleManager: LumixBLEManager
-    let pairingService: AccessoryPairingService
     let notificationService: NotificationService
 
     @Published private(set) var pairedCamera: PairedCamera?
@@ -83,7 +82,6 @@ final class GeoSyncCoordinator: ObservableObject {
         eventLog = EventLogStore()
         locationService = OnDemandLocationService()
         bleManager = LumixBLEManager()
-        pairingService = AccessoryPairingService()
         notificationService = NotificationService()
 
         pairedCamera = cameraStore.camera
@@ -114,32 +112,6 @@ final class GeoSyncCoordinator: ObservableObject {
         }
         locationService.isConnectionActive = { [weak self] in
             self?.bleManager.isConnected == true
-        }
-
-        pairingService.onAccessoryAdded = { [weak self] accessory in
-            Task { @MainActor [weak self] in
-                self?.bindAccessory(accessory)
-            }
-        }
-        pairingService.onAccessoryRemoved = { [weak self] identifier in
-            Task { @MainActor [weak self] in
-                self?.handleAccessoryRemoved(identifier)
-            }
-        }
-        pairingService.onAccessoriesChanged = { [weak self] accessories in
-            Task { @MainActor [weak self] in
-                self?.handleAccessoriesChanged(accessories)
-            }
-        }
-        pairingService.onPickerVisibilityChanged = { [weak self] visible in
-            Task { @MainActor [weak self] in
-                self?.isPickerVisible = visible
-            }
-        }
-        pairingService.onError = { [weak self] message in
-            Task { @MainActor [weak self] in
-                self?.handlePairingError(message)
-            }
         }
     }
 
@@ -175,12 +147,6 @@ final class GeoSyncCoordinator: ObservableObject {
 
     func requestAlwaysLocation() {
         locationService.requestAlwaysAuthorization()
-    }
-
-    func showPairingPicker() {
-        stopBluetoothScan()
-        pairingError = nil
-        pairingService.showPicker()
     }
 
     func startBluetoothScan() {

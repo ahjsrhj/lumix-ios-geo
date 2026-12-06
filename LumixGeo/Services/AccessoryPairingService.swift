@@ -34,18 +34,31 @@ final class AccessoryPairingService: ObservableObject {
     var onPickerVisibilityChanged: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
 
-    private var session = ASAccessorySession()
+    private var session: ASAccessorySession?
     private var hasActivated = false
     private var pendingPickerRequest = false
     private var pendingAddedAccessory: AccessorySetupAccessory?
     private var postDismissWorkItem: DispatchWorkItem?
 
+    private var isConfiguredInInfoPlist: Bool {
+        let supports = Bundle.main.object(
+            forInfoDictionaryKey: "NSAccessorySetupKitSupports"
+        ) as? [String]
+        return supports?.contains("Bluetooth") == true
+    }
+
     func activate() {
+        guard isConfiguredInInfoPlist else {
+            publishError("当前构建未启用系统配件配对，请使用蓝牙扫描连接。")
+            return
+        }
         guard !hasActivated else {
             return
         }
         hasActivated = true
-        session.activate(on: DispatchQueue.main) { [weak self] event in
+        let newSession = session ?? ASAccessorySession()
+        session = newSession
+        newSession.activate(on: DispatchQueue.main) { [weak self] event in
             MainActor.assumeIsolated {
                 self?.handleSessionEvent(event: event)
             }
@@ -66,7 +79,8 @@ final class AccessoryPairingService: ObservableObject {
         id: UUID,
         completion: @escaping @MainActor @Sendable (Result<Void, Error>) -> Void
     ) {
-        guard let accessory = session.accessories.first(where: {
+        guard let session,
+              let accessory = session.accessories.first(where: {
             $0.bluetoothIdentifier == id
         }) else {
             completion(.failure(AccessoryPairingError.notFound))
@@ -118,6 +132,9 @@ final class AccessoryPairingService: ObservableObject {
             descriptor: panasonicDescriptor
         )
 
+        guard let session else {
+            return
+        }
         session.showPicker(for: [serviceItem, panasonicItem]) { [weak self] error in
             guard let error else {
                 return
@@ -197,7 +214,7 @@ final class AccessoryPairingService: ObservableObject {
             postDismissWorkItem = nil
             setPickerVisible(false)
             publishError(event.error?.localizedDescription ?? "配件会话已失效。")
-            session = ASAccessorySession()
+            session = nil
 
         case .pickerSetupFailed:
             publishError(event.error?.localizedDescription ?? "配件配对失败。")
@@ -208,7 +225,7 @@ final class AccessoryPairingService: ObservableObject {
     }
 
     private func refreshAccessories() {
-        let mapped = session.accessories.compactMap(mapAccessory)
+        let mapped = (session?.accessories ?? []).compactMap(mapAccessory)
         accessories = mapped
         onAccessoriesChanged?(mapped)
     }
