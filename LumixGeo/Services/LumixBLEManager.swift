@@ -47,6 +47,18 @@ struct LumixCameraIdentity: Equatable {
     var serialNumber: String?
 }
 
+struct LumixDiscoveredCamera: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    let rawName: String?
+    let rssi: Int
+    let isPairingMode: Bool
+    let hasLumixService: Bool
+    let hasPanasonicManufacturerData: Bool
+    let manufacturerDataHex: String?
+    let lastSeen: Date
+}
+
 enum LumixBLEError: LocalizedError {
     case notConnected
     case notReady
@@ -83,6 +95,11 @@ protocol LumixBLEManagerDelegate: AnyObject {
         _ manager: LumixBLEManager,
         didChangeConnectionState state: LumixBLEConnectionState
     )
+    func bleManager(_ manager: LumixBLEManager, didChangeScanning isScanning: Bool)
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didUpdateDiscoveredCameras cameras: [LumixDiscoveredCamera]
+    )
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
     func bleManager(
         _ manager: LumixBLEManager,
@@ -110,6 +127,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var connectionState: LumixBLEConnectionState = .idle
     @Published private(set) var cameraIdentity = LumixCameraIdentity()
+    @Published private(set) var isScanning = false
+    @Published private(set) var discoveredCameras: [LumixDiscoveredCamera] = []
 
     weak var delegate: LumixBLEManagerDelegate?
 
@@ -124,6 +143,10 @@ final class LumixBLEManager: NSObject, ObservableObject {
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var pendingCancelPeripherals: [CBPeripheral] = []
+    private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
+    private var discoveredByID: [UUID: LumixDiscoveredCamera] = [:]
+    private var loggedDiscoveryIDs: Set<UUID> = []
+    private var wantsScan = false
     private var primaryService: CBService?
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
     private var targetPeripheralID: UUID?
@@ -159,6 +182,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     func updateTarget(peripheralID: UUID?, clientUUID: UUID) {
+        stopScanning()
         let targetChanged = targetPeripheralID != peripheralID
         if targetChanged {
             cameraIdentity = LumixCameraIdentity()
@@ -188,6 +212,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     func clearTarget() {
+        stopScanning()
         targetPeripheralID = nil
         cameraIdentity = LumixCameraIdentity()
         cancelReconnect()
@@ -209,6 +234,73 @@ final class LumixBLEManager: NSObject, ObservableObject {
         ensureCentral()
         cancelReconnect()
         refreshConnection()
+    }
+
+    func startScanning() {
+        ensureCentral()
+        discoveredPeripherals.removeAll()
+        discoveredByID.removeAll()
+        loggedDiscoveryIDs.removeAll()
+        publishDiscoveredCameras()
+        wantsScan = true
+
+        guard let central else {
+            return
+        }
+
+        if central.state == .poweredOn {
+            beginCentralScan(central)
+        } else {
+            log("正在等待蓝牙就绪后开始扫描 LUMIX 相机。")
+        }
+    }
+
+    func stopScanning() {
+        wantsScan = false
+        if let central, central.state == .poweredOn, central.isScanning {
+            central.stopScan()
+        }
+        if isScanning {
+            isScanning = false
+            delegate?.bleManager(self, didChangeScanning: false)
+        }
+    }
+
+    @discardableResult
+    func selectDiscoveredCamera(
+        id: UUID,
+        clientUUID: UUID
+    ) -> LumixDiscoveredCamera? {
+        let discovered = discoveredByID[id]
+        let scannedPeripheral = discoveredPeripherals[id]
+
+        stopScanning()
+        cameraIdentity = LumixCameraIdentity()
+        self.clientUUID = clientUUID
+        targetPeripheralID = id
+        ensureCentral()
+
+        if let currentPeripheral = peripheral,
+           currentPeripheral.identifier != id {
+            cancelReconnect()
+            central?.cancelPeripheralConnection(currentPeripheral)
+            peripheral = nil
+            resetPeripheralSession()
+        }
+
+        if let scannedPeripheral, let central {
+            peripheral = scannedPeripheral
+            scannedPeripheral.delegate = self
+            if central.state == .poweredOn {
+                usePeripheral(scannedPeripheral, central: central)
+            } else {
+                setConnectionState(.bluetoothUnavailable)
+            }
+        } else {
+            refreshConnection()
+        }
+
+        return discovered
     }
 
     func sendGPSStartCommand() {
@@ -734,8 +826,12 @@ final class LumixBLEManager: NSObject, ObservableObject {
             } else {
                 refreshConnection()
             }
+            if wantsScan {
+                beginCentralScan(central)
+            }
 
         case .poweredOff, .resetting, .unauthorized, .unsupported:
+            stopScanning()
             cancelReconnect()
             isFailingConnection = false
             nextReconnectDelay = 0
@@ -750,6 +846,131 @@ final class LumixBLEManager: NSObject, ObservableObject {
         @unknown default:
             setConnectionState(.bluetoothUnavailable)
         }
+    }
+
+    private func beginCentralScan(_ central: CBCentralManager) {
+        guard central.state == .poweredOn else {
+            return
+        }
+        central.scanForPeripherals(
+            withServices: nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+        )
+        if !isScanning {
+            isScanning = true
+            delegate?.bleManager(self, didChangeScanning: true)
+            log("已开始扫描附近的 LUMIX 相机。")
+        }
+    }
+
+    private func handleDidDiscover(
+        _ central: CBCentralManager,
+        peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi: NSNumber
+    ) {
+        guard wantsScan else {
+            return
+        }
+
+        let serviceUUIDs =
+            (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []) +
+            (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+        let hasLumixService = serviceUUIDs.contains(LumixBLEUUIDs.primaryService)
+
+        let manufacturerData =
+            advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let hasPanasonicManufacturerData: Bool
+        let isPairingMode: Bool
+        if let manufacturerData, manufacturerData.count >= 2 {
+            let base = manufacturerData.startIndex
+            let companyID =
+                UInt16(manufacturerData[base]) |
+                (UInt16(manufacturerData[base + 1]) << 8)
+            hasPanasonicManufacturerData =
+                companyID == LumixBLEConstants.panasonicCompanyIdentifier
+            let payload = manufacturerData.dropFirst(2)
+            isPairingMode = hasPanasonicManufacturerData && payload.contains(0x03)
+        } else {
+            hasPanasonicManufacturerData = false
+            isPairingMode = false
+        }
+
+        let rawLocalName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+        let rawName = rawLocalName ?? peripheral.name
+        let cleanedName = Self.cleanAdvertisedName(rawName)
+        let upperName = (cleanedName ?? rawName ?? "").uppercased()
+        let nameLooksLikeLumix =
+            upperName.contains("LUMIX") ||
+            upperName.hasPrefix("DC-S") ||
+            upperName.hasPrefix("DC-G") ||
+            upperName.hasPrefix("DC-B")
+
+        guard hasLumixService || hasPanasonicManufacturerData || nameLooksLikeLumix else {
+            return
+        }
+
+        let rssiValue = rssi.intValue == 127 ? -100 : rssi.intValue
+        let item = LumixDiscoveredCamera(
+            id: peripheral.identifier,
+            name: cleanedName ?? "LUMIX 相机",
+            rawName: rawName,
+            rssi: rssiValue,
+            isPairingMode: isPairingMode,
+            hasLumixService: hasLumixService,
+            hasPanasonicManufacturerData: hasPanasonicManufacturerData,
+            manufacturerDataHex: manufacturerData?.lumixHexString,
+            lastSeen: Date()
+        )
+
+        discoveredPeripherals[peripheral.identifier] = peripheral
+        discoveredByID[peripheral.identifier] = item
+        publishDiscoveredCameras()
+
+        if loggedDiscoveryIDs.insert(peripheral.identifier).inserted {
+            let serviceList = serviceUUIDs.map(\.uuidString).joined(separator: ",")
+            let mfgSummary = manufacturerData?.lumixHexString ?? "无"
+            log(
+                "发现相机 \(item.name) · RSSI \(rssiValue) dBm · 配对态=\(isPairingMode) · 服务=[\(serviceList)] · 厂商=[\(mfgSummary)]"
+            )
+        }
+    }
+
+    private func publishDiscoveredCameras() {
+        let sorted = discoveredByID.values.sorted { lhs, rhs in
+            let lhsStrong = lhs.hasLumixService || lhs.hasPanasonicManufacturerData
+            let rhsStrong = rhs.hasLumixService || rhs.hasPanasonicManufacturerData
+            if lhsStrong != rhsStrong {
+                return lhsStrong
+            }
+            if lhs.isPairingMode != rhs.isPairingMode {
+                return lhs.isPairingMode
+            }
+            if lhs.rssi != rhs.rssi {
+                return lhs.rssi > rhs.rssi
+            }
+            return lhs.name < rhs.name
+        }
+        discoveredCameras = sorted
+        delegate?.bleManager(self, didUpdateDiscoveredCameras: sorted)
+    }
+
+    private static func cleanAdvertisedName(_ rawName: String?) -> String? {
+        guard let rawName, !rawName.isEmpty else {
+            return nil
+        }
+
+        var bytes = Array(rawName.utf8)
+        // LUMIX 相机广播的 Local Name 末尾常附带 0x0A ('\n') + 1 字节状态/机型码。
+        if bytes.count >= 2, bytes[bytes.count - 2] == 0x0A {
+            bytes.removeLast(2)
+        }
+
+        let decoded = String(bytes: bytes, encoding: .utf8) ?? rawName
+        let cleaned = decoded
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
     }
 
     private func handleWillRestoreState(
@@ -1018,6 +1239,22 @@ extension LumixBLEManager: CBCentralManagerDelegate {
     ) {
         MainActor.assumeIsolated {
             handleWillRestoreState(central, dict: dict)
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        MainActor.assumeIsolated {
+            handleDidDiscover(
+                central,
+                peripheral: peripheral,
+                advertisementData: advertisementData,
+                rssi: RSSI
+            )
         }
     }
 

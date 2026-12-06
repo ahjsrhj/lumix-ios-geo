@@ -60,6 +60,8 @@ final class GeoSyncCoordinator: ObservableObject {
 
     @Published private(set) var pairingError: String?
     @Published private(set) var isPickerVisible = false
+    @Published private(set) var isScanning = false
+    @Published private(set) var discoveredCameras: [LumixDiscoveredCamera] = []
     @Published private(set) var lastError: String?
 
     private var hasStarted = false
@@ -176,12 +178,59 @@ final class GeoSyncCoordinator: ObservableObject {
     }
 
     func showPairingPicker() {
+        stopBluetoothScan()
         pairingError = nil
         pairingService.showPicker()
     }
 
+    func startBluetoothScan() {
+        pairingError = nil
+        lastError = nil
+        bleManager.startScanning()
+    }
+
+    func stopBluetoothScan() {
+        bleManager.stopScanning()
+    }
+
+    func bindDiscoveredCamera(_ camera: LumixDiscoveredCamera) {
+        let previousID = pairedCamera?.id
+        cameraStore.bindCamera(
+            id: camera.id,
+            name: camera.name,
+            pairingMethod: .coreBluetooth
+        )
+        pairedCamera = cameraStore.camera
+        pairingError = nil
+        lastError = nil
+
+        if previousID != camera.id {
+            cameraGPSEnabled = false
+            stopSyncing(state: idleGPSState)
+        }
+
+        bleManager.selectDiscoveredCamera(
+            id: camera.id,
+            clientUUID: cameraStore.clientUUID
+        )
+        eventLog.log(
+            "已通过蓝牙直连绑定相机 \(camera.name)。",
+            category: "配对"
+        )
+
+        if gpsState == .off {
+            gpsState = idleGPSState
+        }
+    }
+
     func removeCamera() {
         guard let camera = pairedCamera else {
+            return
+        }
+
+        guard camera.pairingMethod == .accessorySetupKit else {
+            clearBoundCamera()
+            eventLog.log("已解除蓝牙相机 \(camera.name) 绑定。", category: "配对")
             return
         }
 
@@ -195,6 +244,13 @@ final class GeoSyncCoordinator: ObservableObject {
             }
             self.isRemovingCamera = false
             if case .failure(let error) = result {
+                if case AccessoryPairingError.notFound = error {
+                    self.eventLog.log(
+                        "系统配件库中已无该相机，本地绑定已清除。",
+                        category: "配对"
+                    )
+                    return
+                }
                 self.cameraStore.restoreCamera(camera)
                 self.pairedCamera = self.cameraStore.camera
                 self.bleManager.updateTarget(
@@ -430,8 +486,13 @@ final class GeoSyncCoordinator: ObservableObject {
     }
 
     private func bindAccessory(_ accessory: AccessorySetupAccessory) {
+        stopBluetoothScan()
         let previousID = pairedCamera?.id
-        cameraStore.bindCamera(id: accessory.id, name: accessory.displayName)
+        cameraStore.bindCamera(
+            id: accessory.id,
+            name: accessory.displayName,
+            pairingMethod: .accessorySetupKit
+        )
         pairedCamera = cameraStore.camera
         pairingError = nil
 
@@ -460,8 +521,15 @@ final class GeoSyncCoordinator: ObservableObject {
 
     private func handleAccessoriesChanged(_ accessories: [AccessorySetupAccessory]) {
         if let current = pairedCamera {
+            guard current.pairingMethod == .accessorySetupKit else {
+                return
+            }
             if let match = accessories.first(where: { $0.id == current.id }) {
-                cameraStore.bindCamera(id: match.id, name: match.displayName)
+                cameraStore.bindCamera(
+                    id: match.id,
+                    name: match.displayName,
+                    pairingMethod: .accessorySetupKit
+                )
                 pairedCamera = cameraStore.camera
             } else {
                 clearBoundCamera()
@@ -483,7 +551,14 @@ final class GeoSyncCoordinator: ObservableObject {
 
     private func handleAccessoryRemoved(_ identifier: UUID?) {
         isRemovingCamera = false
-        guard identifier == nil || pairedCamera?.id == identifier else {
+        guard let current = pairedCamera else {
+            return
+        }
+        if let identifier {
+            guard current.id == identifier else {
+                return
+            }
+        } else if current.pairingMethod != .accessorySetupKit {
             return
         }
         clearBoundCamera()
@@ -881,6 +956,17 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
     ) {
         bluetoothState = state
         eventLog.log("蓝牙状态：\(bluetoothStateText)。", category: "BLE")
+    }
+
+    func bleManager(_ manager: LumixBLEManager, didChangeScanning isScanning: Bool) {
+        self.isScanning = isScanning
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didUpdateDiscoveredCameras cameras: [LumixDiscoveredCamera]
+    ) {
+        discoveredCameras = cameras
     }
 
     func bleManager(

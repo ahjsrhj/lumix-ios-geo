@@ -47,6 +47,7 @@ enum LumixBLEUUIDs {
 
 enum LumixBLEConstants {
     static let restoreIdentifier = "com.ahjsrhj.lumixgeo.central"
+    static let panasonicCompanyIdentifier: UInt16 = 0x003A
     static let appInfoVersion = "3.1.0"
     static let appInfoText = "LUMIX LUT Creators APP \(appInfoVersion)"
 }

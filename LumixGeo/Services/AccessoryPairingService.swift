@@ -87,10 +87,16 @@ final class AccessoryPairingService: ObservableObject {
             return
         }
 
-        let descriptor = ASDiscoveryDescriptor()
-        descriptor.bluetoothServiceUUID = CBUUID(
+        let serviceDescriptor = ASDiscoveryDescriptor()
+        serviceDescriptor.bluetoothServiceUUID = CBUUID(
             string: LumixBLEUUIDs.primaryService.uuidString
         )
+        let panasonicDescriptor = ASDiscoveryDescriptor()
+        panasonicDescriptor.bluetoothCompanyIdentifier =
+            ASBluetoothCompanyIdentifier(
+                rawValue: LumixBLEConstants.panasonicCompanyIdentifier
+            )
+
         let image = UIImage(
             systemName: "camera.fill",
             withConfiguration: UIImage.SymbolConfiguration(
@@ -98,13 +104,18 @@ final class AccessoryPairingService: ObservableObject {
                 weight: .regular
             )
         ) ?? UIImage()
-        let item = ASPickerDisplayItem(
+        let serviceItem = ASPickerDisplayItem(
             name: "LUMIX 相机",
             productImage: image,
-            descriptor: descriptor
+            descriptor: serviceDescriptor
+        )
+        let panasonicItem = ASPickerDisplayItem(
+            name: "LUMIX 相机（松下）",
+            productImage: image,
+            descriptor: panasonicDescriptor
         )
 
-        session.showPicker(for: [item]) { [weak self] error in
+        session.showPicker(for: [serviceItem, panasonicItem]) { [weak self] error in
             guard let error else {
                 return
             }

@@ -2,6 +2,20 @@ import Combine
 import CoreLocation
 import Foundation
 
+enum CameraPairingMethod: String, Codable, Equatable {
+    case accessorySetupKit
+    case coreBluetooth
+
+    var displayName: String {
+        switch self {
+        case .accessorySetupKit:
+            return "系统配件"
+        case .coreBluetooth:
+            return "蓝牙直连"
+        }
+    }
+}
+
 struct PairedCamera: Codable, Equatable {
     let id: UUID
     var name: String
@@ -9,6 +23,52 @@ struct PairedCamera: Codable, Equatable {
     var serialNumber: String?
     var firmwareVersion: String?
     let pairedAt: Date
+    var pairingMethod: CameraPairingMethod
+
+    init(
+        id: UUID,
+        name: String,
+        model: String?,
+        serialNumber: String?,
+        firmwareVersion: String?,
+        pairedAt: Date,
+        pairingMethod: CameraPairingMethod = .coreBluetooth
+    ) {
+        self.id = id
+        self.name = name
+        self.model = model
+        self.serialNumber = serialNumber
+        self.firmwareVersion = firmwareVersion
+        self.pairedAt = pairedAt
+        self.pairingMethod = pairingMethod
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case model
+        case serialNumber
+        case firmwareVersion
+        case pairedAt
+        case pairingMethod
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        model = try container.decodeIfPresent(String.self, forKey: .model)
+        serialNumber = try container.decodeIfPresent(String.self, forKey: .serialNumber)
+        firmwareVersion = try container.decodeIfPresent(
+            String.self,
+            forKey: .firmwareVersion
+        )
+        pairedAt = try container.decode(Date.self, forKey: .pairedAt)
+        pairingMethod = try container.decodeIfPresent(
+            CameraPairingMethod.self,
+            forKey: .pairingMethod
+        ) ?? .accessorySetupKit
+    }
 }
 
 struct CachedLocation: Codable, Equatable {
@@ -146,9 +206,14 @@ final class CameraStore: ObservableObject {
         )
     }
 
-    func bindCamera(id: UUID, name: String) {
+    func bindCamera(
+        id: UUID,
+        name: String,
+        pairingMethod: CameraPairingMethod = .coreBluetooth
+    ) {
         if var existing = camera, existing.id == id {
             existing.name = name
+            existing.pairingMethod = pairingMethod
             camera = existing
         } else {
             camera = PairedCamera(
@@ -157,7 +222,8 @@ final class CameraStore: ObservableObject {
                 model: nil,
                 serialNumber: nil,
                 firmwareVersion: nil,
-                pairedAt: Date()
+                pairedAt: Date(),
+                pairingMethod: pairingMethod
             )
         }
         persist(camera, key: Keys.camera)

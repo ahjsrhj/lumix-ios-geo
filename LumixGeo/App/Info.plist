@@ -26,6 +26,10 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAccessorySetupBluetoothCompanyIdentifiers</key>
+	<array>
+		<string>003A</string>
+	</array>
 	<key>NSAccessorySetupBluetoothServices</key>
 	<array>
 		<string>054AC620-3214-11E6-AC0D-0002A5D5C51B</string>

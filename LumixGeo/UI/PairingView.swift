@@ -1,3 +1,4 @@
+import CoreBluetooth
 import SwiftUI
 import UIKit
 
@@ -42,7 +43,10 @@ struct PairingView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("这会移除系统配件授权，并关闭自动重连。")
+                Text("这会清除本机绑定记录，并关闭自动重连。")
+            }
+            .onDisappear {
+                coordinator.stopBluetoothScan()
             }
         }
     }
@@ -93,6 +97,10 @@ struct PairingView: View {
                         .foregroundStyle(.green)
                 }
 
+                detailRow(
+                    title: "配对方式",
+                    value: camera.pairingMethod.displayName
+                )
                 if let model = coordinator.cameraModelText {
                     detailRow(title: "机型 / 固件", value: model)
                 }
@@ -112,9 +120,54 @@ struct PairingView: View {
                     Label("解除绑定", systemImage: "trash")
                 }
             } else {
-                Text("打开相机电源，并确认相机未连接官方 LUMIX Lab。随后从系统配件卡片中选择 LUMIX 相机。")
+                Text("打开 S9 电源（进入蓝牙配对界面或开启蓝牙），确认已断开官方 LUMIX Lab，然后点击下方扫描并选择相机。")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+
+                if coordinator.bluetoothState == .unauthorized {
+                    Label("尚未授予蓝牙权限，无法扫描相机。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+
+                    Button("打开系统设置授予蓝牙权限") {
+                        openSystemSettings()
+                    }
+                } else if coordinator.bluetoothState == .poweredOff {
+                    Label("请先打开 iPhone 蓝牙。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+
+                Button {
+                    if coordinator.isScanning {
+                        coordinator.stopBluetoothScan()
+                    } else {
+                        coordinator.startBluetoothScan()
+                    }
+                } label: {
+                    if coordinator.isScanning {
+                        HStack {
+                            ProgressView()
+                            Text("正在扫描附近 LUMIX 相机（点击停止）")
+                        }
+                    } else {
+                        Label("蓝牙扫描添加相机（推荐）", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                }
+
+                if !coordinator.discoveredCameras.isEmpty {
+                    ForEach(coordinator.discoveredCameras) { discovered in
+                        Button {
+                            coordinator.bindDiscoveredCamera(discovered)
+                        } label: {
+                            discoveredCameraRow(discovered)
+                        }
+                    }
+                } else if coordinator.isScanning {
+                    Text("等待发现相机… 若相机正处于蓝牙待配对界面，通常 2–5 秒内会出现。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
 
                 Button {
                     coordinator.showPairingPicker()
@@ -122,18 +175,19 @@ struct PairingView: View {
                     if coordinator.isPickerVisible {
                         HStack {
                             ProgressView()
-                            Text("正在等待选择相机…")
+                            Text("正在等待系统配件卡片…")
                         }
                     } else {
-                        Label("添加 LUMIX 相机", systemImage: "plus.circle.fill")
+                        Label("使用系统配件卡片（实验性）", systemImage: "plus.circle")
                     }
                 }
+                .foregroundStyle(.secondary)
                 .disabled(coordinator.isPickerVisible)
             }
         } header: {
-            Text("第 2 步：系统配件配对")
+            Text("第 2 步：蓝牙配对")
         } footer: {
-            Text("配对由 iOS 系统卡片完成。S9 同一时间只能维持一个 BLE 主控连接，请先断开 LUMIX Lab。")
+            Text("推荐使用“蓝牙扫描添加相机”，兼容 S9 的蓝牙待配对广播；绑定后即停止扫描，日常仅挂起底层自动重连。若系统配件卡片一直提示查找中，请直接使用蓝牙扫描。")
         }
     }
 
@@ -155,6 +209,52 @@ struct PairingView: View {
         } header: {
             Text("后台行为")
         }
+    }
+
+    private func discoveredCameraRow(_ camera: LumixDiscoveredCamera) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(camera.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+
+                    if camera.isPairingMode {
+                        Text("待配对")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.blue)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.12), in: Capsule())
+                    }
+                }
+
+                Text(cameraMetaText(camera))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Text("\(camera.rssi) dBm")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func cameraMetaText(_ camera: LumixDiscoveredCamera) -> String {
+        var tags: [String] = []
+        if camera.hasLumixService {
+            tags.append("LUMIX 服务")
+        }
+        if camera.hasPanasonicManufacturerData {
+            tags.append("松下 0x003A")
+        }
+        if tags.isEmpty {
+            tags.append("名称匹配")
+        }
+        return tags.joined(separator: " · ") + " · 点击连接绑定"
     }
 
     private func detailRow(title: String, value: String) -> some View {
