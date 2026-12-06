@@ -38,7 +38,6 @@ final class GeoSyncCoordinator: ObservableObject {
     let eventLog: EventLogStore
     let locationService: OnDemandLocationService
     let bleManager: LumixBLEManager
-    let pairingService: AccessoryPairingService
     let notificationService: NotificationService
 
     @Published private(set) var pairedCamera: PairedCamera?
@@ -87,7 +86,6 @@ final class GeoSyncCoordinator: ObservableObject {
         eventLog = EventLogStore()
         locationService = OnDemandLocationService()
         bleManager = LumixBLEManager()
-        pairingService = AccessoryPairingService()
         notificationService = NotificationService()
 
         pairedCamera = cameraStore.camera
@@ -119,25 +117,6 @@ final class GeoSyncCoordinator: ObservableObject {
         locationService.isConnectionActive = { [weak self] in
             self?.bleManager.isConnected == true
         }
-
-        pairingService.onAccessoryAdded = { [weak self] accessory in
-            self?.bindAccessory(accessory)
-        }
-        pairingService.onAccessoryRemoved = { [weak self] identifier in
-            self?.handleAccessoryRemoved(identifier)
-        }
-        pairingService.onAccessoriesChanged = { [weak self] accessories in
-            self?.handleAccessoriesChanged(accessories)
-        }
-        pairingService.onPickerVisibilityChanged = { [weak self] visible in
-            self?.isPickerVisible = visible
-        }
-        pairingService.onError = { [weak self] message in
-            self?.handlePairingError(message)
-        }
-        pairingService.onLog = { [weak self] message in
-            self?.eventLog.log(message, level: .debug, category: "配对")
-        }
     }
 
     func start(restoringBluetooth: Bool = false) {
@@ -151,7 +130,6 @@ final class GeoSyncCoordinator: ObservableObject {
             category: "生命周期"
         )
 
-        pairingService.activate()
         locationAuthorization = locationService.authorizationStatus
         bleManager.start(
             targetPeripheralID: pairedCamera?.id,
@@ -173,12 +151,6 @@ final class GeoSyncCoordinator: ObservableObject {
 
     func requestAlwaysLocation() {
         locationService.requestAlwaysAuthorization()
-    }
-
-    func showPairingPicker() {
-        stopBluetoothScan()
-        pairingError = nil
-        pairingService.showPicker()
     }
 
     func startBluetoothScan() {
@@ -227,44 +199,8 @@ final class GeoSyncCoordinator: ObservableObject {
             return
         }
 
-        guard camera.pairingMethod == .accessorySetupKit else {
-            clearBoundCamera()
-            eventLog.log("已解除相机 \(camera.name) 绑定。", category: "配对")
-            return
-        }
-
-        eventLog.log("正在解除 \(camera.name) 的系统配件绑定。", category: "配对")
-        isRemovingCamera = true
         clearBoundCamera()
-
-        pairingService.removeAccessory(id: camera.id) { [weak self] result in
-            guard let self else {
-                return
-            }
-            self.isRemovingCamera = false
-            if case .failure(let error) = result {
-                if case AccessoryPairingError.notFound = error {
-                    self.eventLog.log(
-                        "系统配件库中已无该相机，本地绑定已清除。",
-                        category: "配对"
-                    )
-                    return
-                }
-                self.cameraStore.restoreCamera(camera)
-                self.pairedCamera = self.cameraStore.camera
-                self.bleManager.updateTarget(
-                    peripheralID: camera.id,
-                    addressToken: camera.addressToken,
-                    clientUUID: self.cameraStore.clientUUID
-                )
-                self.gpsState = self.idleGPSState
-                self.eventLog.log(
-                    "系统配件移除未完成，已恢复本地绑定：\(error.localizedDescription)",
-                    level: .warning,
-                    category: "配对"
-                )
-            }
-        }
+        eventLog.log("已解除相机 \(camera.name) 绑定。", category: "配对")
     }
 
     func setSyncEnabled(_ enabled: Bool) {
@@ -345,7 +281,7 @@ final class GeoSyncCoordinator: ObservableObject {
 
     func reconnectNow() {
         guard pairedCamera != nil else {
-            showPairingPicker()
+            startBluetoothScan()
             return
         }
         bleManager.reconnectNow()
