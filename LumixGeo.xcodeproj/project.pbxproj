@@ -10,6 +10,24 @@
 		A00000000000000000000017 /* LumixGeoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000A /* LumixGeoApp.swift */; };
 		A00000000000000000000018 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000B /* ContentView.swift */; };
 		A00000000000000000000019 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* Assets.xcassets */; };
+		B1B1B1B10000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000001 /* AppDelegate.swift */; };
+		B1B1B1B10000000000000002 /* LumixBLEUUIDs.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */; };
+		B1B1B1B10000000000000003 /* LumixHandshakeCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000003 /* LumixHandshakeCodec.swift */; };
+		B1B1B1B10000000000000004 /* LumixGPSPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000004 /* LumixGPSPacket.swift */; };
+		B1B1B1B10000000000000005 /* LumixTimePacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000005 /* LumixTimePacket.swift */; };
+		B1B1B1B10000000000000006 /* AccessoryPairingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000006 /* AccessoryPairingService.swift */; };
+		B1B1B1B10000000000000007 /* LumixBLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000007 /* LumixBLEManager.swift */; };
+		B1B1B1B10000000000000008 /* OnDemandLocationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000008 /* OnDemandLocationService.swift */; };
+		B1B1B1B10000000000000009 /* GeoSyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000009 /* GeoSyncCoordinator.swift */; };
+		B1B1B1B1000000000000000A /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000A /* NotificationService.swift */; };
+		B1B1B1B1000000000000000B /* CameraStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000B /* CameraStore.swift */; };
+		B1B1B1B1000000000000000C /* EventLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000C /* EventLogStore.swift */; };
+		B1B1B1B1000000000000000D /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000D /* PairingView.swift */; };
+		B1B1B1B1000000000000000E /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000E /* DiagnosticsView.swift */; };
+		B1B1B1B10000000000000011 /* LumixHandshakeCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000003 /* LumixHandshakeCodec.swift */; };
+		B1B1B1B10000000000000012 /* LumixGPSPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000004 /* LumixGPSPacket.swift */; };
+		B1B1B1B10000000000000013 /* LumixTimePacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000005 /* LumixTimePacket.swift */; };
+		B1B1B1B10000000000000014 /* LumixCodecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000F /* LumixCodecTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -18,10 +36,33 @@
 		A0000000000000000000000A /* LumixGeoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixGeoApp.swift; sourceTree = "<group>"; };
 		A0000000000000000000000B /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A0000000000000000000000C /* LumixGeo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LumixGeo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F1F1F1F10000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixBLEUUIDs.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000003 /* LumixHandshakeCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixHandshakeCodec.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000004 /* LumixGPSPacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixGPSPacket.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000005 /* LumixTimePacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixTimePacket.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000006 /* AccessoryPairingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessoryPairingService.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000007 /* LumixBLEManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixBLEManager.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000008 /* OnDemandLocationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDemandLocationService.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000009 /* GeoSyncCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeoSyncCoordinator.swift; sourceTree = "<group>"; };
+		F1F1F1F1000000000000000A /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
+		F1F1F1F1000000000000000B /* CameraStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraStore.swift; sourceTree = "<group>"; };
+		F1F1F1F1000000000000000C /* EventLogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventLogStore.swift; sourceTree = "<group>"; };
+		F1F1F1F1000000000000000D /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
+		F1F1F1F1000000000000000E /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
+		F1F1F1F1000000000000000F /* LumixCodecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixCodecTests.swift; sourceTree = "<group>"; };
+		F1F1F1F10000000000000010 /* LumixGeoTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LumixGeoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		A0000000000000000000000F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D1D1D1D10000000000000002 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -43,6 +84,7 @@
 			isa = PBXGroup;
 			children = (
 				A0000000000000000000000C /* LumixGeo.app */,
+				F1F1F1F10000000000000010 /* LumixGeoTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -51,7 +93,11 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000005 /* App */,
+				C1C1C1C10000000000000001 /* Protocol */,
+				C1C1C1C10000000000000002 /* Services */,
+				C1C1C1C10000000000000003 /* Storage */,
 				A00000000000000000000006 /* UI */,
+				C1C1C1C10000000000000004 /* Tests */,
 				A00000000000000000000007 /* Resources */,
 			);
 			path = LumixGeo;
@@ -61,6 +107,7 @@
 			isa = PBXGroup;
 			children = (
 				A0000000000000000000000A /* LumixGeoApp.swift */,
+				F1F1F1F10000000000000001 /* AppDelegate.swift */,
 				A00000000000000000000009 /* Info.plist */,
 			);
 			path = App;
@@ -70,6 +117,8 @@
 			isa = PBXGroup;
 			children = (
 				A0000000000000000000000B /* ContentView.swift */,
+				F1F1F1F1000000000000000D /* PairingView.swift */,
+				F1F1F1F1000000000000000E /* DiagnosticsView.swift */,
 			);
 			path = UI;
 			sourceTree = "<group>";
@@ -80,6 +129,46 @@
 				A00000000000000000000008 /* Assets.xcassets */,
 			);
 			path = Resources;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000001 /* Protocol */ = {
+			isa = PBXGroup;
+			children = (
+				F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */,
+				F1F1F1F10000000000000003 /* LumixHandshakeCodec.swift */,
+				F1F1F1F10000000000000004 /* LumixGPSPacket.swift */,
+				F1F1F1F10000000000000005 /* LumixTimePacket.swift */,
+			);
+			path = Protocol;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000002 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				F1F1F1F10000000000000006 /* AccessoryPairingService.swift */,
+				F1F1F1F10000000000000007 /* LumixBLEManager.swift */,
+				F1F1F1F10000000000000008 /* OnDemandLocationService.swift */,
+				F1F1F1F10000000000000009 /* GeoSyncCoordinator.swift */,
+				F1F1F1F1000000000000000A /* NotificationService.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000003 /* Storage */ = {
+			isa = PBXGroup;
+			children = (
+				F1F1F1F1000000000000000B /* CameraStore.swift */,
+				F1F1F1F1000000000000000C /* EventLogStore.swift */,
+			);
+			path = Storage;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000004 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				F1F1F1F1000000000000000F /* LumixCodecTests.swift */,
+			);
+			path = Tests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -102,6 +191,23 @@
 			productReference = A0000000000000000000000C /* LumixGeo.app */;
 			productType = "com.apple.product-type.application";
 		};
+		D1D1D1D10000000000000010 /* LumixGeoTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D1D1D1D10000000000000011 /* Build configuration list for PBXNativeTarget "LumixGeoTests" */;
+			buildPhases = (
+				D1D1D1D10000000000000001 /* Sources */,
+				D1D1D1D10000000000000002 /* Frameworks */,
+				D1D1D1D10000000000000003 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LumixGeoTests;
+			productName = LumixGeoTests;
+			productReference = F1F1F1F10000000000000010 /* LumixGeoTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -113,6 +219,9 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					A0000000000000000000000D = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					D1D1D1D10000000000000010 = {
 						CreatedOnToolsVersion = 16.0;
 					};
 				};
@@ -131,6 +240,7 @@
 			projectRoot = "";
 			targets = (
 				A0000000000000000000000D /* LumixGeo */,
+				D1D1D1D10000000000000010 /* LumixGeoTests */,
 			);
 		};
 /* End PBXProject section */
@@ -144,6 +254,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D1D1D1D10000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -152,7 +269,32 @@
 			buildActionMask = 2147483647;
 			files = (
 				A00000000000000000000017 /* LumixGeoApp.swift in Sources */,
+				B1B1B1B10000000000000001 /* AppDelegate.swift in Sources */,
+				B1B1B1B10000000000000002 /* LumixBLEUUIDs.swift in Sources */,
+				B1B1B1B10000000000000003 /* LumixHandshakeCodec.swift in Sources */,
+				B1B1B1B10000000000000004 /* LumixGPSPacket.swift in Sources */,
+				B1B1B1B10000000000000005 /* LumixTimePacket.swift in Sources */,
+				B1B1B1B10000000000000006 /* AccessoryPairingService.swift in Sources */,
+				B1B1B1B10000000000000007 /* LumixBLEManager.swift in Sources */,
+				B1B1B1B10000000000000008 /* OnDemandLocationService.swift in Sources */,
+				B1B1B1B10000000000000009 /* GeoSyncCoordinator.swift in Sources */,
+				B1B1B1B1000000000000000A /* NotificationService.swift in Sources */,
+				B1B1B1B1000000000000000B /* CameraStore.swift in Sources */,
+				B1B1B1B1000000000000000C /* EventLogStore.swift in Sources */,
 				A00000000000000000000018 /* ContentView.swift in Sources */,
+				B1B1B1B1000000000000000D /* PairingView.swift in Sources */,
+				B1B1B1B1000000000000000E /* DiagnosticsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D1D1D1D10000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B1B1B1B10000000000000011 /* LumixHandshakeCodec.swift in Sources */,
+				B1B1B1B10000000000000012 /* LumixGPSPacket.swift in Sources */,
+				B1B1B1B10000000000000013 /* LumixTimePacket.swift in Sources */,
+				B1B1B1B10000000000000014 /* LumixCodecTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -205,7 +347,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LumixGeo/App/Info.plist;
@@ -214,7 +356,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ahjsrhj.lumixgeo;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -231,7 +373,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LumixGeo/App/Info.plist;
@@ -240,12 +382,63 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ahjsrhj.lumixgeo;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		D1D1D1D10000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				ENABLE_TESTING_SEARCH_PATHS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.ahjsrhj.lumixgeo.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		D1D1D1D10000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				ENABLE_TESTING_SEARCH_PATHS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.ahjsrhj.lumixgeo.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -268,6 +461,15 @@
 			buildConfigurations = (
 				A00000000000000000000015 /* Debug */,
 				A00000000000000000000016 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D1D1D1D10000000000000011 /* Build configuration list for PBXNativeTarget "LumixGeoTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D1D1D1D10000000000000012 /* Debug */,
+				D1D1D1D10000000000000013 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

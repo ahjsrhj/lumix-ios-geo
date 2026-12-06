@@ -35,7 +35,7 @@
 		<string>Bluetooth</string>
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>连接 LUMIX 相机，以便在相机开机时同步拍摄位置。</string>
+	<string>用于与已绑定的 LUMIX 相机建立蓝牙连接并同步定位信息。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>仅在与相机连接期间获取位置，并将坐标写入相机照片的 EXIF 信息。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

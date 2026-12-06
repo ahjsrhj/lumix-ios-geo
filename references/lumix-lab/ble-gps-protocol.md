@@ -133,3 +133,25 @@ Offset  Size  Type      Description
 | `9` | 1B | 夏令时标志（`0x00` 非夏令时 / `0x01` 夏令时） |
 
 > 注：时钟同步属于 P2 增强项，上线前需单独确认 `C0615v.b` 的大/小端字节顺序并在真机实测。
+
+---
+
+## 6. iOS 源码实现状态与测试向量（静态验证）
+
+当前 `LumixGeo/Protocol/` 已实现握手、GPS 与时间报文编解码，`LumixGeo/Tests/LumixCodecTests.swift` 覆盖以下已知向量：
+
+```text
+# pad + XOR（key = 01 02 03 04，raw = 00..0F）
+03 03 03 14 07 07 07 07 0B 0B 0B 03 0F 0F 0F 0F FE FD FC 0B
+
+# GPS_INFORMATION
+unix = 1796548110, lat = 31.230416, lon = 121.473701, alt = 12.9
+8E E8 3F 58 20 62 9D 12 72 6A 67 48 0C 00 41 00
+
+# TIME_INFORMATION（UTC+8）
+07 EA 0C 06 09 08 1E 01 E0 00
+```
+
+时间报文的时区字段按 Android 侧 `TimeZone.getRawOffset()` 语义写入，即**不包含夏令时**的原始偏移；夏令时单独写入第 9 字节。例如 `America/New_York` 夏令时期间写入 `-300` 分钟并置 `daylightSaving = 1`。
+
+已验证范围仅限协议单元测试与 Swift 语法/工程文件解析。S9 上的握手必要性、GPS 图标、EXIF 时间戳、闰秒、通知时序与后台恢复行为仍需真机记录，本文件不包含伪造的实机结果。

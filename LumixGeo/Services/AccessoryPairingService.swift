@@ -1,0 +1,192 @@
+import AccessorySetupKit
+import Combine
+import CoreBluetooth
+import Foundation
+import UIKit
+
+struct AccessorySetupAccessory: Identifiable, Equatable {
+    let id: UUID
+    let displayName: String
+    let isAuthorized: Bool
+}
+
+enum AccessoryPairingError: LocalizedError {
+    case notFound
+
+    var errorDescription: String? {
+        switch self {
+        case .notFound:
+            return "系统配件库中未找到该相机。"
+        }
+    }
+}
+
+@MainActor
+final class AccessoryPairingService: ObservableObject {
+    @Published private(set) var isActive = false
+    @Published private(set) var isPickerVisible = false
+    @Published private(set) var accessories: [AccessorySetupAccessory] = []
+    @Published private(set) var lastError: String?
+
+    var onAccessoryAdded: ((AccessorySetupAccessory) -> Void)?
+    var onAccessoryRemoved: ((UUID?) -> Void)?
+    var onAccessoriesChanged: (([AccessorySetupAccessory]) -> Void)?
+    var onPickerVisibilityChanged: ((Bool) -> Void)?
+    var onError: ((String) -> Void)?
+
+    private var session = ASAccessorySession()
+    private var hasActivated = false
+    private var pendingPickerRequest = false
+
+    func activate() {
+        guard !hasActivated else {
+            return
+        }
+        hasActivated = true
+        session.activate(on: DispatchQueue.main) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handleSessionEvent(event: event)
+            }
+        }
+    }
+
+    func showPicker() {
+        lastError = nil
+        if isActive {
+            presentPicker()
+        } else {
+            pendingPickerRequest = true
+            activate()
+        }
+    }
+
+    func removeAccessory(
+        id: UUID,
+        completion: @escaping @MainActor @Sendable (Result<Void, Error>) -> Void
+    ) {
+        guard let accessory = session.accessories.first(where: {
+            $0.bluetoothIdentifier == id
+        }) else {
+            completion(.failure(AccessoryPairingError.notFound))
+            return
+        }
+
+        session.removeAccessory(accessory) { error in
+            Task { @MainActor in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    completion(.success(()))
+                }
+            }
+        }
+    }
+
+    private func presentPicker() {
+        guard !isPickerVisible else {
+            return
+        }
+
+        let descriptor = ASDiscoveryDescriptor()
+        descriptor.bluetoothServiceUUID = CBUUID(
+            string: LumixBLEUUIDs.primaryService.uuidString
+        )
+        let image = UIImage(
+            systemName: "camera.fill",
+            withConfiguration: UIImage.SymbolConfiguration(
+                pointSize: 60,
+                weight: .regular
+            )
+        ) ?? UIImage()
+        let item = ASPickerDisplayItem(
+            name: "LUMIX 相机",
+            productImage: image,
+            descriptor: descriptor
+        )
+
+        session.showPicker(for: [item]) { [weak self] error in
+            guard let error else {
+                return
+            }
+            let message = error.localizedDescription
+            Task { @MainActor [weak self] in
+                self?.publishError(message)
+            }
+        }
+    }
+
+    private func handleSessionEvent(event: ASAccessoryEvent) {
+        switch event.eventType {
+        case .activated:
+            isActive = true
+            refreshAccessories()
+            if pendingPickerRequest {
+                pendingPickerRequest = false
+                presentPicker()
+            }
+
+        case .accessoryAdded:
+            if let accessory = event.accessory.flatMap(mapAccessory) {
+                onAccessoryAdded?(accessory)
+            }
+            refreshAccessories()
+
+        case .accessoryChanged:
+            refreshAccessories()
+
+        case .accessoryRemoved:
+            onAccessoryRemoved?(event.accessory?.bluetoothIdentifier)
+            refreshAccessories()
+
+        case .pickerDidPresent:
+            setPickerVisible(true)
+
+        case .pickerDidDismiss:
+            setPickerVisible(false)
+            refreshAccessories()
+
+        case .invalidated:
+            isActive = false
+            hasActivated = false
+            setPickerVisible(false)
+            publishError(event.error?.localizedDescription ?? "配件会话已失效。")
+            session = ASAccessorySession()
+
+        case .pickerSetupFailed:
+            publishError(event.error?.localizedDescription ?? "配件配对失败。")
+
+        default:
+            break
+        }
+    }
+
+    private func refreshAccessories() {
+        let mapped = session.accessories.compactMap(mapAccessory)
+        accessories = mapped
+        onAccessoriesChanged?(mapped)
+    }
+
+    private func mapAccessory(_ accessory: ASAccessory) -> AccessorySetupAccessory? {
+        guard let identifier = accessory.bluetoothIdentifier else {
+            return nil
+        }
+        return AccessorySetupAccessory(
+            id: identifier,
+            displayName: accessory.displayName,
+            isAuthorized: accessory.state == .authorized
+        )
+    }
+
+    private func setPickerVisible(_ visible: Bool) {
+        guard isPickerVisible != visible else {
+            return
+        }
+        isPickerVisible = visible
+        onPickerVisibilityChanged?(visible)
+    }
+
+    private func publishError(_ message: String) {
+        lastError = message
+        onError?(message)
+    }
+}

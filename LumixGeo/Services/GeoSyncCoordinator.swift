@@ -1,0 +1,1015 @@
+import Combine
+import CoreBluetooth
+import CoreLocation
+import Foundation
+
+enum GPSSyncState: Equatable {
+    case off
+    case disabled
+    case permissionRequired
+    case waitingForCamera
+    case starting
+    case syncing
+    case pausedByCamera
+
+    var displayName: String {
+        switch self {
+        case .off:
+            return "已关闭"
+        case .disabled:
+            return "自动同步已关闭"
+        case .permissionRequired:
+            return "需要始终定位权限"
+        case .waitingForCamera:
+            return "等待相机连接"
+        case .starting:
+            return "等待定位结果"
+        case .syncing:
+            return "正在同步"
+        case .pausedByCamera:
+            return "相机已暂停 GPS"
+        }
+    }
+}
+
+@MainActor
+final class GeoSyncCoordinator: ObservableObject {
+    let cameraStore: CameraStore
+    let eventLog: EventLogStore
+    let locationService: OnDemandLocationService
+    let bleManager: LumixBLEManager
+    let pairingService: AccessoryPairingService
+    let notificationService: NotificationService
+
+    @Published private(set) var pairedCamera: PairedCamera?
+    @Published private(set) var syncEnabled: Bool
+    @Published private(set) var powerMode: LocationPowerMode
+    @Published private(set) var autoTimeSyncEnabled: Bool
+    @Published private(set) var notificationsEnabled: Bool
+
+    @Published private(set) var bluetoothState: CBManagerState = .unknown
+    @Published private(set) var connectionState: LumixBLEConnectionState = .idle
+    @Published private(set) var gpsState: GPSSyncState = .off
+    @Published private(set) var locationAuthorization: CLAuthorizationStatus = .notDetermined
+    @Published private(set) var cameraGPSEnabled = false
+
+    @Published private(set) var lastWrittenLocation: CachedLocation?
+    @Published private(set) var lastWriteDate: Date?
+    @Published private(set) var lastPacketHex = ""
+    @Published private(set) var lastPacketSummary = ""
+
+    @Published private(set) var pairingError: String?
+    @Published private(set) var isPickerVisible = false
+    @Published private(set) var lastError: String?
+
+    private var hasStarted = false
+    private var pendingWriteTask: Task<Void, Never>?
+    private var fallbackStartTask: Task<Void, Never>?
+    private var latestPendingLocation: CachedLocation?
+    private var lastWriteTimestamp = Date.distantPast
+    private var lastRoutineGPSLogTimestamp = Date.distantPast
+    private let minimumWriteInterval: TimeInterval = 2
+    private let routineGPSLogInterval: TimeInterval = 30
+    private let appGPSStopEchoWindow: TimeInterval = 5
+    private var hasNotifiedThisConnection = false
+    private var cameraRequestedGPSOff = false
+    private var appInitiatedGPSStopDeadline: Date?
+    private var isRemovingCamera = false
+
+    init() {
+        cameraStore = CameraStore()
+        eventLog = EventLogStore()
+        locationService = OnDemandLocationService()
+        bleManager = LumixBLEManager()
+        pairingService = AccessoryPairingService()
+        notificationService = NotificationService()
+
+        pairedCamera = cameraStore.camera
+        syncEnabled = cameraStore.syncEnabled
+        powerMode = cameraStore.powerMode
+        autoTimeSyncEnabled = cameraStore.autoTimeSyncEnabled
+        notificationsEnabled = cameraStore.notificationsEnabled
+        locationAuthorization = locationService.authorizationStatus
+        if cameraStore.camera == nil {
+            gpsState = .off
+        } else if !cameraStore.syncEnabled {
+            gpsState = .disabled
+        } else if locationService.authorizationStatus != .authorizedAlways {
+            gpsState = .permissionRequired
+        } else {
+            gpsState = .waitingForCamera
+        }
+
+        bleManager.delegate = self
+        locationService.onLocationUpdate = { [weak self] location in
+            self?.handleLocationUpdate(location)
+        }
+        locationService.onAuthorizationChange = { [weak self] status in
+            self?.handleAuthorizationChange(status)
+        }
+        locationService.onError = { [weak self] error, isFatal in
+            self?.handleLocationError(error, isFatal: isFatal)
+        }
+        locationService.isConnectionActive = { [weak self] in
+            self?.bleManager.isConnected == true
+        }
+
+        pairingService.onAccessoryAdded = { [weak self] accessory in
+            Task { @MainActor [weak self] in
+                self?.bindAccessory(accessory)
+            }
+        }
+        pairingService.onAccessoryRemoved = { [weak self] identifier in
+            Task { @MainActor [weak self] in
+                self?.handleAccessoryRemoved(identifier)
+            }
+        }
+        pairingService.onAccessoriesChanged = { [weak self] accessories in
+            Task { @MainActor [weak self] in
+                self?.handleAccessoriesChanged(accessories)
+            }
+        }
+        pairingService.onPickerVisibilityChanged = { [weak self] visible in
+            Task { @MainActor [weak self] in
+                self?.isPickerVisible = visible
+            }
+        }
+        pairingService.onError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.handlePairingError(message)
+            }
+        }
+    }
+
+    func start(restoringBluetooth: Bool = false) {
+        guard !hasStarted else {
+            return
+        }
+        hasStarted = true
+
+        eventLog.log(
+            "应用启动；相机\(pairedCamera == nil ? "未绑定" : "已绑定")，自动同步\(syncEnabled ? "开启" : "关闭")。",
+            category: "生命周期"
+        )
+
+        pairingService.activate()
+        locationAuthorization = locationService.authorizationStatus
+        bleManager.start(
+            targetPeripheralID: pairedCamera?.id,
+            clientUUID: cameraStore.clientUUID,
+            shouldRestoreCentral: restoringBluetooth
+        )
+    }
+
+    func refreshLocationAuthorization() {
+        locationAuthorization = locationService.authorizationStatus
+        if locationAuthorization != .authorizedAlways,
+           pairedCamera != nil,
+           syncEnabled,
+           gpsState == .waitingForCamera {
+            gpsState = .permissionRequired
+        }
+    }
+
+    func requestAlwaysLocation() {
+        locationService.requestAlwaysAuthorization()
+    }
+
+    func showPairingPicker() {
+        pairingError = nil
+        pairingService.showPicker()
+    }
+
+    func removeCamera() {
+        guard let camera = pairedCamera else {
+            return
+        }
+
+        eventLog.log("正在解除 \(camera.name) 的系统配件绑定。", category: "配对")
+        isRemovingCamera = true
+        clearBoundCamera()
+
+        pairingService.removeAccessory(id: camera.id) { [weak self] result in
+            guard let self else {
+                return
+            }
+            self.isRemovingCamera = false
+            if case .failure(let error) = result {
+                self.cameraStore.restoreCamera(camera)
+                self.pairedCamera = self.cameraStore.camera
+                self.bleManager.updateTarget(
+                    peripheralID: camera.id,
+                    clientUUID: self.cameraStore.clientUUID
+                )
+                self.gpsState = self.idleGPSState
+                self.eventLog.log(
+                    "系统配件移除未完成，已恢复本地绑定：\(error.localizedDescription)",
+                    level: .warning,
+                    category: "配对"
+                )
+            }
+        }
+    }
+
+    func setSyncEnabled(_ enabled: Bool) {
+        guard syncEnabled != enabled else {
+            return
+        }
+
+        syncEnabled = enabled
+        cameraStore.setSyncEnabled(enabled)
+        eventLog.log(
+            "自动同步已\(enabled ? "开启" : "关闭")。",
+            category: "设置"
+        )
+
+        guard enabled else {
+            sendGPSStopCommandFromApp()
+            cameraGPSEnabled = false
+            stopSyncing(state: .disabled)
+            return
+        }
+
+        if cameraRequestedGPSOff {
+            gpsState = .pausedByCamera
+        } else if bleManager.isReady {
+            startSyncing(reason: "用户开启自动同步")
+        } else {
+            gpsState = idleGPSState
+        }
+    }
+
+    func setPowerMode(_ mode: LocationPowerMode) {
+        guard powerMode != mode else {
+            return
+        }
+        powerMode = mode
+        cameraStore.setPowerMode(mode)
+        locationService.apply(powerMode: mode)
+        eventLog.log("定位档位切换为\(mode.displayName)。", category: "设置")
+    }
+
+    func setAutoTimeSyncEnabled(_ enabled: Bool) {
+        guard autoTimeSyncEnabled != enabled else {
+            return
+        }
+        autoTimeSyncEnabled = enabled
+        cameraStore.setAutoTimeSyncEnabled(enabled)
+        eventLog.log(
+            "相机自动对时已\(enabled ? "开启" : "关闭")。",
+            category: "设置"
+        )
+        if enabled {
+            sendCameraTimeIfEnabled()
+        }
+    }
+
+    func setNotificationsEnabled(_ enabled: Bool) {
+        guard notificationsEnabled != enabled else {
+            return
+        }
+
+        guard enabled else {
+            notificationsEnabled = false
+            cameraStore.setNotificationsEnabled(false)
+            return
+        }
+
+        notificationService.requestAuthorization { [weak self] granted in
+            guard let self else {
+                return
+            }
+            self.notificationsEnabled = granted
+            self.cameraStore.setNotificationsEnabled(granted)
+            if !granted {
+                self.lastError = "通知权限未授予，无法发送同步提示。"
+            }
+        }
+    }
+
+    func reconnectNow() {
+        guard pairedCamera != nil else {
+            showPairingPicker()
+            return
+        }
+        bleManager.reconnectNow()
+    }
+
+    func resendLatestLocation() {
+        guard bleManager.isReady else {
+            lastError = "相机尚未连接完成，暂时无法补发坐标。"
+            return
+        }
+        guard syncEnabled else {
+            lastError = "自动同步已关闭。"
+            return
+        }
+
+        if let cached = bestCachedLocation() {
+            transmit(
+                cached,
+                reason: "手动补发",
+                markSyncing: isActivelySyncing
+            )
+        } else {
+            requestOneShotAndSend(reason: "手动定位补发")
+        }
+    }
+
+    func sendCameraTimeNow() {
+        guard bleManager.isReady else {
+            lastError = "相机尚未连接完成，无法写入时间。"
+            return
+        }
+
+        do {
+            let packet = LumixTimePacket(date: Date(), timeZone: .current)
+            try bleManager.writeCameraTime(packet.encoded)
+            eventLog.log(
+                "已提交相机时间：\(packet.encoded.lumixHexString)",
+                category: "对时"
+            )
+        } catch {
+            lastError = error.localizedDescription
+            eventLog.log(
+                "写入相机时间失败：\(error.localizedDescription)",
+                level: .error,
+                category: "对时"
+            )
+        }
+    }
+
+    var isPaired: Bool {
+        pairedCamera != nil
+    }
+
+    var cameraStatusText: String {
+        pairedCamera?.name ?? "尚未绑定"
+    }
+
+    var cameraModelText: String? {
+        guard let camera = pairedCamera else {
+            return nil
+        }
+        return [camera.model, camera.firmwareVersion]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+            .nilIfEmpty
+    }
+
+    var bluetoothStateText: String {
+        switch bluetoothState {
+        case .poweredOn:
+            return "已开启"
+        case .poweredOff:
+            return "已关闭"
+        case .unauthorized:
+            return "未授权"
+        case .unsupported:
+            return "不支持"
+        case .resetting:
+            return "正在重置"
+        case .unknown:
+            return "未知"
+        @unknown default:
+            return "未知"
+        }
+    }
+
+    var connectionStateText: String {
+        connectionState.displayName
+    }
+
+    var gpsStateText: String {
+        gpsState.displayName
+    }
+
+    var locationPermissionText: String {
+        switch locationAuthorization {
+        case .authorizedAlways:
+            return "始终允许"
+        case .authorizedWhenInUse:
+            return "使用期间"
+        case .denied:
+            return "已拒绝"
+        case .restricted:
+            return "受限制"
+        case .notDetermined:
+            return "未请求"
+        @unknown default:
+            return "未知"
+        }
+    }
+
+    var lastWriteText: String {
+        guard let lastWriteDate else {
+            return "尚未写入"
+        }
+        return lastWriteDate.formatted(date: .omitted, time: .standard)
+    }
+
+    var lastCoordinateText: String {
+        guard let lastWrittenLocation else {
+            return "尚无坐标"
+        }
+        return String(
+            format: "%.6f, %.6f · ±%.0f m",
+            lastWrittenLocation.latitude,
+            lastWrittenLocation.longitude,
+            lastWrittenLocation.horizontalAccuracy
+        )
+    }
+
+    var isActivelySyncing: Bool {
+        (gpsState == .starting || gpsState == .syncing) &&
+            syncEnabled &&
+            cameraGPSEnabled &&
+            bleManager.isReady &&
+            bleManager.isConnected
+    }
+
+    private func bindAccessory(_ accessory: AccessorySetupAccessory) {
+        let previousID = pairedCamera?.id
+        cameraStore.bindCamera(id: accessory.id, name: accessory.displayName)
+        pairedCamera = cameraStore.camera
+        pairingError = nil
+
+        if previousID != accessory.id {
+            cameraGPSEnabled = false
+            stopSyncing(state: idleGPSState)
+            bleManager.updateTarget(
+                peripheralID: accessory.id,
+                clientUUID: cameraStore.clientUUID
+            )
+            eventLog.log(
+                "已绑定相机 \(accessory.displayName)。",
+                category: "配对"
+            )
+        } else {
+            bleManager.updateTarget(
+                peripheralID: accessory.id,
+                clientUUID: cameraStore.clientUUID
+            )
+        }
+
+        if gpsState == .off {
+            gpsState = idleGPSState
+        }
+    }
+
+    private func handleAccessoriesChanged(_ accessories: [AccessorySetupAccessory]) {
+        if let current = pairedCamera {
+            if let match = accessories.first(where: { $0.id == current.id }) {
+                cameraStore.bindCamera(id: match.id, name: match.displayName)
+                pairedCamera = cameraStore.camera
+            } else {
+                clearBoundCamera()
+                eventLog.log(
+                    "系统配件库中已无已绑定相机，停止自动重连。",
+                    level: .warning,
+                    category: "配对"
+                )
+            }
+            return
+        }
+
+        guard !isRemovingCamera,
+              let firstAuthorized = accessories.first(where: { $0.isAuthorized }) else {
+            return
+        }
+        bindAccessory(firstAuthorized)
+    }
+
+    private func handleAccessoryRemoved(_ identifier: UUID?) {
+        isRemovingCamera = false
+        guard identifier == nil || pairedCamera?.id == identifier else {
+            return
+        }
+        clearBoundCamera()
+        eventLog.log("系统配件已移除。", category: "配对")
+    }
+
+    private func clearBoundCamera() {
+        clearAppInitiatedGPSStopEcho()
+        cameraRequestedGPSOff = false
+        cameraGPSEnabled = false
+        stopSyncing(state: .off)
+        bleManager.clearTarget()
+        cameraStore.clearCamera()
+        pairedCamera = nil
+        lastWrittenLocation = nil
+        lastWriteDate = nil
+        lastPacketHex = ""
+        lastPacketSummary = ""
+        lastRoutineGPSLogTimestamp = .distantPast
+        gpsState = .off
+    }
+
+    private func handlePairingError(_ message: String) {
+        pairingError = message
+        eventLog.log(message, level: .warning, category: "配对")
+    }
+
+    private var idleGPSState: GPSSyncState {
+        if pairedCamera == nil {
+            return .off
+        }
+        if !syncEnabled {
+            return .disabled
+        }
+        if locationAuthorization != .authorizedAlways {
+            return .permissionRequired
+        }
+        return .waitingForCamera
+    }
+
+    private func startSyncing(
+        reason: String,
+        sendStartCommand: Bool = true
+    ) {
+        guard pairedCamera != nil else {
+            gpsState = .off
+            return
+        }
+        guard !cameraRequestedGPSOff else {
+            cameraGPSEnabled = false
+            gpsState = .pausedByCamera
+            return
+        }
+        guard syncEnabled else {
+            sendGPSStopCommandFromApp()
+            cameraGPSEnabled = false
+            gpsState = .disabled
+            return
+        }
+        guard bleManager.isReady, bleManager.isConnected else {
+            gpsState = .waitingForCamera
+            return
+        }
+        guard locationAuthorization == .authorizedAlways else {
+            gpsState = .permissionRequired
+            return
+        }
+
+        let enteringSync = gpsState != .starting && gpsState != .syncing
+
+        guard locationService.start(powerMode: powerMode) else {
+            cameraGPSEnabled = false
+            lastError = locationService.lastError ?? "无法启动定位。"
+            gpsState = .permissionRequired
+            return
+        }
+
+        cameraGPSEnabled = true
+        if sendStartCommand {
+            bleManager.sendGPSStartCommand()
+        }
+
+        if enteringSync {
+            lastWriteTimestamp = .distantPast
+            pendingWriteTask?.cancel()
+            pendingWriteTask = nil
+            latestPendingLocation = nil
+            gpsState = .starting
+            eventLog.log("开始定位：\(reason)。", category: "GPS")
+            sendCachedLocationIfAvailable()
+        }
+    }
+
+    private func stopSyncing(state: GPSSyncState) {
+        fallbackStartTask?.cancel()
+        fallbackStartTask = nil
+        pendingWriteTask?.cancel()
+        pendingWriteTask = nil
+        latestPendingLocation = nil
+        locationService.stop()
+        gpsState = state
+    }
+
+    private func sendCachedLocationIfAvailable() {
+        guard let cached = bestCachedLocation() else {
+            return
+        }
+        transmit(cached, reason: "缓存坐标", markSyncing: false)
+    }
+
+    private func bestCachedLocation() -> CachedLocation? {
+        let liveCache = locationService
+            .freshestLocation(maxAge: 300, maxAccuracy: 100)
+            .map(CachedLocation.init(location:))
+        let storedCache = cameraStore.usableCachedLocation(
+            maxAge: 300,
+            maxAccuracy: 100
+        )
+
+        switch (liveCache, storedCache) {
+        case let (live?, stored?):
+            return live.timestamp >= stored.timestamp ? live : stored
+        case let (live?, nil):
+            return live
+        case let (nil, stored?):
+            return stored
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    private func handleLocationUpdate(_ location: CLLocation) {
+        guard gpsState == .starting || gpsState == .syncing else {
+            return
+        }
+        guard bleManager.isReady, bleManager.isConnected else {
+            cameraGPSEnabled = false
+            stopSyncing(state: .waitingForCamera)
+            return
+        }
+
+        let cached = CachedLocation(location: location)
+        guard cached.isUsable(maxAge: 300, maxAccuracy: 100) else {
+            return
+        }
+        scheduleWrite(cached, force: gpsState == .starting)
+    }
+
+    private func scheduleWrite(_ location: CachedLocation, force: Bool) {
+        guard isActivelySyncing else {
+            return
+        }
+
+        let elapsed = Date().timeIntervalSince(lastWriteTimestamp)
+        if force || elapsed >= minimumWriteInterval {
+            pendingWriteTask?.cancel()
+            pendingWriteTask = nil
+            latestPendingLocation = nil
+            transmit(location, reason: "定位更新", markSyncing: true)
+            return
+        }
+
+        latestPendingLocation = location
+        pendingWriteTask?.cancel()
+
+        let delay = minimumWriteInterval - elapsed
+        pendingWriteTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(max(delay, 0) * 1_000_000_000)
+            )
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            pendingWriteTask = nil
+            guard isActivelySyncing, let latest = latestPendingLocation else {
+                return
+            }
+            latestPendingLocation = nil
+            transmit(latest, reason: "节流补写", markSyncing: true)
+        }
+    }
+
+    private func transmit(
+        _ location: CachedLocation,
+        reason: String,
+        markSyncing: Bool
+    ) {
+        guard bleManager.isReady else {
+            return
+        }
+
+        let packet = LumixGPSPacket(
+            date: location.timestamp,
+            latitude: location.latitude,
+            longitude: location.longitude,
+            altitude: location.altitude
+        )
+
+        do {
+            try bleManager.writeGPS(packet.encoded)
+        } catch {
+            lastError = error.localizedDescription
+            eventLog.log(
+                "写入 GPS 失败：\(error.localizedDescription)",
+                level: .error,
+                category: "GPS"
+            )
+            return
+        }
+
+        cameraStore.saveCachedLocation(location)
+        lastWrittenLocation = location
+        lastWriteDate = Date()
+        lastWriteTimestamp = lastWriteDate ?? Date()
+        lastPacketHex = packet.encoded.lumixHexString
+        lastPacketSummary = String(
+            format: "Epoch %d · %.6f, %.6f · %.0f m · 0x41",
+            Int(packet.gpsEpochSeconds),
+            location.latitude,
+            location.longitude,
+            location.altitude
+        )
+        if markSyncing {
+            gpsState = .syncing
+        }
+        lastError = nil
+
+        let isRoutineUpdate = reason == "定位更新" || reason == "节流补写"
+        let shouldLogRoutine =
+            Date().timeIntervalSince(lastRoutineGPSLogTimestamp) >=
+            routineGPSLogInterval
+        if !isRoutineUpdate || shouldLogRoutine {
+            lastRoutineGPSLogTimestamp = Date()
+            eventLog.log(
+                "\(reason)：\(lastPacketSummary)",
+                level: .debug,
+                category: "GPS"
+            )
+        }
+
+        if notificationsEnabled, !hasNotifiedThisConnection {
+            hasNotifiedThisConnection = true
+            notificationService.notifySyncEstablished(
+                cameraName: pairedCamera?.name ?? "LUMIX 相机"
+            )
+        }
+    }
+
+    private func requestOneShotAndSend(reason: String) {
+        locationService.requestOneShotLocation { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    return
+                }
+                switch result {
+                case .success(let location):
+                    let cached = CachedLocation(location: location)
+                    guard cached.isUsable(maxAge: 60, maxAccuracy: 100) else {
+                        lastError = "当前定位精度不足，未写入相机。"
+                        return
+                    }
+                    cameraStore.saveCachedLocation(cached)
+                    transmit(
+                        cached,
+                        reason: reason,
+                        markSyncing: isActivelySyncing
+                    )
+
+                case .failure(let error):
+                    lastError = error.localizedDescription
+                    eventLog.log(
+                        "单次定位失败：\(error.localizedDescription)",
+                        level: .warning,
+                        category: "GPS"
+                    )
+                }
+            }
+        }
+    }
+
+    private func sendCameraTimeIfEnabled() {
+        guard autoTimeSyncEnabled, bleManager.isReady else {
+            return
+        }
+        sendCameraTimeNow()
+    }
+
+    private func sendGPSStopCommandFromApp() {
+        guard bleManager.isReady else {
+            return
+        }
+        appInitiatedGPSStopDeadline = Date().addingTimeInterval(
+            appGPSStopEchoWindow
+        )
+        bleManager.sendGPSStopCommand()
+    }
+
+    private func consumeAppInitiatedGPSStopEcho() -> Bool {
+        guard let deadline = appInitiatedGPSStopDeadline else {
+            return false
+        }
+        appInitiatedGPSStopDeadline = nil
+        return Date() <= deadline
+    }
+
+    private func clearAppInitiatedGPSStopEcho() {
+        appInitiatedGPSStopDeadline = nil
+    }
+
+    private func handleGPSAction(_ action: LumixGPSAction) {
+        switch action {
+        case .start:
+            cancelFallbackStart()
+            clearAppInitiatedGPSStopEcho()
+            cameraRequestedGPSOff = false
+            cameraGPSEnabled = true
+            eventLog.log("相机请求开启 GPS。", category: "GPS")
+            startSyncing(reason: "相机请求开启", sendStartCommand: false)
+
+        case .stop:
+            cancelFallbackStart()
+            if consumeAppInitiatedGPSStopEcho() {
+                eventLog.log(
+                    "已忽略 App 主动关闭 GPS 的相机回执。",
+                    category: "GPS"
+                )
+                if !syncEnabled {
+                    cameraGPSEnabled = false
+                    stopSyncing(state: .disabled)
+                }
+                return
+            }
+            cameraRequestedGPSOff = true
+            cameraGPSEnabled = false
+            eventLog.log("相机请求关闭 GPS。", category: "GPS")
+            stopSyncing(state: syncEnabled ? .pausedByCamera : .disabled)
+
+        case .refresh:
+            cancelFallbackStart()
+            clearAppInitiatedGPSStopEcho()
+            cameraRequestedGPSOff = false
+            cameraGPSEnabled = true
+            eventLog.log("相机请求刷新坐标。", category: "GPS")
+            if isActivelySyncing {
+                if let cached = bestCachedLocation() {
+                    transmit(cached, reason: "相机请求刷新", markSyncing: true)
+                } else {
+                    requestOneShotAndSend(reason: "相机请求刷新")
+                }
+            } else {
+                startSyncing(reason: "相机请求刷新")
+            }
+        }
+    }
+
+    private func handleAuthorizationChange(_ status: CLAuthorizationStatus) {
+        locationAuthorization = status
+        eventLog.log("定位权限变更为 \(locationPermissionText)。", category: "权限")
+
+        guard status == .authorizedAlways else {
+            if gpsState == .starting || gpsState == .syncing {
+                cameraGPSEnabled = false
+                stopSyncing(state: .permissionRequired)
+            } else if pairedCamera != nil, syncEnabled {
+                gpsState = .permissionRequired
+            }
+            return
+        }
+
+        if syncEnabled, !cameraRequestedGPSOff, bleManager.isReady {
+            startSyncing(reason: "始终定位权限已就绪")
+        } else if pairedCamera != nil, !cameraRequestedGPSOff {
+            gpsState = idleGPSState
+        }
+    }
+
+    private func handleLocationError(_ error: Error, isFatal: Bool) {
+        lastError = error.localizedDescription
+        eventLog.log(
+            "定位错误：\(error.localizedDescription)",
+            level: .warning,
+            category: "GPS"
+        )
+        if isFatal, gpsState == .starting || gpsState == .syncing {
+            cameraGPSEnabled = false
+            stopSyncing(state: .permissionRequired)
+        }
+    }
+}
+
+extension GeoSyncCoordinator: LumixBLEManagerDelegate {
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didChangeBluetoothState state: CBManagerState
+    ) {
+        bluetoothState = state
+        eventLog.log("蓝牙状态：\(bluetoothStateText)。", category: "BLE")
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didChangeConnectionState state: LumixBLEConnectionState
+    ) {
+        connectionState = state
+        eventLog.log("连接状态：\(state.displayName)。", category: "BLE")
+
+        switch state {
+        case .ready:
+            break
+
+        case .discoveringServices, .discoveringCharacteristics, .handshaking:
+            cancelFallbackStart()
+            clearAppInitiatedGPSStopEcho()
+            cameraRequestedGPSOff = false
+            if gpsState == .starting ||
+                gpsState == .syncing ||
+                gpsState == .pausedByCamera {
+                cameraGPSEnabled = false
+                stopSyncing(state: idleGPSState)
+            }
+
+        case .idle, .bluetoothUnavailable:
+            cancelFallbackStart()
+            clearAppInitiatedGPSStopEcho()
+            cameraRequestedGPSOff = false
+            cameraGPSEnabled = false
+            stopSyncing(state: idleGPSState)
+
+        case .waitingForCamera,
+             .connecting:
+            cancelFallbackStart()
+            clearAppInitiatedGPSStopEcho()
+            if gpsState == .starting ||
+                gpsState == .syncing ||
+                gpsState == .pausedByCamera ||
+                locationService.isUpdating {
+                cameraGPSEnabled = false
+                stopSyncing(state: idleGPSState)
+            }
+        }
+    }
+
+    func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager) {
+        hasNotifiedThisConnection = false
+        lastError = nil
+        eventLog.log("相机握手完成。", category: "BLE")
+        sendCameraTimeIfEnabled()
+
+        guard syncEnabled else {
+            sendGPSStopCommandFromApp()
+            cameraGPSEnabled = false
+            gpsState = .disabled
+            return
+        }
+
+        if cameraRequestedGPSOff {
+            cameraGPSEnabled = false
+            gpsState = .pausedByCamera
+            eventLog.log("相机已声明 GPS 关闭，等待相机再次请求。", category: "GPS")
+        } else {
+            scheduleFallbackStart()
+        }
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didUpdateIdentity identity: LumixCameraIdentity
+    ) {
+        cameraStore.updateCameraIdentity(
+            model: identity.model,
+            serialNumber: identity.serialNumber,
+            firmwareVersion: identity.firmwareVersion
+        )
+        pairedCamera = cameraStore.camera
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveGPSAction action: LumixGPSAction
+    ) {
+        handleGPSAction(action)
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didFailWithError error: Error
+    ) {
+        lastError = error.localizedDescription
+        eventLog.log(
+            error.localizedDescription,
+            level: .error,
+            category: "BLE"
+        )
+    }
+
+    func bleManager(_ manager: LumixBLEManager, didLog message: String) {
+        eventLog.log(message, level: .debug, category: "BLE")
+    }
+
+    private func scheduleFallbackStart() {
+        cancelFallbackStart()
+        fallbackStartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            fallbackStartTask = nil
+            guard bleManager.isReady,
+                  syncEnabled,
+                  !cameraRequestedGPSOff,
+                  gpsState != .syncing,
+                  gpsState != .starting else {
+                return
+            }
+            startSyncing(reason: "相机未主动通知，发送开启命令")
+        }
+    }
+
+    private func cancelFallbackStart() {
+        fallbackStartTask?.cancel()
+        fallbackStartTask = nil
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}

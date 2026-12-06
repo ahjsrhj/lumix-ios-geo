@@ -1,5 +1,7 @@
 # lumix-ios-geo 实施计划（`plan.md`）
 
+> **实施状态（2026-12-06）**：Phase 0–2 源码已落地，协议单元测试与静态工程校验通过。当前开发环境为 Linux、无 Xcode，因此尚未完成 iOS 编译和 S9 真机验收。下文中 `[x]` 表示源码/静态验证完成，`[ ]` 表示仍需 macOS/Xcode 或 S9 实机确认。
+
 ## 1. 项目目标
 
 开发一款极简、省电、隐私优先的原生 iOS 应用，面向 **Panasonic LUMIX S9**（及兼容 LUMIX Lab BLE 协议的机型），实现：
@@ -75,7 +77,7 @@
 lumix-ios-geo/
 ├── plan.md
 ├── references/                        # 协议规范、JSON 清单、iOS 笔记与本地样本
-└── LumixGeo/                          # Xcode / SwiftUI iOS 工程（后续创建）
+└── LumixGeo/                          # Xcode / SwiftUI iOS 工程（已创建）
     ├── App/
     │   ├── LumixGeoApp.swift          # App 入口 & AppDelegate（同步初始化 BLE 恢复管理器）
     │   └── Info.plist
@@ -107,11 +109,11 @@ lumix-ios-geo/
 ### Phase 0：协议编解码 + 真机前台最小闭环（P0，最优先验证）
 **目标**：不追求后台，先在真机前台验证“连上 S9 → 拍一张照 → 照片 EXIF 出现正确经纬度”。
 
-- [ ] 新建 Xcode iOS 工程（SwiftUI，iOS 18+），配齐权限与后台模式。
-- [ ] 实现 `LumixHandshakeCodec` 与 `LumixGPSPacket`，编写单元测试校验：
+- [x] 新建 Xcode iOS 工程（SwiftUI，iOS 18+），配齐权限与后台模式。
+- [x] 实现 `LumixHandshakeCodec` 与 `LumixGPSPacket`，编写单元测试校验：
   - `pad()` + `xorTransform()` 与 `LUMIX Lab` `C1768k2.d/e` 字节输出完全一致。
   - `GPS_INFORMATION` 16 字节小端序报文（GPS Epoch、Lat/Lon `* 1e7`、Alt、`0x41 0x00`）完全一致。
-- [ ] 实现基础 BLE 扫描/配对与 GATT 读写串行队列（逐条执行 Read/Write，避免并发丢包）。
+- [x] 实现系统配件配对与 GATT 读写串行队列（逐条执行 Read/Write，避免并发丢包；扫描由 AccessorySetupKit picker 完成）。
 - [ ] **真机 S9 关键验证项**（实测记录回写到 `references/lumix-lab/ble-gps-protocol.md`）：
   1. 首次配对是否需要相机屏幕点击确认，配对后重连是否还必须重走 `INITIAL_INFORM -> APP_UUID -> APP_INFO -> FRIENDLY_NAME` 全链。
   2. 开启 Notify 后，S9 开机是否会自动发 `GPS_ACTION_NOTIFICATION = 0x01`，还是需要 App 主动写 `GPS_ACTION_START_CMD = [0x01]`。
@@ -120,14 +122,14 @@ lumix-ios-geo/
 ### Phase 1：AccessorySetupKit + 无感后台重连 + 按需零耗电 GPS（P1，核心体验）
 **目标**：跑通“平时零定位耗电 → 退后台/锁屏 → S9 开机自动连上写坐标 → S9 关机秒停定位”。
 
-- [ ] 接入 `AccessorySetupKit`（`ASAccessorySession` + `ASDiscoveryDescriptor` 过滤 `054ac620-...`），替换原始扫描配对流程。
-- [ ] 实现 CoreBluetooth 状态保存与恢复：
+- [x] 接入 `AccessorySetupKit`（`ASAccessorySession` + `ASDiscoveryDescriptor` 过滤 `054ac620-...`），替换原始扫描配对流程。
+- [x] 实现 CoreBluetooth 状态保存与恢复：
   - `AppDelegate` 的 `didFinishLaunchingWithOptions` 中**同步**重建 `CBCentralManager(restoreIdentifier:)`。
   - 实现 `willRestoreState`，无缝接管被系统恢复的已连接/待连接外设与代理。
   - 断连、蓝牙重新开启、启动就绪时统一只挂 `centralManager.connect(peripheral, options: nil)`，不做后台轮询扫描。
-- [ ] 实现 `OnDemandLocationService`：
+- [x] 实现 `OnDemandLocationService`：
   - 严格在主线程创建与启停 `CLLocationManager`。
-  - 仅在 `GeoSyncCoordinator` 进入 `SyncingGPS` 时调用 `startUpdatingLocation()`（默认 `desiredAccuracy = kCLLocationAccuracyBest` 或 `NearestTenMeters`，`distanceFilter = 10` 米，写入节流最小间隔 2 秒）。
+  - 仅在 `GeoSyncCoordinator` 进入 `SyncingGPS` 时调用 `startUpdatingLocation()`（高精度 `Best / 5m`，均衡 `NearestTenMeters / 15m`，写入节流最小间隔 2 秒）。
   - 连上瞬间若存在 5 分钟内且精度 `<= 100m` 的缓存坐标，先立即写入一次缓解冷启动首张照片丢定位问题。
   - `didDisconnectPeripheral` / `GPS_ACTION_NOTIFICATION == 0x02` / 异常校验失败时立即调用 `stopUpdatingLocation()`。
 - [ ] **真机后台与功耗验收**：
@@ -137,10 +139,10 @@ lumix-ios-geo/
   4. **关机停定位测试**：拨关 S9 电源，确认 2~6 秒内触发 `didDisconnectPeripheral`、立即 `stopUpdatingLocation()`、蓝标消失，再开机可再次秒连。
 
 ### Phase 2：体验打磨与可选增强（P2）
-- [ ] **简洁状态面板与诊断日志**：展示连接态、上次写入时间/精度/坐标、GPS 开关状态、近 200 条带时间戳的状态迁移日志（支持一键导出排查）。
-- [ ] **可选省电档位**：提供“高精度（Best / 5m）”与“均衡省电（10m / 15m 过滤）”切换。
-- [ ] **可选相机自动对时**：实机验证 `C0615v.b` 字节序后，支持每次连上 S9 自动通过 `TIME_INFORMATION` 校准相机时钟。
-- [ ] **可选静默状态通知**：可选开关，相机连上并首次写入有效坐标后发一条轻量通知（或灵动岛提示），不用看相机屏幕也知道定位已生效。
+- [x] **简洁状态面板与诊断日志**：展示连接态、上次写入时间/精度/坐标、GPS 开关状态、近 200 条带时间戳的状态迁移日志（支持一键导出排查）。
+- [x] **可选省电档位**：提供“高精度（Best / 5m）”与“均衡省电（NearestTenMeters / 15m 过滤）”切换。
+- [x] **可选相机自动对时**：源码已实现，默认关闭；使用 UTC 年月日时分秒、原始时区偏移（不含 DST）和独立夏令时标志。`TIME_INFORMATION` 仍属实验性功能，需 S9 实机确认字节序。
+- [x] **可选静默状态通知**：可选开关，相机连上并首次写入有效坐标后发一条轻量通知，不用看相机屏幕也知道定位已生效。
 
 ---
 
@@ -157,7 +159,39 @@ lumix-ios-geo/
 
 ---
 
-## 6. 下一步行动
+## 6. 当前验证状态
 
-1. 确认你手头已有 **macOS + Xcode 16+（或支持 iOS 18/26 SDK 的 Xcode）** 以及 **Apple 开发者账号**（免费账号可真机调试 7 天重签，付费账号可长期自签/TestFlight）。
-2. 进入 **Phase 0**：在 `lumix-ios-geo/` 下生成最小可编译的 SwiftUI + CoreBluetooth + CoreLocation 源码与单元测试，先在真机 S9 上跑通前台写入 EXIF 定位，再切入 Phase 1 的 `AccessorySetupKit` 与全后台零耗电状态恢复验证。
+### 已在 Linux 环境完成
+
+- 全部 Swift 源码通过 `swiftc -frontend -parse` 语法解析。
+- 协议测试 11/11 通过：握手 pad/XOR、APP_INFO、GPS 报文编解码、GPS Epoch、海拔、非法数值、Data 切片索引、时间报文与时区夏令时偏移。
+- `Info.plist` 与 Xcode Scheme 通过 XML/plist 解析，Xcode 工程文件可被解析。
+- `git diff --check` 通过。
+
+### 待 macOS + Xcode 完成
+
+```sh
+xcodebuild -list -project LumixGeo.xcodeproj
+
+xcodebuild build \
+  -project LumixGeo.xcodeproj \
+  -scheme LumixGeo \
+  -destination 'generic/platform=iOS' \
+  CODE_SIGNING_ALLOWED=NO
+
+xcodebuild test \
+  -project LumixGeo.xcodeproj \
+  -scheme LumixGeo \
+  -destination 'platform=iOS Simulator,name=iPhone 16'
+```
+
+重点检查 `AccessorySetupKit` SDK 签名、Swift 并发隔离警告，以及真实编译错误。
+
+### 待 S9 真机完成
+
+- [ ] AccessorySetupKit 首次配对是否需相机屏幕确认；重连是否必须重走完整握手。
+- [ ] 相机是否主动发送 `GPS_ACTION_NOTIFICATION = 0x01`，1 秒兜底命令是否有效。
+- [ ] 写入后 S9 GPS 图标、照片 EXIF 经纬度/海拔/GPS 时间戳是否准确，是否需要 18 秒闰秒补偿。
+- [ ] 后台锁屏唤醒、Jetsam 冷启状态恢复、断连 2–6 秒内停止定位。
+- [ ] 待机 1 小时零定位蓝标、零定位回调、无异常定位耗电。
+- [ ] `TIME_INFORMATION` 年份/时区偏移/夏令时字节序。

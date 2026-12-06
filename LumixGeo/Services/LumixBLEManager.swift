@@ -1,0 +1,1118 @@
+import Combine
+import CoreBluetooth
+import Foundation
+import UIKit
+
+enum LumixBLEConnectionState: Equatable {
+    case idle
+    case waitingForCamera
+    case connecting
+    case discoveringServices
+    case discoveringCharacteristics
+    case handshaking
+    case ready
+    case bluetoothUnavailable
+
+    var displayName: String {
+        switch self {
+        case .idle:
+            return "未配置相机"
+        case .waitingForCamera:
+            return "等待相机开机"
+        case .connecting:
+            return "正在连接"
+        case .discoveringServices:
+            return "正在发现服务"
+        case .discoveringCharacteristics:
+            return "正在发现特征"
+        case .handshaking:
+            return "正在完成握手"
+        case .ready:
+            return "已连接"
+        case .bluetoothUnavailable:
+            return "蓝牙不可用"
+        }
+    }
+}
+
+enum LumixGPSAction: UInt8 {
+    case start = 0x01
+    case stop = 0x02
+    case refresh = 0x03
+}
+
+struct LumixCameraIdentity: Equatable {
+    var model: String?
+    var firmwareVersion: String?
+    var serialNumber: String?
+}
+
+enum LumixBLEError: LocalizedError {
+    case notConnected
+    case notReady
+    case missingCharacteristic(String)
+    case invalidPayload(String)
+    case handshakeFailed(String)
+    case gattRequestTimedOut
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "相机未连接。"
+        case .notReady:
+            return "相机尚未完成握手。"
+        case .missingCharacteristic(let name):
+            return "相机缺少特征：\(name)。"
+        case .invalidPayload(let message):
+            return "BLE 载荷无效：\(message)。"
+        case .handshakeFailed(let message):
+            return "相机握手失败：\(message)。"
+        case .gattRequestTimedOut:
+            return "相机未在限定时间内完成 GATT 请求。"
+        }
+    }
+}
+
+protocol LumixBLEManagerDelegate: AnyObject {
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didChangeBluetoothState state: CBManagerState
+    )
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didChangeConnectionState state: LumixBLEConnectionState
+    )
+    func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didUpdateIdentity identity: LumixCameraIdentity
+    )
+    func bleManager(_ manager: LumixBLEManager, didReceiveGPSAction action: LumixGPSAction)
+    func bleManager(_ manager: LumixBLEManager, didFailWithError error: Error)
+    func bleManager(_ manager: LumixBLEManager, didLog message: String)
+}
+
+private enum GATTRequestKind {
+    case read(CBCharacteristic)
+    case write(CBCharacteristic, Data, CBCharacteristicWriteType)
+    case setNotify(CBCharacteristic, Bool)
+}
+
+private struct GATTRequest {
+    let id: UInt64
+    let kind: GATTRequestKind
+    let completion: (Result<Data?, Error>) -> Void
+}
+
+@MainActor
+final class LumixBLEManager: NSObject, ObservableObject {
+    @Published private(set) var bluetoothState: CBManagerState = .unknown
+    @Published private(set) var connectionState: LumixBLEConnectionState = .idle
+    @Published private(set) var cameraIdentity = LumixCameraIdentity()
+
+    weak var delegate: LumixBLEManagerDelegate?
+
+    var isConnected: Bool {
+        peripheral?.state == .connected
+    }
+
+    var isReady: Bool {
+        connectionState == .ready && isConnected
+    }
+
+    private var central: CBCentralManager?
+    private var peripheral: CBPeripheral?
+    private var pendingCancelPeripherals: [CBPeripheral] = []
+    private var primaryService: CBService?
+    private var characteristics: [CBUUID: CBCharacteristic] = [:]
+    private var targetPeripheralID: UUID?
+    private var clientUUID: UUID?
+
+    private var pendingRequests: [GATTRequest] = []
+    private var activeRequest: GATTRequest?
+    private var activeRequestTimeout: DispatchWorkItem?
+    private var nextRequestID: UInt64 = 0
+    private let gattTimeout: TimeInterval = 5
+
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var nextReconnectDelay: TimeInterval = 0
+    private var isFailingConnection = false
+
+    func start(
+        targetPeripheralID: UUID?,
+        clientUUID: UUID,
+        shouldRestoreCentral: Bool = false
+    ) {
+        self.targetPeripheralID = targetPeripheralID
+        self.clientUUID = clientUUID
+
+        if targetPeripheralID == nil {
+            if shouldRestoreCentral {
+                ensureCentral()
+            }
+            setConnectionState(.idle)
+        } else {
+            ensureCentral()
+            refreshConnection()
+        }
+    }
+
+    func updateTarget(peripheralID: UUID?, clientUUID: UUID) {
+        let targetChanged = targetPeripheralID != peripheralID
+        if targetChanged {
+            cameraIdentity = LumixCameraIdentity()
+            if connectionState != .idle {
+                setConnectionState(.waitingForCamera)
+            }
+        }
+        self.clientUUID = clientUUID
+        targetPeripheralID = peripheralID
+
+        guard let peripheralID else {
+            clearTarget()
+            return
+        }
+
+        ensureCentral()
+
+        if targetChanged, let currentPeripheral = peripheral,
+           currentPeripheral.identifier != peripheralID {
+            cancelReconnect()
+            central?.cancelPeripheralConnection(currentPeripheral)
+            peripheral = nil
+            resetPeripheralSession()
+        }
+
+        refreshConnection()
+    }
+
+    func clearTarget() {
+        targetPeripheralID = nil
+        cameraIdentity = LumixCameraIdentity()
+        cancelReconnect()
+        isFailingConnection = false
+        nextReconnectDelay = 0
+
+        if let peripheral {
+            central?.cancelPeripheralConnection(peripheral)
+        }
+        peripheral = nil
+        resetPeripheralSession()
+        setConnectionState(.idle)
+    }
+
+    func reconnectNow() {
+        guard targetPeripheralID != nil else {
+            return
+        }
+        ensureCentral()
+        cancelReconnect()
+        refreshConnection()
+    }
+
+    func sendGPSStartCommand() {
+        writeGPSCommand(0x01)
+    }
+
+    func sendGPSStopCommand() {
+        writeGPSCommand(0x02)
+    }
+
+    func writeGPS(_ data: Data) throws {
+        guard data.count == 16 else {
+            throw LumixBLEError.invalidPayload("GPS_INFORMATION 必须为 16 字节")
+        }
+        guard isReady else {
+            throw LumixBLEError.notReady
+        }
+        guard let characteristic = characteristics[LumixBLEUUIDs.gpsInformation] else {
+            throw LumixBLEError.missingCharacteristic("GPS_INFORMATION")
+        }
+
+        enqueue(.write(characteristic, data, .withoutResponse)) { [weak self] result in
+            if case .failure(let error) = result {
+                self?.report(error)
+            }
+        }
+    }
+
+    func writeCameraTime(_ data: Data) throws {
+        guard data.count == 10 else {
+            throw LumixBLEError.invalidPayload("TIME_INFORMATION 必须为 10 字节")
+        }
+        guard isReady else {
+            throw LumixBLEError.notReady
+        }
+        guard let characteristic = characteristics[LumixBLEUUIDs.timeInformation] else {
+            throw LumixBLEError.missingCharacteristic("TIME_INFORMATION")
+        }
+
+        enqueue(.write(characteristic, data, .withResponse)) { [weak self] result in
+            if case .failure(let error) = result {
+                self?.report(error)
+            }
+        }
+    }
+
+    private func ensureCentral() {
+        guard central == nil else {
+            return
+        }
+
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [
+                CBCentralManagerOptionRestoreIdentifierKey:
+                    LumixBLEConstants.restoreIdentifier,
+                CBCentralManagerOptionShowPowerAlertKey: false
+            ]
+        )
+    }
+
+    private func refreshConnection() {
+        guard let central else {
+            return
+        }
+        guard central.state == .poweredOn else {
+            setConnectionState(.bluetoothUnavailable)
+            return
+        }
+        guard let targetPeripheralID else {
+            setConnectionState(.idle)
+            return
+        }
+
+        cancelReconnect()
+
+        if let peripheral, peripheral.identifier == targetPeripheralID {
+            usePeripheral(peripheral, central: central)
+            return
+        }
+
+        guard let retrieved = central.retrievePeripherals(
+            withIdentifiers: [targetPeripheralID]
+        ).first else {
+            setConnectionState(.waitingForCamera)
+            log("尚未从系统配件库取回相机，稍后重试。")
+            scheduleReconnect(after: 5)
+            return
+        }
+
+        peripheral = retrieved
+        retrieved.delegate = self
+        usePeripheral(retrieved, central: central)
+    }
+
+    private func usePeripheral(_ peripheral: CBPeripheral, central: CBCentralManager) {
+        guard central.state == .poweredOn else {
+            setConnectionState(.bluetoothUnavailable)
+            return
+        }
+
+        switch peripheral.state {
+        case .connected:
+            beginConnection(with: peripheral)
+        case .connecting:
+            setConnectionState(.waitingForCamera)
+        case .disconnecting:
+            setConnectionState(.waitingForCamera)
+            scheduleReconnect(after: 1)
+        case .disconnected:
+            setConnectionState(.waitingForCamera)
+            central.connect(peripheral, options: nil)
+        @unknown default:
+            setConnectionState(.waitingForCamera)
+            scheduleReconnect(after: 2)
+        }
+    }
+
+    private func beginConnection(with peripheral: CBPeripheral) {
+        guard self.peripheral === peripheral else {
+            return
+        }
+
+        switch connectionState {
+        case .discoveringServices, .discoveringCharacteristics, .handshaking, .ready:
+            return
+        default:
+            break
+        }
+
+        peripheral.delegate = self
+        isFailingConnection = false
+        nextReconnectDelay = 0
+        resetPeripheralSession()
+        setConnectionState(.discoveringServices)
+        peripheral.discoverServices([LumixBLEUUIDs.primaryService])
+    }
+
+    private func resetPeripheralSession() {
+        activeRequestTimeout?.cancel()
+        activeRequestTimeout = nil
+        primaryService = nil
+        characteristics.removeAll()
+        pendingRequests.removeAll()
+        activeRequest = nil
+    }
+
+    private func setConnectionState(_ state: LumixBLEConnectionState) {
+        guard connectionState != state else {
+            return
+        }
+        connectionState = state
+        delegate?.bleManager(self, didChangeConnectionState: state)
+    }
+
+    private func scheduleReconnect(after delay: TimeInterval) {
+        cancelReconnect()
+        guard targetPeripheralID != nil else {
+            return
+        }
+        guard delay > 0 else {
+            refreshConnection()
+            return
+        }
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.refreshConnection()
+        }
+        reconnectWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func cancelReconnect() {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+    }
+
+    private func failConnection(_ error: Error) {
+        guard !isFailingConnection else {
+            return
+        }
+        isFailingConnection = true
+        nextReconnectDelay = 3
+        report(error)
+        setConnectionState(.waitingForCamera)
+        resetPeripheralSession()
+
+        if let peripheral {
+            central?.cancelPeripheralConnection(peripheral)
+            scheduleReconnect(after: nextReconnectDelay)
+        } else {
+            isFailingConnection = false
+            scheduleReconnect(after: nextReconnectDelay)
+        }
+    }
+
+    private func report(_ error: Error) {
+        delegate?.bleManager(self, didFailWithError: error)
+    }
+
+    private func log(_ message: String) {
+        delegate?.bleManager(self, didLog: message)
+    }
+
+    private func enqueue(
+        _ kind: GATTRequestKind,
+        completion: @escaping (Result<Data?, Error>) -> Void
+    ) {
+        guard let peripheral, peripheral.state == .connected else {
+            completion(.failure(LumixBLEError.notConnected))
+            return
+        }
+
+        nextRequestID += 1
+        pendingRequests.append(
+            GATTRequest(id: nextRequestID, kind: kind, completion: completion)
+        )
+        pumpRequests()
+    }
+
+    private func pumpRequests() {
+        guard activeRequest == nil,
+              pendingRequests.isEmpty == false,
+              let peripheral,
+              peripheral.state == .connected else {
+            return
+        }
+
+        let request = pendingRequests.removeFirst()
+        activeRequest = request
+        armRequestTimeout(for: request)
+
+        switch request.kind {
+        case .read(let characteristic):
+            peripheral.readValue(for: characteristic)
+
+        case .write(let characteristic, let data, let type):
+            peripheral.writeValue(data, for: characteristic, type: type)
+            if type == .withoutResponse {
+                completeActiveRequest(with: .success(nil))
+            }
+
+        case .setNotify(let characteristic, let enabled):
+            if characteristic.isNotifying == enabled {
+                completeActiveRequest(with: .success(nil))
+            } else {
+                peripheral.setNotifyValue(enabled, for: characteristic)
+            }
+        }
+    }
+
+    private func completeActiveRequest(with result: Result<Data?, Error>) {
+        guard let request = activeRequest else {
+            return
+        }
+
+        activeRequestTimeout?.cancel()
+        activeRequestTimeout = nil
+        activeRequest = nil
+        request.completion(result)
+        pumpRequests()
+    }
+
+    private func armRequestTimeout(for request: GATTRequest) {
+        activeRequestTimeout?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.activeRequest?.id == request.id else {
+                return
+            }
+            self.activeRequestTimeout = nil
+            self.completeActiveRequest(
+                with: .failure(LumixBLEError.gattRequestTimedOut)
+            )
+        }
+        activeRequestTimeout = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + gattTimeout,
+            execute: workItem
+        )
+    }
+
+    private func writeGPSCommand(_ value: UInt8) {
+        guard let characteristic = characteristics[LumixBLEUUIDs.gpsActionStartCommand] else {
+            log("相机未提供 GPS_ACTION_START_CMD。")
+            return
+        }
+
+        enqueue(.write(characteristic, Data([value]), .withoutResponse)) { [weak self] result in
+            if case .failure(let error) = result {
+                self?.report(error)
+            }
+        }
+    }
+
+    private func beginHandshake() {
+        guard let initialInform = characteristics[LumixBLEUUIDs.initialInform] else {
+            failConnection(
+                LumixBLEError.missingCharacteristic("INITIAL_INFORM")
+            )
+            return
+        }
+
+        enqueue(.read(initialInform)) { [weak self] result in
+            guard let self else {
+                return
+            }
+
+            switch result {
+            case .failure(let error):
+                self.failConnection(error)
+            case .success(let data):
+                guard let data, data.count >= 4 else {
+                    self.failConnection(
+                        LumixBLEError.handshakeFailed("INITIAL_INFORM 长度不足 4 字节")
+                    )
+                    return
+                }
+                self.performIdentityHandshake(key: Data(data.prefix(4)))
+            }
+        }
+    }
+
+    private func performIdentityHandshake(key: Data) {
+        guard let clientUUID else {
+            failConnection(LumixBLEError.handshakeFailed("客户端 UUID 尚未加载"))
+            return
+        }
+
+        let appUUIDData: Data
+        let friendlyNameData: Data
+        do {
+            appUUIDData = try LumixHandshakeCodec.encodeAppUUID(clientUUID, key: key)
+            let deviceName = UIDevice.current.name
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            friendlyNameData = try LumixHandshakeCodec.encodeFriendlyName(
+                deviceName.isEmpty ? "Lumix Geo" : deviceName,
+                key: key
+            )
+        } catch {
+            failConnection(error)
+            return
+        }
+
+        writeWithResponse(
+            characteristicUUID: LumixBLEUUIDs.appUUID,
+            name: "APP_UUID",
+            data: appUUIDData
+        ) { [weak self] result in
+            guard let self else {
+                return
+            }
+            if case .failure(let error) = result {
+                self.failConnection(error)
+                return
+            }
+
+            self.writeWithResponse(
+                characteristicUUID: LumixBLEUUIDs.appInfo,
+                name: "APP_INFO",
+                data: LumixHandshakeCodec.appInfo()
+            ) { [weak self] result in
+                guard let self else {
+                    return
+                }
+                if case .failure(let error) = result {
+                    self.failConnection(error)
+                    return
+                }
+
+                self.writeWithResponse(
+                    characteristicUUID: LumixBLEUUIDs.friendlyName,
+                    name: "FRIENDLY_NAME",
+                    data: friendlyNameData
+                ) { [weak self] result in
+                    guard let self else {
+                        return
+                    }
+                    if case .failure(let error) = result {
+                        self.failConnection(error)
+                        return
+                    }
+                    self.completeHandshake()
+                }
+            }
+        }
+    }
+
+    private func writeWithResponse(
+        characteristicUUID: CBUUID,
+        name: String,
+        data: Data,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        guard let characteristic = characteristics[characteristicUUID] else {
+            completion(.failure(LumixBLEError.missingCharacteristic(name)))
+            return
+        }
+
+        enqueue(.write(characteristic, data, .withResponse)) { result in
+            switch result {
+            case .success:
+                completion(.success(()))
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+    }
+
+    private func completeHandshake() {
+        guard isConnected, connectionState == .handshaking else {
+            return
+        }
+
+        setConnectionState(.ready)
+        readCameraIdentity()
+        delegate?.bleManagerDidCompleteHandshake(self)
+    }
+
+    private func readCameraIdentity() {
+        readIdentityCharacteristic(
+            LumixBLEUUIDs.cameraModelName,
+            name: "CAMERA_MODEL_NAME"
+        ) { [weak self] value in
+            self?.cameraIdentity.model = value
+        }
+        readIdentityCharacteristic(
+            LumixBLEUUIDs.cameraFirmwareVersion,
+            name: "CAMERA_FM_VERSION"
+        ) { [weak self] value in
+            self?.cameraIdentity.firmwareVersion = value
+        }
+        readIdentityCharacteristic(
+            LumixBLEUUIDs.cameraSerialNumber,
+            name: "CAMERA_SERIAL_NUMBER"
+        ) { [weak self] value in
+            self?.cameraIdentity.serialNumber = value
+        }
+    }
+
+    private func readIdentityCharacteristic(
+        _ uuid: CBUUID,
+        name: String,
+        apply: @escaping (String?) -> Void
+    ) {
+        guard let characteristic = characteristics[uuid] else {
+            return
+        }
+
+        enqueue(.read(characteristic)) { [weak self] result in
+            guard let self else {
+                return
+            }
+            switch result {
+            case .failure(let error):
+                self.log("读取 \(name) 失败：\(error.localizedDescription)")
+            case .success(let data):
+                guard let data else {
+                    return
+                }
+                apply(Self.decodeString(data))
+                self.delegate?.bleManager(self, didUpdateIdentity: self.cameraIdentity)
+            }
+        }
+    }
+
+    private static func decodeString(_ data: Data) -> String? {
+        guard var string = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        string = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        string = string.replacingOccurrences(of: "\0", with: "")
+        return string.isEmpty ? nil : string
+    }
+
+    private func handleNotification(
+        characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        if let error {
+            log("接收 \(characteristic.uuid.uuidString) 通知失败：\(error.localizedDescription)")
+            return
+        }
+
+        guard let value = characteristic.value, let firstByte = value.first else {
+            log("收到空通知：\(characteristic.uuid.uuidString)")
+            return
+        }
+
+        switch characteristic.uuid {
+        case LumixBLEUUIDs.gpsActionNotification:
+            guard let action = LumixGPSAction(rawValue: firstByte) else {
+                log("未知 GPS 动作：0x\(String(format: "%02X", firstByte))")
+                return
+            }
+            delegate?.bleManager(self, didReceiveGPSAction: action)
+
+        case LumixBLEUUIDs.timeActionNotification:
+            log("相机已处理时间同步。")
+
+        case LumixBLEUUIDs.actionModeResult:
+            log("相机动作模式结果：\(value.lumixHexString)")
+
+        default:
+            log("收到未处理通知：\(characteristic.uuid.uuidString)")
+        }
+    }
+    private func handleCentralDidUpdateState(_ central: CBCentralManager) {
+        bluetoothState = central.state
+        delegate?.bleManager(self, didChangeBluetoothState: central.state)
+
+        switch central.state {
+        case .poweredOn:
+            if !pendingCancelPeripherals.isEmpty {
+                let toCancel = pendingCancelPeripherals
+                pendingCancelPeripherals.removeAll()
+                for stalePeripheral in toCancel {
+                    central.cancelPeripheralConnection(stalePeripheral)
+                }
+            }
+            if targetPeripheralID == nil {
+                setConnectionState(.idle)
+            } else {
+                refreshConnection()
+            }
+
+        case .poweredOff, .resetting, .unauthorized, .unsupported:
+            cancelReconnect()
+            isFailingConnection = false
+            nextReconnectDelay = 0
+            resetPeripheralSession()
+            peripheral = nil
+            pendingCancelPeripherals.removeAll()
+            setConnectionState(.bluetoothUnavailable)
+
+        case .unknown:
+            setConnectionState(.bluetoothUnavailable)
+
+        @unknown default:
+            setConnectionState(.bluetoothUnavailable)
+        }
+    }
+
+    private func handleWillRestoreState(
+        _ central: CBCentralManager,
+        dict: [String: Any]
+    ) {
+        guard let restored = dict[
+            CBCentralManagerRestoredStatePeripheralsKey
+        ] as? [CBPeripheral], !restored.isEmpty else {
+            return
+        }
+
+        guard let targetPeripheralID,
+              let selected = restored.first(where: {
+                  $0.identifier == targetPeripheralID
+              }) else {
+            log("系统恢复的外设与已绑定相机不匹配，等待蓝牙就绪后取消恢复连接。")
+            if central.state == .poweredOn {
+                for restoredPeripheral in restored {
+                    central.cancelPeripheralConnection(restoredPeripheral)
+                }
+                scheduleReconnect(after: 1)
+            } else {
+                pendingCancelPeripherals.append(contentsOf: restored)
+            }
+            return
+        }
+
+        let unmatched = restored.filter { $0.identifier != targetPeripheralID }
+        if !unmatched.isEmpty {
+            if central.state == .poweredOn {
+                for extraPeripheral in unmatched {
+                    central.cancelPeripheralConnection(extraPeripheral)
+                }
+            } else {
+                pendingCancelPeripherals.append(contentsOf: unmatched)
+            }
+        }
+
+        peripheral = selected
+        selected.delegate = self
+        log("已接管系统恢复的相机连接。")
+
+        if central.state == .poweredOn {
+            usePeripheral(selected, central: central)
+        }
+    }
+
+    private func handleDidConnect(
+        _ central: CBCentralManager,
+        peripheral: CBPeripheral
+    ) {
+        guard peripheral.identifier == targetPeripheralID else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+
+        self.peripheral = peripheral
+        beginConnection(with: peripheral)
+    }
+
+    private func handleDidFailToConnect(
+        _ central: CBCentralManager,
+        peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        guard peripheral.identifier == targetPeripheralID else {
+            return
+        }
+
+        if let error {
+            report(error)
+        }
+        isFailingConnection = false
+        setConnectionState(.waitingForCamera)
+        scheduleReconnect(after: 2)
+    }
+
+    private func handleDidDisconnect(
+        _ central: CBCentralManager,
+        peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        guard peripheral.identifier == targetPeripheralID else {
+            return
+        }
+
+        resetPeripheralSession()
+        isFailingConnection = false
+        setConnectionState(.waitingForCamera)
+
+        if let error {
+            log("相机断开：\(error.localizedDescription)")
+        } else {
+            log("相机已断开，重新挂起系统级连接。")
+        }
+
+        guard targetPeripheralID != nil else {
+            setConnectionState(.idle)
+            return
+        }
+
+        let delay = nextReconnectDelay
+        nextReconnectDelay = 0
+        scheduleReconnect(after: delay)
+    }
+
+    private func handleDidDiscoverServices(
+        _ peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        guard self.peripheral === peripheral else {
+            return
+        }
+        if let error {
+            failConnection(error)
+            return
+        }
+
+        guard let service = peripheral.services?.first(where: {
+            $0.uuid == LumixBLEUUIDs.primaryService
+        }) else {
+            failConnection(
+                LumixBLEError.handshakeFailed("未发现 LUMIX 主服务")
+            )
+            return
+        }
+
+        primaryService = service
+        setConnectionState(.discoveringCharacteristics)
+        peripheral.discoverCharacteristics(nil, for: service)
+    }
+
+    private func handleDidDiscoverCharacteristics(
+        _ peripheral: CBPeripheral,
+        service: CBService,
+        error: Error?
+    ) {
+        guard self.peripheral === peripheral,
+              service.uuid == LumixBLEUUIDs.primaryService else {
+            return
+        }
+        if let error {
+            failConnection(error)
+            return
+        }
+
+        characteristics.removeAll()
+        for characteristic in service.characteristics ?? [] {
+            characteristics[characteristic.uuid] = characteristic
+        }
+
+        let required: [(CBUUID, String)] = [
+            (LumixBLEUUIDs.initialInform, "INITIAL_INFORM"),
+            (LumixBLEUUIDs.appUUID, "APP_UUID"),
+            (LumixBLEUUIDs.appInfo, "APP_INFO"),
+            (LumixBLEUUIDs.friendlyName, "FRIENDLY_NAME"),
+            (LumixBLEUUIDs.gpsActionNotification, "GPS_ACTION_NOTIFICATION"),
+            (LumixBLEUUIDs.gpsActionStartCommand, "GPS_ACTION_START_CMD"),
+            (LumixBLEUUIDs.gpsInformation, "GPS_INFORMATION")
+        ]
+        for (uuid, name) in required where characteristics[uuid] == nil {
+            failConnection(LumixBLEError.missingCharacteristic(name))
+            return
+        }
+
+        setConnectionState(.handshaking)
+        enableNotifications()
+        beginHandshake()
+    }
+
+    private func enableNotifications() {
+        for uuid in LumixBLEUUIDs.notifyCharacteristicUUIDs {
+            guard let characteristic = characteristics[uuid] else {
+                continue
+            }
+            guard characteristic.properties.contains(.notify) ||
+                    characteristic.properties.contains(.indicates) else {
+                log("\(uuid.uuidString) 不支持通知。")
+                continue
+            }
+
+            enqueue(.setNotify(characteristic, true)) { [weak self] result in
+                if case .failure(let error) = result {
+                    self?.log(
+                        "开启 \(uuid.uuidString) 通知失败：\(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+
+    private func handleDidUpdateValue(
+        _ peripheral: CBPeripheral,
+        characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard self.peripheral === peripheral else {
+            return
+        }
+
+        if let request = activeRequest,
+           case .read(let activeCharacteristic) = request.kind,
+           activeCharacteristic.uuid == characteristic.uuid {
+            if let error {
+                completeActiveRequest(with: .failure(error))
+            } else {
+                completeActiveRequest(with: .success(characteristic.value))
+            }
+            return
+        }
+
+        handleNotification(characteristic: characteristic, error: error)
+    }
+
+    private func handleDidWriteValue(
+        _ peripheral: CBPeripheral,
+        characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard self.peripheral === peripheral,
+              let request = activeRequest,
+              case .write(let activeCharacteristic, _, let type) = request.kind,
+              type == .withResponse,
+              activeCharacteristic.uuid == characteristic.uuid else {
+            return
+        }
+
+        if let error {
+            completeActiveRequest(with: .failure(error))
+        } else {
+            completeActiveRequest(with: .success(nil))
+        }
+    }
+
+    private func handleDidUpdateNotificationState(
+        _ peripheral: CBPeripheral,
+        characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard self.peripheral === peripheral,
+              let request = activeRequest,
+              case .setNotify(let activeCharacteristic, _) = request.kind,
+              activeCharacteristic.uuid == characteristic.uuid else {
+            return
+        }
+
+        if let error {
+            completeActiveRequest(with: .failure(error))
+        } else {
+            completeActiveRequest(with: .success(nil))
+        }
+    }
+}
+
+extension LumixBLEManager: CBCentralManagerDelegate {
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        MainActor.assumeIsolated {
+            handleCentralDidUpdateState(central)
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        willRestoreState dict: [String: Any]
+    ) {
+        MainActor.assumeIsolated {
+            handleWillRestoreState(central, dict: dict)
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didConnect peripheral: CBPeripheral
+    ) {
+        MainActor.assumeIsolated {
+            handleDidConnect(central, peripheral: peripheral)
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidFailToConnect(central, peripheral: peripheral, error: error)
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidDisconnect(central, peripheral: peripheral, error: error)
+        }
+    }
+}
+
+extension LumixBLEManager: CBPeripheralDelegate {
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverServices error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidDiscoverServices(peripheral, error: error)
+        }
+    }
+
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidDiscoverCharacteristics(
+                peripheral,
+                service: service,
+                error: error
+            )
+        }
+    }
+
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidUpdateValue(
+                peripheral,
+                characteristic: characteristic,
+                error: error
+            )
+        }
+    }
+
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didWriteValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidWriteValue(
+                peripheral,
+                characteristic: characteristic,
+                error: error
+            )
+        }
+    }
+
+    nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        MainActor.assumeIsolated {
+            handleDidUpdateNotificationState(
+                peripheral,
+                characteristic: characteristic,
+                error: error
+            )
+        }
+    }
+}
