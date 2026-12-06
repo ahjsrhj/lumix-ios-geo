@@ -159,7 +159,7 @@ struct ContentView: View {
             Label("添加相机", systemImage: "camera.badge.ellipsis")
                 .font(.headline)
 
-            Text("通过蓝牙扫描添加 LUMIX 相机（也提供系统配件卡片入口）。绑定后无需常驻扫描，即使 App 在后台，相机开机也会由系统蓝牙守护进程自动唤醒连接。")
+            Text("使用 iOS 系统配件卡片绑定 LUMIX 相机。绑定后，即使 App 在后台，相机开机也会由系统蓝牙守护进程自动唤醒连接。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 

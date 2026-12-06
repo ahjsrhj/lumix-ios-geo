@@ -7,8 +7,12 @@
 
 ## 1. BLE 广播与主服务
 
-- **广播过滤主服务 UUID**（见 `H5/j.java:342`）：
+- **广播过滤服务 UUID**（见 `H5/j.java:342`，仅出现在广播包中用于扫描 / `AccessorySetupKit` 匹配）：
   - `054ac620-3214-11e6-ac0d-0002a5d5c51b`
+- **GATT 主服务 UUID**（见 `H5/d.java:929`，连接后 `discoverServices` 必须发现此服务，以下所有 Characteristic 均归属该服务）：
+  - `1fe71b85-8344-4e6a-bf1a-ac7acdb3f8af`
+- **厂商广播数据**（见 `H5/g.java`）：
+  - 松下 Company ID：`0x003A`（十进制 `58`），6 字节载荷中含 `0x03` 表示相机处于蓝牙待配对界面，`0x00` 表示常规广播。
 
 ---
 
@@ -53,7 +57,7 @@
 ## 3. 连接与身份握手流程（见 `RunnableC1846s1` → `S1` → `C1698d2` → `C1688c2` → `C1708e2`）
 
 1. **发现服务并开启通知**（`H5/d.java` `onServicesDiscovered`）：
-   - 发现主服务 `054ac620-3214-11e6-ac0d-0002a5d5c51b` 下的所有特征。
+   - 发现 GATT 主服务 `1fe71b85-8344-4e6a-bf1a-ac7acdb3f8af` 下的所有特征（注意不是广播 UUID `054ac620-...`）。
    - 对具有 Notify 属性的特征调用开启通知（至少包括 `GPS_ACTION_NOTIFICATION`、`TIME_ACTION_NOTIFICATION`、`ACTION_MODE_RESULT`）。
 2. **读取 `INITIAL_INFORM`（`S1.java`）**：
    - 读出 4 字节密钥 `key[0..3]`。

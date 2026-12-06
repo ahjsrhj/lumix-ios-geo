@@ -156,7 +156,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
     private var activeRequest: GATTRequest?
     private var activeRequestTimeout: DispatchWorkItem?
     private var nextRequestID: UInt64 = 0
-    private let gattTimeout: TimeInterval = 5
+    private let gattTimeout: TimeInterval = 20
 
     private var reconnectWorkItem: DispatchWorkItem?
     private var nextReconnectDelay: TimeInterval = 0
@@ -437,7 +437,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         nextReconnectDelay = 0
         resetPeripheralSession()
         setConnectionState(.discoveringServices)
-        peripheral.discoverServices([LumixBLEUUIDs.primaryService])
+        peripheral.discoverServices([LumixBLEUUIDs.gattService])
     }
 
     private func resetPeripheralSession() {
@@ -1091,10 +1091,15 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
 
         guard let service = peripheral.services?.first(where: {
-            $0.uuid == LumixBLEUUIDs.primaryService
+            $0.uuid == LumixBLEUUIDs.gattService
         }) else {
+            let discoveredList = (peripheral.services ?? [])
+                .map(\.uuid.uuidString)
+                .joined(separator: ",")
             failConnection(
-                LumixBLEError.handshakeFailed("未发现 LUMIX 主服务")
+                LumixBLEError.handshakeFailed(
+                    "未发现 LUMIX GATT 服务（已发现：\(discoveredList.isEmpty ? "无" : discoveredList)）"
+                )
             )
             return
         }
@@ -1110,7 +1115,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         error: Error?
     ) {
         guard self.peripheral === peripheral,
-              service.uuid == LumixBLEUUIDs.primaryService else {
+              service.uuid == LumixBLEUUIDs.gattService else {
             return
         }
         if let error {

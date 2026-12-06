@@ -1,7 +1,12 @@
 import CoreBluetooth
 
 enum LumixBLEUUIDs {
-    static let primaryService = CBUUID(string: "054AC620-3214-11E6-AC0D-0002A5D5C51B")
+    /// BLE 广播过滤服务 UUID（见 LUMIX Lab H5/j.java:342），用于扫描与 AccessorySetupKit 匹配。
+    static let advertisingService = CBUUID(string: "054AC620-3214-11E6-AC0D-0002A5D5C51B")
+    /// 连接后的真正 GATT 主服务 UUID（见 LUMIX Lab H5/d.java:929），包含握手、GPS 与时间等全部特征。
+    static let gattService = CBUUID(string: "1FE71B85-8344-4E6A-BF1A-AC7ACDB3F8AF")
+    /// 兼容旧命名，等同于 `advertisingService`。
+    static let primaryService = advertisingService
 
     static let initialInform = CBUUID(string: "239C7203-922F-43E9-BDF1-6D1FEDF6F43F")
     static let appUUID = CBUUID(string: "BFF12E7F-5944-4EB6-A90F-48D8786157EA")
