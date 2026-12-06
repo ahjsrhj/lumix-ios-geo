@@ -1,0 +1,92 @@
+name: Build IPA
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Validate Xcode project
+        run: xcodebuild -list -project LumixGeo.xcodeproj
+
+      - name: Archive app without signing
+        env:
+          ARCHIVE_PATH: ${{ runner.temp }}/LumixGeo.xcarchive
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project LumixGeo.xcodeproj \
+            -scheme LumixGeo \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package IPA
+        env:
+          ARCHIVE_PATH: ${{ runner.temp }}/LumixGeo.xcarchive
+        run: |
+          set -euo pipefail
+          APP_PATH="$ARCHIVE_PATH/Products/Applications/LumixGeo.app"
+          test -d "$APP_PATH"
+
+          PACKAGE_ROOT="$RUNNER_TEMP/ipa"
+          rm -rf "$PACKAGE_ROOT"
+          mkdir -p "$PACKAGE_ROOT/Payload"
+          cp -R "$APP_PATH" "$PACKAGE_ROOT/Payload/"
+
+          IPA_PATH="$RUNNER_TEMP/LumixGeo-${GITHUB_REF_NAME}.ipa"
+          (
+            cd "$PACKAGE_ROOT"
+            zip -qry "$IPA_PATH" Payload
+          )
+
+          echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
+          shasum -a 256 "$IPA_PATH" | tee "$IPA_PATH.sha256"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumixGeo-${{ github.ref_name }}
+          path: |
+            ${{ env.IPA_PATH }}
+            ${{ env.IPA_PATH }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$IPA_PATH" "$IPA_PATH.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$IPA_PATH" "$IPA_PATH.sha256" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

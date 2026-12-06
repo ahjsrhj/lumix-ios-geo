@@ -1,0 +1,92 @@
+{
+  "source": {
+    "app": "LUMIX Lab",
+    "version": "3.1.0",
+    "package": "com.panasonic.jp.lumixlab",
+    "evidence": "static-jadx-decompile"
+  },
+  "ble": {
+    "primaryServiceUUID": "054ac620-3214-11e6-ac0d-0002a5d5c51b",
+    "characteristics": {
+      "INITIAL_INFORM": {
+        "uuid": "239c7203-922f-43e9-bdf1-6d1fedf6f43f",
+        "ops": ["read"],
+        "notes": "4-byte XOR key used to encode APP_UUID and FRIENDLY_NAME"
+      },
+      "APP_UUID": {
+        "uuid": "bff12e7f-5944-4eb6-a90f-48d8786157ea",
+        "ops": ["write"],
+        "notes": "16-byte persistent client UUID -> pad() -> xorTransform(key)"
+      },
+      "APP_INFO": {
+        "uuid": "ed8b1352-5aa7-4155-b7c9-521292dd1932",
+        "ops": ["write"],
+        "notes": "32-byte zero-padded ASCII 'LUMIX LUT Creators APP <ver>'"
+      },
+      "FRIENDLY_NAME": {
+        "uuid": "05a797b6-9c2f-4d18-99a7-fa61a3880bfe",
+        "ops": ["write"],
+        "notes": "ASCII device name -> pad() -> xorTransform(key)"
+      },
+      "ACTION_MODE": {
+        "uuid": "7644371c-1ddc-4b16-832f-f07c322e311b",
+        "ops": ["write"]
+      },
+      "ACTION_MODE_RESULT": {
+        "uuid": "6c875728-7636-425e-818a-f1d93a39e075",
+        "ops": ["notify"]
+      },
+      "GPS_INFORMATION": {
+        "uuid": "565b4253-8bac-46ae-8c5d-ec6f94fc8714",
+        "ops": ["writeWithoutResponse"],
+        "payloadBytes": 16,
+        "layout": [
+          { "offset": 0, "size": 4, "type": "int32_le", "field": "gpsEpochSeconds", "formula": "unixSeconds - 315964800" },
+          { "offset": 4, "size": 4, "type": "int32_le", "field": "latitudeE7", "formula": "Int32(latitude * 1e7)" },
+          { "offset": 8, "size": 4, "type": "int32_le", "field": "longitudeE7", "formula": "Int32(longitude * 1e7)" },
+          { "offset": 12, "size": 2, "type": "int16_le", "field": "altitudeMeters", "formula": "Int16(altitude)" },
+          { "offset": 14, "size": 1, "type": "uint8", "field": "status", "value": "0x41" },
+          { "offset": 15, "size": 1, "type": "uint8", "field": "reserved", "value": "0x00" }
+        ]
+      },
+      "GPS_ACTION_NOTIFICATION": {
+        "uuid": "437e6512-321a-4a94-9281-fab1bff49a91",
+        "ops": ["notify"],
+        "values": {
+          "0x01": "GPS_ON",
+          "0x02": "GPS_OFF",
+          "0x03": "GPS_REFRESH_REQUEST"
+        }
+      },
+      "GPS_ACTION_START_CMD": {
+        "uuid": "c289b6a4-b9ee-49ab-ab06-7099bb5edaa8",
+        "ops": ["writeWithoutResponse"],
+        "values": {
+          "0x01": "START_GPS",
+          "0x02": "STOP_GPS"
+        }
+      },
+      "TIME_INFORMATION": {
+        "uuid": "39a02c41-c6e3-4b73-a3ea-537f23f0085a",
+        "ops": ["write"],
+        "payloadBytes": 10
+      },
+      "TIME_ACTION_NOTIFICATION": {
+        "uuid": "289270d6-c07d-46de-bf70-70f5120234d1",
+        "ops": ["notify"]
+      },
+      "CAMERA_MODEL_NAME": {
+        "uuid": "c623f9bd-beae-443b-b5e6-af4652b81343",
+        "ops": ["read"]
+      },
+      "CAMERA_FM_VERSION": {
+        "uuid": "d2a2a363-16a4-43df-89f4-7817be9f0cde",
+        "ops": ["read"]
+      },
+      "CAMERA_SERIAL_NUMBER": {
+        "uuid": "f665a6cb-aac8-4c58-9601-3534a72f47c1",
+        "ops": ["read"]
+      }
+    }
+  }
+}
