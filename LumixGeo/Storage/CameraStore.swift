@@ -239,8 +239,12 @@ final class CameraStore: ObservableObject {
         persist(camera, key: Keys.camera)
     }
 
-    func updatePeripheralID(_ newID: UUID) {
-        guard let existing = camera, existing.id != newID else {
+    func updatePeripheralID(_ newID: UUID, addressToken: String? = nil) {
+        guard let existing = camera else {
+            return
+        }
+        let nextToken = addressToken ?? existing.addressToken
+        guard existing.id != newID || existing.addressToken != nextToken else {
             return
         }
         camera = PairedCamera(
@@ -249,7 +253,7 @@ final class CameraStore: ObservableObject {
             model: existing.model,
             serialNumber: existing.serialNumber,
             firmwareVersion: existing.firmwareVersion,
-            addressToken: existing.addressToken,
+            addressToken: nextToken,
             pairedAt: existing.pairedAt,
             pairingMethod: existing.pairingMethod
         )

@@ -26,6 +26,19 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAccessorySetupBluetoothCompanyIdentifiers</key>
+	<array>
+		<string>003A</string>
+	</array>
+	<key>NSAccessorySetupBluetoothServices</key>
+	<array>
+		<string>054AC620-3214-11E6-AC0D-0002A5D5C51B</string>
+		<string>1FE71B85-8344-4E6A-BF1A-AC7ACDB3F8AF</string>
+	</array>
+	<key>NSAccessorySetupKitSupports</key>
+	<array>
+		<string>Bluetooth</string>
+	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>用于与已绑定的 LUMIX 相机建立蓝牙连接并同步定位信息。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

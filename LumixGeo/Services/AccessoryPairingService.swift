@@ -33,6 +33,7 @@ final class AccessoryPairingService: ObservableObject {
     var onAccessoriesChanged: (([AccessorySetupAccessory]) -> Void)?
     var onPickerVisibilityChanged: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
+    var onLog: ((String) -> Void)?
 
     private var session: ASAccessorySession?
     private var hasActivated = false
@@ -113,6 +114,8 @@ final class AccessoryPairingService: ObservableObject {
             ASBluetoothCompanyIdentifier(
                 rawValue: LumixBLEConstants.panasonicCompanyIdentifier
             )
+        panasonicDescriptor.bluetoothManufacturerDataBlob = Data([0x03])
+        panasonicDescriptor.bluetoothManufacturerDataMask = Data([0xFF])
 
         let image = UIImage(
             systemName: "camera.fill",
@@ -150,6 +153,7 @@ final class AccessoryPairingService: ObservableObject {
         switch event.eventType {
         case .activated:
             isActive = true
+            onLog?("系统配件会话已激活（已授权 \(session?.accessories.count ?? 0) 个配件）。")
             refreshAccessories()
             if pendingPickerRequest {
                 pendingPickerRequest = false
@@ -158,6 +162,8 @@ final class AccessoryPairingService: ObservableObject {
 
         case .accessoryAdded:
             if let accessory = event.accessory.flatMap(mapAccessory) {
+                let shortID = String(accessory.id.uuidString.prefix(8))
+                onLog?("系统配件卡片选中：\(accessory.displayName)（id=\(shortID), authorized=\(accessory.isAuthorized)）。")
                 if isPickerVisible {
                     pendingAddedAccessory = accessory
                 } else {
@@ -188,6 +194,7 @@ final class AccessoryPairingService: ObservableObject {
             setPickerVisible(false)
             let added = pendingAddedAccessory
             pendingAddedAccessory = nil
+            onLog?("系统配件卡片已关闭（新增配件=\(added != nil)）。")
 
             postDismissWorkItem?.cancel()
             let workItem = DispatchWorkItem { [weak self] in

@@ -101,7 +101,11 @@ protocol LumixBLEManagerDelegate: AnyObject {
         _ manager: LumixBLEManager,
         didUpdateDiscoveredCameras cameras: [LumixDiscoveredCamera]
     )
-    func bleManager(_ manager: LumixBLEManager, didResolvePeripheralID id: UUID)
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didResolvePeripheralID id: UUID,
+        addressToken: String?
+    )
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
     func bleManager(
         _ manager: LumixBLEManager,
@@ -1133,7 +1137,11 @@ final class LumixBLEManager: NSObject, ObservableObject {
         let matchedByToken =
             targetAddressToken != nil &&
             panasonicInfo.addressToken == targetAddressToken
-        guard matchedByID || matchedByToken else {
+        let matchedByUnboundASK =
+            targetAddressToken == nil &&
+            serviceUUIDs.contains(LumixBLEUUIDs.advertisingService) &&
+            panasonicInfo.isPanasonic
+        guard matchedByID || matchedByToken || matchedByUnboundASK else {
             return
         }
 
@@ -1141,17 +1149,27 @@ final class LumixBLEManager: NSObject, ObservableObject {
         if let previous = self.peripheral, previous.identifier != peripheral.identifier {
             central.cancelPeripheralConnection(previous)
         }
-        if !matchedByID {
+        let discoveredToken = panasonicInfo.addressToken
+        if let discoveredToken, targetAddressToken != discoveredToken {
+            targetAddressToken = discoveredToken
+        }
+        if !matchedByID || discoveredToken != nil {
             targetPeripheralID = peripheral.identifier
-            delegate?.bleManager(self, didResolvePeripheralID: peripheral.identifier)
-            log("相机重启切换随机地址，已通过松下地址标识自动认回。")
+            delegate?.bleManager(
+                self,
+                didResolvePeripheralID: peripheral.identifier,
+                addressToken: discoveredToken
+            )
+            if !matchedByID {
+                log("相机切换随机地址，已通过广播自动认回。")
+            }
         }
         self.peripheral = peripheral
         peripheral.delegate = self
         if peripheral.state == .connected {
             beginConnection(with: peripheral)
         } else {
-            log("发现目标相机开机，自动发起 BLE 连接。")
+            log("发现目标相机，自动发起 BLE 连接。")
             central.connect(peripheral, options: nil)
             scheduleStandbyScanResume(after: 10)
         }
