@@ -34,12 +34,17 @@ jobs:
           ARCHIVE_PATH: ${{ runner.temp }}/LumixGeo.xcarchive
         run: |
           set -euo pipefail
+          VERSION=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
           xcodebuild archive \
             -project LumixGeo.xcodeproj \
             -scheme LumixGeo \
             -configuration Release \
             -destination "generic/platform=iOS" \
             -archivePath "$ARCHIVE_PATH" \
+            ${VERSION:+MARKETING_VERSION="$VERSION"} \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
