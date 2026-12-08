@@ -7,6 +7,8 @@ enum CameraHTTPError: LocalizedError {
     case notAuthenticated
     case httpStatus(Int)
     case malformedResponse
+    /// 响应 JSON 结构与预期模型不符（附带原始响应摘要，便于真机定位字段差异）。
+    case decodingFailed(path: String, detail: String, payload: String)
     case cameraRejected(code: Int?, messages: [String])
     case certificateMismatch
     case transport(Error)
@@ -21,6 +23,8 @@ enum CameraHTTPError: LocalizedError {
             return "相机返回 HTTP \(status)。"
         case .malformedResponse:
             return "相机响应格式无法解析。"
+        case .decodingFailed(let path, let detail, let payload):
+            return "相机响应结构与预期不符（\(path)）：\(detail)；原始响应：\(payload)"
         case .cameraRejected(let code, let messages):
             let detail = messages.isEmpty ? "无附加信息" : messages.joined(separator: "；")
             if let code {
@@ -126,12 +130,16 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         try validate(header: response.header)
     }
 
-    func fetchCurrentSD() async throws -> String? {
+    /// 读取当前卡槽状态。
+    ///
+    /// 相机响应体只含 `Result: int`（LUMIX Lab `GalleryCurrentSdResponseBean$DataBean`），
+    /// 不回传卡槽名，因此这里返回 `Bool`（`Result == 1` 视为已就绪），卡槽名由调用方自行记录。
+    func fetchCurrentSDReady() async throws -> Bool {
         let response: CameraCurrentSDResponse = try await postEmpty(
             path: "media/gallery/current-sd"
         )
         try validate(header: response.header)
-        return response.data?.currentSD
+        return response.data?.result == 1
     }
 
     func fetchCount(
@@ -303,7 +311,7 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         do {
             return try decoder.decode(T.self, from: responseData)
         } catch {
-            throw CameraHTTPError.malformedResponse
+            throw Self.decodingError(path: path, error: error, payload: responseData)
         }
     }
 
@@ -316,8 +324,23 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         do {
             return try decoder.decode(T.self, from: responseData)
         } catch {
-            throw CameraHTTPError.malformedResponse
+            throw Self.decodingError(path: path, error: error, payload: responseData)
         }
+    }
+
+    /// 解码失败时保留路径、底层原因与响应摘要（截断），避免只报「格式无法解析」无从排查。
+    private static func decodingError(
+        path: String,
+        error: Error,
+        payload: Data
+    ) -> CameraHTTPError {
+        let text = String(data: payload, encoding: .utf8) ?? "<\(payload.count) 字节非 UTF-8>"
+        let truncated = text.count > 400 ? String(text.prefix(400)) + "…（已截断）" : text
+        return .decodingFailed(
+            path: path,
+            detail: error.localizedDescription,
+            payload: truncated
+        )
     }
 
     private func postBinary(
@@ -417,7 +440,7 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         if let code = header.responseCode, code != 0, code != 200 {
             throw CameraHTTPError.cameraRejected(
                 code: code,
-                messages: header.messages ?? []
+                messages: header.messages.map { [$0] } ?? []
             )
         }
     }

@@ -77,11 +77,27 @@ final class CameraWiFiManager: ObservableObject {
         state == .ready
     }
 
+    /// 上一次建链失败，允许用户重新点击「连接相机相册」重试。
+    var isFailedState: Bool {
+        if case .failed = state {
+            return true
+        }
+        return false
+    }
+
     // MARK: - 连接
 
     /// 点击「连接相机相册」时调用。
     func connect() {
-        guard !isReady else {
+        // 建链流程是单向状态机：已完成或正在进行中时必须直接返回。
+        // 否则重复点击 / scenePhase 变化会让 requestCameraAP 与探测网关并发跑两遍
+        // （真机日志 2026-12-08 22:29 出现过两次「已探测到相机地址」与两次鉴权）。
+        guard state == .idle || isFailedState else {
+            eventLog.log(
+                "相册建链已在进行中（当前状态：\(state.displayName)），忽略重复连接请求。",
+                level: .debug,
+                category: "Wi-Fi"
+            )
             return
         }
         guard sessionManager.isReady else {
@@ -121,7 +137,9 @@ final class CameraWiFiManager: ObservableObject {
 
     /// 手动加入相机热点后，用户切回 App 时调用以继续建链。
     func resumeAfterManualJoin() {
-        guard state == .manualJoinRequired || state == .joiningHotspot else {
+        // 仅在「等待用户手动入网」时续跑；`.joiningHotspot` 属于自动建链进行中，
+        // 若此时因 scenePhase 变化再次进入会与主流程并发（重复探测网关 + 重复鉴权）。
+        guard state == .manualJoinRequired else {
             return
         }
         guard let credentials else {

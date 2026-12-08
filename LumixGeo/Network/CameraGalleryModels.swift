@@ -202,7 +202,9 @@ struct CameraAuthRequest: Codable {
 
 struct CameraResponseHeader: Codable, Equatable {
     let responseCode: Int?
-    let messages: [String]?
+    /// LUMIX Lab 3.1.0 `AuthResponseBean$HeaderBean` 等全部 bean 实测为 `String`（非数组）。
+    /// 曾误声明为 `[String]`，导致 `/auth` 解码抛错并被包装成「相机响应格式无法解析」。
+    let messages: String?
 
     enum CodingKeys: String, CodingKey {
         case responseCode = "ResponseCode"
@@ -266,11 +268,15 @@ struct CameraGalleryResponse: Codable, Equatable {
     }
 }
 
+/// `media/gallery/current-sd` 响应体。
+///
+/// LUMIX Lab 3.1.0 `GalleryCurrentSdResponseBean$DataBean` 实测只有 `Result: int`（默认 -1），
+/// 并不回传当前卡槽名；因此卡槽名由客户端在 `setCurrentSD` 成功后自行记录。
 struct CameraCurrentSDData: Codable, Equatable {
-    let currentSD: String?
+    let result: Int?
 
     enum CodingKeys: String, CodingKey {
-        case currentSD = "CurrentSd"
+        case result = "Result"
     }
 }
 

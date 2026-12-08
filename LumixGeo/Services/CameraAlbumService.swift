@@ -86,6 +86,9 @@ final class CameraAlbumService: ObservableObject {
         items = []
         nextStartIndex = nil
 
+        // S9 刚切入 Wi-Fi 时卡目录可能仍在挂载，`current-sd` 需退避重试（最多 5 次 / 约 3 秒）。
+        await waitForSDReady()
+
         do {
             let count = try await httpClient.fetchCount(rating: filter.ratingQuery)
             totalCount = count
@@ -108,6 +111,38 @@ final class CameraAlbumService: ObservableObject {
                 category: "相册"
             )
         }
+    }
+
+    /// 等待相机卡目录就绪。
+    ///
+    /// `media/gallery/current-sd` 只返回 `Result: int`（`1` 视为就绪）；
+    /// S9 刚切入 Wi-Fi 时卡目录可能仍在挂载，这里按 1~3 秒退避重试，失败不阻断后续加载。
+    private func waitForSDReady() async {
+        for attempt in 0..<5 {
+            do {
+                if try await httpClient.fetchCurrentSDReady() {
+                    if attempt > 0 {
+                        eventLog.log(
+                            "相机卡目录已就绪（重试 \(attempt) 次后恢复）。",
+                            category: "相册"
+                        )
+                    }
+                    return
+                }
+            } catch {
+                eventLog.log(
+                    "探测相机卡目录失败（第 \(attempt + 1) 次）：\(error.localizedDescription)",
+                    level: .debug,
+                    category: "相册"
+                )
+            }
+            try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 600_000_000)
+        }
+        eventLog.log(
+            "相机卡目录在退避重试后仍未就绪，继续尝试加载列表。",
+            level: .warning,
+            category: "相册"
+        )
     }
 
     /// 向上滚动增量加载更早的照片。
