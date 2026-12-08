@@ -459,15 +459,9 @@ extension CameraHTTPSClient: URLSessionDelegate {
     }
 
     private nonisolated static func leafCertificateData(trust: SecTrust) -> Data? {
-        if #available(iOS 15.0, *) {
-            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-                  let leaf = chain.first else {
-                return nil
-            }
-            return SecCertificateCopyData(leaf) as Data
-        }
-        let count = SecTrustGetCertificateCount(trust)
-        guard count > 0, let leaf = SecTrustGetCertificateAtIndex(trust, 0) else {
+        // 最低部署目标为 iOS 26.0，直接使用 `SecTrustCopyCertificateChain`。
+        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf = chain.first else {
             return nil
         }
         return SecCertificateCopyData(leaf) as Data

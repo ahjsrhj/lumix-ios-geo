@@ -544,7 +544,7 @@ struct AlbumGridCell: View {
                 if isSelecting {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
-                        .foregroundStyle(isSelected ? .tint : .white)
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.white)
                         .padding(4)
                         .liquidGlassClearCapsule()
                 }
