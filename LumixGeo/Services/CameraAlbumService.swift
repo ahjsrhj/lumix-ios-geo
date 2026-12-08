@@ -145,6 +145,17 @@ final class CameraAlbumService: ObservableObject {
         )
     }
 
+    /// 鉴权成功后首次进入相册时自动加载列表。
+    ///
+    /// 幂等：已在加载、或已有数据且已选定卡槽时直接返回，避免视图重绘或 `.task` 重复触发。
+    func loadInitialIfNeeded() async {
+        guard !isLoading, items.isEmpty else {
+            return
+        }
+        eventLog.log("相册鉴权已完成，开始加载相机卡列表。", category: "相册")
+        await reload()
+    }
+
     /// 向上滚动增量加载更早的照片。
     func loadMore() async {
         guard !isLoadingMore, let nextStartIndex, nextStartIndex > 0 else {

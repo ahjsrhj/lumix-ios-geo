@@ -120,6 +120,10 @@ struct CameraAlbumView: View {
         case .ready:
             filterBar
             grid
+                .task(id: coordinator.wifiManager.state) {
+                    // 鉴权成功后自动加载首屏，避免用户必须先手动选卡槽才看到照片。
+                    await coordinator.albumService.loadInitialIfNeeded()
+                }
         case .manualJoinRequired:
             manualJoinCard
         case .idle, .failed:
