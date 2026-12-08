@@ -41,7 +41,7 @@ struct LumixWiFiCredentials: Equatable {
 }
 
 /// 快门遥控单字节指令（`SHUTTER_ACTION_COMMAND`，对齐 LUMIX Lab `ShutterRemoteControlFragment`）。
-enum LumixShutterCommand: UInt8, Equatable {
+enum LumixShutterCommand: UInt8, Equatable, CaseIterable {
     /// 武装第 1 步。
     case armStep1 = 0x01
     /// 武装第 2 步。

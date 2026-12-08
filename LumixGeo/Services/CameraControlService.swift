@@ -257,7 +257,7 @@ final class CameraControlService: ObservableObject {
             return false
         }
         eventLog.log(
-            "按下指令 0x\(command.hexText) 被节流丢弃（距上次 \(Int(elapsed * 1000))ms < \(Int(minimumCommandInterval * 1000))ms）。",
+            "按下指令 \(command.hexText) 被节流丢弃（距上次 \(Int(elapsed * 1000))ms < \(Int(minimumCommandInterval * 1000))ms）。",
             level: .debug,
             category: "控制"
         )
@@ -292,7 +292,7 @@ final class CameraControlService: ObservableObject {
         lastCommand = command
 
         eventLog.log(
-            "写入快门指令 0x\(command.hexText)（\(command.displayName)）。",
+            "写入快门指令 \(command.hexText)（\(command.displayName)）。",
             level: .debug,
             category: "控制"
         )
@@ -301,14 +301,14 @@ final class CameraControlService: ObservableObject {
             switch result {
             case .success:
                 self?.eventLog.log(
-                    "快门指令 0x\(command.hexText) 已确认。",
+                    "快门指令 \(command.hexText) 已确认。",
                     level: .debug,
                     category: "控制"
                 )
                 completion?(true)
             case .failure(let error):
                 self?.eventLog.log(
-                    "写入快门指令 0x\(command.hexText) 失败：\(error.localizedDescription)",
+                    "写入快门指令 \(command.hexText) 失败：\(error.localizedDescription)",
                     level: .error,
                     category: "控制"
                 )
@@ -318,7 +318,7 @@ final class CameraControlService: ObservableObject {
 
         if !dispatched {
             eventLog.log(
-                "快门指令 0x\(command.hexText) 未能提交（传输层不可用）。",
+                "快门指令 \(command.hexText) 未能提交（传输层不可用）。",
                 level: .warning,
                 category: "控制"
             )

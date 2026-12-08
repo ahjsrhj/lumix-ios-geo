@@ -305,6 +305,49 @@ final class LumixCodecTests: XCTestCase {
         )
     }
 
+    /// 回归防护：`GeoSyncCoordinator.bleManager(_:didReceiveAPState:)` 曾把守卫写成
+    /// `guard !shouldAutoYield(...) else { return }`，语义完全颠倒 —— 判定「不该让出」时反而
+    /// 执行了 15 分钟让出，导致用户点击「连接相机相册」后 BLE 被自己断开（真机日志 2026-12-08）。
+    /// 这里固化语义：`.connectingInApp` / `.connectedInApp` 下任何 AP_STATE 都不得让出。
+    func testInAppWiFiNeverYieldsForAnyAPState() {
+        for workflow in [WiFiWorkflowState.connectingInApp, .connectedInApp] {
+            for apState in UInt8.min...UInt8.max {
+                XCTAssertFalse(
+                    WiFiWorkflowState.shouldAutoYield(
+                        wifiWorkflow: workflow,
+                        apState: apState,
+                        autoYieldEnabled: true,
+                        syncEnabled: true,
+                        isAlreadyYielding: false
+                    ),
+                    "\(workflow) 下 AP_STATE=0x\(String(format: "%02X", apState)) 不应触发让出"
+                )
+            }
+        }
+    }
+
+    /// 回归防护：`.idle`（机身侧开启 Wi-Fi）必须仍然按原策略让出，不能被上面的修复误伤。
+    func testIdleWiFiStillYieldsWhenCameraEnablesAP() {
+        XCTAssertTrue(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false
+            )
+        )
+    }
+
+    /// 回归防护：`LumixShutterCommand.hexText` 自带 `0x` 前缀，日志拼接不得重复成 `0x0x01`。
+    func testShutterCommandHexTextHasSinglePrefix() {
+        for command in LumixShutterCommand.allCases {
+            XCTAssertTrue(command.hexText.hasPrefix("0x"))
+            XCTAssertFalse(command.hexText.hasPrefix("0x0x"))
+            XCTAssertEqual(command.hexText.count, 4)
+        }
+    }
+
     // MARK: - 快门状态机（注入 Mock 传输层）
 
     @MainActor
