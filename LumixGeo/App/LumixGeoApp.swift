@@ -6,7 +6,7 @@ struct LumixGeoApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            MainTabView()
                 .environmentObject(appDelegate.coordinator)
                 .environmentObject(appDelegate.coordinator.eventLog)
         }

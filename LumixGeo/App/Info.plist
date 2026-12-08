@@ -32,6 +32,12 @@
 	<string>仅在与相机连接期间获取位置，并将坐标写入相机照片的 EXIF 信息。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>获取位置并将坐标写入相机的照片 EXIF 信息。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于通过相机 Wi-Fi 访问本机局域网内的照片与控制服务。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将从 LUMIX 相机下载的照片和视频保存到系统相册。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>用于读取相册授权状态并避免重复保存已导入的照片。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

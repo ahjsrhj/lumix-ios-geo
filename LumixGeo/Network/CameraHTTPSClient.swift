@@ -1,0 +1,475 @@
+import CryptoKit
+import Foundation
+import Security
+
+enum CameraHTTPError: LocalizedError {
+    case invalidBaseURL
+    case notAuthenticated
+    case httpStatus(Int)
+    case malformedResponse
+    case cameraRejected(code: Int?, messages: [String])
+    case certificateMismatch
+    case transport(Error)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidBaseURL:
+            return "相机 HTTPS 地址无效。"
+        case .notAuthenticated:
+            return "尚未完成相机鉴权。"
+        case .httpStatus(let status):
+            return "相机返回 HTTP \(status)。"
+        case .malformedResponse:
+            return "相机响应格式无法解析。"
+        case .cameraRejected(let code, let messages):
+            let detail = messages.isEmpty ? "无附加信息" : messages.joined(separator: "；")
+            if let code {
+                return "相机拒绝请求（ResponseCode=\(code)）：\(detail)"
+            }
+            return "相机拒绝请求：\(detail)"
+        case .certificateMismatch:
+            return "相机证书指纹校验失败，已中止连接。"
+        case .transport(let error):
+            return "与相机通信失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// 相机 HTTPS 客户端：TLS 叶证书 SHA-256 指纹 Pinning + `'Bearer <token>'` 鉴权头。
+final class CameraHTTPSClient: NSObject, @unchecked Sendable {
+    static let defaultBaseURLString = "https://192.168.54.1/"
+    /// 分块下载阈值（16 MiB）。
+    static let chunkedDownloadThreshold = 0x1000000
+
+    private(set) var baseURL: URL
+    private(set) var pinnedFingerprint: Data?
+    private(set) var authToken: String?
+
+    /// 当前实际使用的 `Authorization` 头格式（用于诊断日志）。
+    var authorizationHeaderFormat: String {
+        didRetryWithUnquotedAuthorization ? "Bearer <token>（无引号）" : "'Bearer <token>'（带单引号）"
+    }
+
+    private var session: URLSession!
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    /// 收到未加引号的 401 后是否已尝试过备选鉴权头格式。
+    private var didRetryWithUnquotedAuthorization = false
+
+    init(baseURL: URL? = nil) {
+        self.baseURL = baseURL ?? URL(string: Self.defaultBaseURLString)!
+        super.init()
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 600
+        configuration.waitsForConnectivity = false
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        session = URLSession(
+            configuration: configuration,
+            delegate: self,
+            delegateQueue: nil
+        )
+    }
+
+    // MARK: - 配置
+
+    func configure(baseURL: URL, pinnedFingerprint: Data?) {
+        self.baseURL = baseURL
+        self.pinnedFingerprint = pinnedFingerprint
+        authToken = nil
+        didRetryWithUnquotedAuthorization = false
+    }
+
+    func reset() {
+        authToken = nil
+        didRetryWithUnquotedAuthorization = false
+        session.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
+    }
+
+    // MARK: - 鉴权
+
+    func authenticate(
+        appInfo: String,
+        uuid: String,
+        friendlyName: String
+    ) async throws -> String {
+        let request = CameraAuthRequest(
+            appInfo: appInfo,
+            uuid: uuid,
+            friendlyName: friendlyName
+        )
+        let response: CameraAuthResponse = try await post(
+            path: "auth",
+            body: request,
+            requiresAuth: false
+        )
+        try validate(header: response.header)
+        guard let token = response.data?.authToken, !token.isEmpty else {
+            throw CameraHTTPError.malformedResponse
+        }
+        authToken = token
+        return token
+    }
+
+    // MARK: - 相册接口
+
+    func setCurrentSD(_ slot: String) async throws {
+        let response: CameraEmptyResponse = try await post(
+            path: "media/gallery/current-sd",
+            body: CameraCurrentSDRequest(currentSD: slot)
+        )
+        try validate(header: response.header)
+    }
+
+    func fetchCurrentSD() async throws -> String? {
+        let response: CameraCurrentSDResponse = try await postEmpty(
+            path: "media/gallery/current-sd"
+        )
+        try validate(header: response.header)
+        return response.data?.currentSD
+    }
+
+    func fetchCount(
+        rating: String? = nil,
+        date: String? = nil
+    ) async throws -> Int {
+        let response: CameraCountResponse = try await post(
+            path: "media/gallery/count",
+            body: CameraGalleryCountRequest(rating: rating, date: date)
+        )
+        try validate(header: response.header)
+        guard let count = response.data?.count else {
+            throw CameraHTTPError.malformedResponse
+        }
+        return count
+    }
+
+    func fetchGalleryInfo(
+        startIndex: Int,
+        limit: Int,
+        rating: String? = nil,
+        date: String? = nil
+    ) async throws -> [CameraGalleryItem] {
+        let response: CameraGalleryResponse = try await post(
+            path: "media/gallery/info",
+            body: CameraGalleryInfoRequest(
+                startIndex: startIndex,
+                limit: limit,
+                rating: rating,
+                date: date
+            )
+        )
+        try validate(header: response.header)
+        return response.data?.dataList ?? []
+    }
+
+    func fetchBurstInfo(
+        imageID: String,
+        startIndex: Int,
+        limit: Int
+    ) async throws -> [CameraGalleryItem] {
+        let response: CameraGalleryResponse = try await post(
+            path: "media/burst/info",
+            body: CameraBurstInfoRequest(
+                imageID: imageID,
+                startIndex: startIndex,
+                limit: limit
+            )
+        )
+        try validate(header: response.header)
+        return response.data?.dataList ?? []
+    }
+
+    func fetchThumbnail(
+        imageID: String,
+        category: Int,
+        burstID: String? = nil
+    ) async throws -> Data {
+        let body = try encoder.encode(
+            CameraThumbnailRequest(
+                imageID: imageID,
+                thumbnailCategory: category,
+                burstID: burstID
+            )
+        )
+        return try await postBinary(path: "media/gallery/thumbnail", body: body)
+    }
+
+    /// 发送 `wifioff` 等相机指令。
+    func sendCommand(_ command: String) async throws {
+        let response: CameraEmptyResponse = try await post(
+            path: "remote/camcmd",
+            body: CameraCommandRequest(command: command)
+        )
+        try validate(header: response.header)
+    }
+
+    // MARK: - 原图 / 视频下载
+
+    /// 下载单张原图或视频到内存（建议仅用于小文件）。
+    func downloadImage(_ request: CameraDownloadRequest) async throws -> Data {
+        let body = try encoder.encode(
+            CameraImageRequest(
+                imageID: request.imageID,
+                type: request.type.rawValue,
+                imageSize: request.imageSize.rawValue,
+                burstID: request.burstID
+            )
+        )
+        return try await postBinary(path: "media/image", body: body)
+    }
+
+    /// 大文件 Range 分块下载到临时文件，返回实际写入字节数。
+    ///
+    /// - Parameters:
+    ///   - request: 下载请求。
+    ///   - destination: 临时文件路径（已存在则覆盖）。
+    ///   - expectedSize: 预期总字节数（未知时传 `nil`，将回退为单次完整下载）。
+    ///   - onProgress: 进度回调（0...1）。
+    func downloadImageToFile(
+        _ request: CameraDownloadRequest,
+        destination: URL,
+        expectedSize: Int?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> Int {
+        let body = try encoder.encode(
+            CameraImageRequest(
+                imageID: request.imageID,
+                type: request.type.rawValue,
+                imageSize: request.imageSize.rawValue,
+                burstID: request.burstID
+            )
+        )
+
+        guard let expectedSize,
+              expectedSize >= Self.chunkedDownloadThreshold else {
+            let data = try await postBinary(path: "media/image", body: body)
+            try data.write(to: destination, options: .atomic)
+            onProgress(1)
+            return data.count
+        }
+
+        let chunkSize = 1 << 20
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
+        }
+        fileManager.createFile(atPath: destination.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: destination)
+        defer {
+            try? handle.close()
+        }
+
+        var written = 0
+        while written < expectedSize {
+            let end = min(written + chunkSize - 1, expectedSize - 1)
+            let chunk = try await postBinary(
+                path: "media/image",
+                body: body,
+                range: written...end
+            )
+            guard !chunk.isEmpty else {
+                break
+            }
+            try handle.write(contentsOf: chunk)
+            written += chunk.count
+            onProgress(min(1, Double(written) / Double(expectedSize)))
+            if chunk.count < chunkSize {
+                break
+            }
+        }
+        onProgress(1)
+        return written
+    }
+
+    // MARK: - 请求封装
+
+    private func post<T: Decodable, B: Encodable>(
+        path: String,
+        body: B,
+        requiresAuth: Bool = true
+    ) async throws -> T {
+        let data = try encoder.encode(body)
+        let responseData = try await performRequest(
+            path: path,
+            body: data,
+            requiresAuth: requiresAuth
+        )
+        do {
+            return try decoder.decode(T.self, from: responseData)
+        } catch {
+            throw CameraHTTPError.malformedResponse
+        }
+    }
+
+    private func postEmpty<T: Decodable>(path: String) async throws -> T {
+        let responseData = try await performRequest(
+            path: path,
+            body: Data("{}".utf8),
+            requiresAuth: true
+        )
+        do {
+            return try decoder.decode(T.self, from: responseData)
+        } catch {
+            throw CameraHTTPError.malformedResponse
+        }
+    }
+
+    private func postBinary(
+        path: String,
+        body: Data,
+        range: ClosedRange<Int>? = nil
+    ) async throws -> Data {
+        try await performRequest(
+            path: path,
+            body: body,
+            requiresAuth: true,
+            range: range,
+            acceptsBinary: true
+        )
+    }
+
+    private func performRequest(
+        path: String,
+        body: Data,
+        requiresAuth: Bool,
+        range: ClosedRange<Int>? = nil,
+        acceptsBinary: Bool = false
+    ) async throws -> Data {
+        guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
+            throw CameraHTTPError.invalidBaseURL
+        }
+
+        if requiresAuth, authToken == nil {
+            throw CameraHTTPError.notAuthenticated
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            acceptsBinary ? "binary/octet-stream" : "application/json",
+            forHTTPHeaderField: "Accept"
+        )
+        if acceptsBinary {
+            request.setValue(
+                "application/octet-stream",
+                forHTTPHeaderField: "Content-Type"
+            )
+        }
+        if let range {
+            request.setValue(
+                "bytes=\(range.lowerBound)-\(range.upperBound)",
+                forHTTPHeaderField: "Range"
+            )
+        }
+        if requiresAuth, let authToken {
+            // LUMIX Lab 3.1.0 (`v.smali:1240-1252`) 实测：Authorization 值带英文单引号包裹。
+            request.setValue(
+                didRetryWithUnquotedAuthorization
+                    ? "Bearer \(authToken)"
+                    : "'Bearer \(authToken)'",
+                forHTTPHeaderField: "Authorization"
+            )
+        }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw CameraHTTPError.malformedResponse
+            }
+
+            if http.statusCode == 401,
+               requiresAuth,
+               !didRetryWithUnquotedAuthorization {
+                // 个别固件可能不接受带引号的 Authorization，重试一次无引号格式。
+                didRetryWithUnquotedAuthorization = true
+                return try await performRequest(
+                    path: path,
+                    body: body,
+                    requiresAuth: requiresAuth,
+                    range: range,
+                    acceptsBinary: acceptsBinary
+                )
+            }
+
+            guard (200...299).contains(http.statusCode) else {
+                throw CameraHTTPError.httpStatus(http.statusCode)
+            }
+            return data
+        } catch let error as CameraHTTPError {
+            throw error
+        } catch {
+            throw CameraHTTPError.transport(error)
+        }
+    }
+
+    private func validate(header: CameraResponseHeader?) throws {
+        guard let header else {
+            return
+        }
+        if let code = header.responseCode, code != 0, code != 200 {
+            throw CameraHTTPError.cameraRejected(
+                code: code,
+                messages: header.messages ?? []
+            )
+        }
+    }
+}
+
+extension CameraHTTPSClient: URLSessionDelegate {
+    nonisolated func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (
+            URLSession.AuthChallengeDisposition,
+            URLCredential?
+        ) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod ==
+                NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+
+        // 相机使用自签证书：仅在叶证书 SHA-256 与 BLE 读取的指纹一致时放行。
+        guard let leaf = Self.leafCertificateData(trust: trust) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+
+        let digest = Data(SHA256.hash(data: leaf))
+        guard let fingerprint = pinnedFingerprint else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        guard digest == fingerprint else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
+    private nonisolated static func leafCertificateData(trust: SecTrust) -> Data? {
+        if #available(iOS 15.0, *) {
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  let leaf = chain.first else {
+                return nil
+            }
+            return SecCertificateCopyData(leaf) as Data
+        }
+        let count = SecTrustGetCertificateCount(trust)
+        guard count > 0, let leaf = SecTrustGetCertificateAtIndex(trust, 0) else {
+            return nil
+        }
+        return SecCertificateCopyData(leaf) as Data
+    }
+}

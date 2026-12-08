@@ -67,8 +67,41 @@ final class EventLogStore: ObservableObject {
         defaults.removeObject(forKey: storageKey)
     }
 
+    /// 出现过的全部日志分类（用于诊断页筛选）。
+    var categories: [String] {
+        Array(Set(entries.map(\.category))).sorted()
+    }
+
+    /// 按分类 / 级别筛选（`nil` 表示不过滤）。
+    func filtered(
+        category: String? = nil,
+        minimumLevel: EventLogEntry.Level? = nil
+    ) -> [EventLogEntry] {
+        entries.filter { entry in
+            if let category, entry.category != category {
+                return false
+            }
+            if let minimumLevel {
+                let order: [EventLogEntry.Level] = [.debug, .info, .warning, .error]
+                guard let entryIndex = order.firstIndex(of: entry.level),
+                      let minimumIndex = order.firstIndex(of: minimumLevel) else {
+                    return true
+                }
+                return entryIndex >= minimumIndex
+            }
+            return true
+        }
+    }
+
     var exportText: String {
-        let header = "Lumix Geo 诊断日志\n导出时间: \(Self.formatter.string(from: Date()))\n"
+        let header = """
+        Lumix Geo 诊断日志
+        导出时间: \(Self.formatter.string(from: Date()))
+        条目数: \(entries.count)/\(Self.maximumEntries)
+        分类: \(categories.joined(separator: ", "))
+        时间格式: yyyy-MM-dd HH:mm:ss.SSS（本地时区）
+        字段: 时间 | 级别 | 分类 | 内容
+        """
         let lines = entries.map { entry in
             [
                 Self.formatter.string(from: entry.date),

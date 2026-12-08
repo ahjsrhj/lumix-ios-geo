@@ -42,6 +42,11 @@ final class GeoSyncCoordinator: ObservableObject {
     let locationService: OnDemandLocationService
     let bleManager: LumixBLEManager
     let notificationService: NotificationService
+    let sessionManager: CameraSessionManager
+    let controlService: CameraControlService
+    let wifiManager: CameraWiFiManager
+    let albumService: CameraAlbumService
+    let importedStore: ImportedAssetStore
 
     @Published private(set) var pairedCamera: PairedCamera?
     @Published private(set) var syncEnabled: Bool
@@ -87,6 +92,7 @@ final class GeoSyncCoordinator: ObservableObject {
     private var cameraRequestedGPSOff = false
     private var appInitiatedGPSStopDeadline: Date?
     private var isRemovingCamera = false
+    private var cancellables: Set<AnyCancellable> = []
 
     init() {
         cameraStore = CameraStore()
@@ -94,6 +100,26 @@ final class GeoSyncCoordinator: ObservableObject {
         locationService = OnDemandLocationService()
         bleManager = LumixBLEManager()
         notificationService = NotificationService()
+        sessionManager = CameraSessionManager(
+            bleManager: bleManager,
+            eventLog: eventLog,
+            clientUUID: cameraStore.clientUUID
+        )
+        controlService = CameraControlService(
+            bleManager: bleManager,
+            eventLog: eventLog
+        )
+        importedStore = ImportedAssetStore()
+        wifiManager = CameraWiFiManager(
+            sessionManager: sessionManager,
+            eventLog: eventLog
+        )
+        albumService = CameraAlbumService(
+            httpClient: wifiManager.httpClient,
+            wifiManager: wifiManager,
+            importedStore: importedStore,
+            eventLog: eventLog
+        )
 
         pairedCamera = cameraStore.camera
         syncEnabled = cameraStore.syncEnabled
@@ -128,6 +154,18 @@ final class GeoSyncCoordinator: ObservableObject {
         locationService.isConnectionActive = { [weak self] in
             self?.bleManager.isConnected == true
         }
+        wifiManager.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        controlService.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
 
     func start(restoringBluetooth: Bool = false) {
@@ -291,6 +329,31 @@ final class GeoSyncCoordinator: ObservableObject {
         }
         gpsState = idleGPSState
         bleManager.setYieldUntil(nil, reason: "让出时间结束或用户恢复")
+    }
+
+    // MARK: - App 内相册 Wi-Fi 工作流
+
+    /// 连接相机相册（BLE 触发相机 Wi-Fi -> 入网 -> HTTPS 鉴权）。
+    func connectCameraAlbum() {
+        guard pairedCamera != nil else {
+            lastError = "尚未绑定相机。"
+            return
+        }
+        if isYieldingConnection {
+            // 用户主动使用相册时，立即结束自动让出并恢复蓝牙。
+            resumeFromYield()
+        }
+        wifiManager.connect()
+    }
+
+    /// 断开相册 Wi-Fi 并自动恢复 BLE 定位同步。
+    func disconnectCameraAlbum() {
+        controlService.disarmIfNeeded()
+        wifiManager.disconnect()
+        albumService.clearCaches()
+        if syncEnabled, bleManager.isReady {
+            startSyncing(reason: "相册 Wi-Fi 已断开，恢复定位同步")
+        }
     }
 
     private func scheduleYieldResumeTimer(until resumeAt: Date) {
@@ -1209,10 +1272,22 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
     ) {
         // DC-S9 FW 2.01 实测：相机手动开启 Wi-Fi 进入连接/待配对时推送 AP_STATE = 0x01；
         // 若继续占用 BLE，其他设备通过 Wi-Fi 配对（req_acc_e）会收到 err_others_requesting。
-        guard state == 0x01,
-              autoYieldOnWiFiEnabled,
-              syncEnabled,
-              !isYieldingConnection else {
+        //
+        // 但 LUMIX Lab 使用 App 内部 Wi-Fi 连接相机时 BLE 保持连接不主动断开，
+        // 因此 App 内相册工作流期间必须抑制自动让出，避免「自己建链」与「自动让出」自相残杀。
+        guard !WiFiWorkflowState.shouldAutoYield(
+            wifiWorkflow: sessionManager.wifiWorkflowState,
+            apState: state,
+            autoYieldEnabled: autoYieldOnWiFiEnabled,
+            syncEnabled: syncEnabled,
+            isAlreadyYielding: isYieldingConnection
+        ) else {
+            if sessionManager.wifiWorkflowState.suppressesAutoYield {
+                eventLog.log(
+                    "App 内 Wi-Fi 工作流进行中（\(sessionManager.wifiWorkflowState.displayName)），忽略 AP_STATE=\(String(format: "0x%02X", state)) 自动让出。",
+                    category: "BLE"
+                )
+            }
             return
         }
         eventLog.log(
@@ -1222,6 +1297,39 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
         pauseConnectionForTransfer(
             minutes: 15,
             reason: "检测到相机开启 Wi-Fi，自动让出 15 分钟"
+        )
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveShutterActionResult result: UInt8
+    ) {
+        eventLog.log(
+            "快门武装结果：0x\(String(format: "%02X", result))",
+            level: .debug,
+            category: "控制"
+        )
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveSDCardRemovedNotification data: Data
+    ) {
+        eventLog.log(
+            "相机推送 SD 卡移除通知：\(data.lumixHexString)",
+            level: .warning,
+            category: "控制"
+        )
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveCameraOperateNotification data: Data
+    ) {
+        eventLog.log(
+            "相机操作通知：\(data.lumixHexString)",
+            level: .debug,
+            category: "控制"
         )
     }
 

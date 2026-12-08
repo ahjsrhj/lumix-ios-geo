@@ -32,6 +32,39 @@ enum LumixBLEUUIDs {
     static let cameraFirmwareVersion = CBUUID(string: "D2A2A363-16A4-43DF-89F4-7817BE9F0CDE")
     static let cameraSerialNumber = CBUUID(string: "F665A6CB-AAC8-4C58-9601-3534A72F47C1")
 
+    // MARK: - 遥控快门
+
+    /// 武装/快门/录像控制单字节指令（Write / WNR）。
+    static let shutterActionCommand = CBUUID(string: "BD2014D1-BE15-4FAB-9F47-4D10437F3A89")
+    /// 武装结果 ACK（Notify，`0x00` 成功）。
+    static let shutterActionResult = CBUUID(string: "21BD7079-2F9A-40AC-91FD-89871A4AC364")
+
+    // MARK: - 镜头信息
+
+    static let lensName = CBUUID(string: "E416BFBD-2716-4976-BE32-1BC28C5B6192")
+    static let lensFirmwareVersion = CBUUID(string: "799B5D87-E680-4DDF-BFD7-7B075830AFF3")
+    static let lensSerialNumber = CBUUID(string: "D4684037-9580-47E1-98C5-F9D766197E1C")
+
+    // MARK: - 存储卡
+
+    /// 卡槽状态字符串（如 `"SD1,1,SD2,0"`）。
+    static let sdCardSlotsInfo = CBUUID(string: "D6BBD828-EB91-4B00-ACFC-B2C5821FF0F7")
+
+    // MARK: - Wi-Fi 频段与地区
+
+    static let readWiFiFrequencyBand = CBUUID(string: "419010C2-3A85-47D6-9E71-A1EA58CED881")
+    static let setWiFiFrequencyBand = CBUUID(string: "E1E91DDE-AD9B-4887-9CEE-07A8284BDC16")
+    static let cameraDestination = CBUUID(string: "E08508EA-B4F8-4A22-8025-B1F22748E8E4")
+
+    // MARK: - Wi-Fi 凭证与 TLS 指纹
+
+    /// 明文相机热点 SSID。
+    static let wifiSSID = CBUUID(string: "657EDBA2-5BC8-42DD-974F-21871D7DBCD1")
+    /// XOR 加密密码（需 4 字节会话 key 解密）。
+    static let wifiPassword = CBUUID(string: "42D509F7-F122-4816-92D1-5E402D9453CB")
+    /// 相机自签证书 SHA-256 十六进制指纹。
+    static let certificateFingerprint = CBUUID(string: "1BE8A9E3-178B-46C4-B6B3-43D4A5311FC1")
+
     static let allCharacteristicUUIDs: [CBUUID] = [
         initialInform,
         appUUID,
@@ -39,6 +72,8 @@ enum LumixBLEUUIDs {
         friendlyName,
         actionMode,
         actionModeResult,
+        apState,
+        sdCardRemovedNotify,
         gpsActionNotification,
         gpsActionStartCommand,
         gpsInformation,
@@ -46,17 +81,32 @@ enum LumixBLEUUIDs {
         timeActionNotification,
         cameraModelName,
         cameraFirmwareVersion,
-        cameraSerialNumber
+        cameraSerialNumber,
+        shutterActionCommand,
+        shutterActionResult,
+        lensName,
+        lensFirmwareVersion,
+        lensSerialNumber,
+        sdCardSlotsInfo,
+        readWiFiFrequencyBand,
+        setWiFiFrequencyBand,
+        cameraDestination,
+        wifiSSID,
+        wifiPassword,
+        certificateFingerprint,
+        currentSSID
     ]
 
     static let notifyCharacteristicUUIDs: [CBUUID] = [
         actionModeResult,
         apState,
         autoTransferStartNotify,
+        sdCardRemovedNotify,
         cameraOperateNotification,
         gpsActionNotification,
         imageTransferNotification,
-        timeActionNotification
+        timeActionNotification,
+        shutterActionResult
     ]
 
     static func displayName(for uuid: CBUUID) -> String {
@@ -77,6 +127,30 @@ enum LumixBLEUUIDs {
             return "IMAGE_TRANSFER_NOTIFICATION"
         case timeActionNotification:
             return "TIME_ACTION_NOTIFICATION"
+        case shutterActionCommand:
+            return "SHUTTER_ACTION_COMMAND"
+        case shutterActionResult:
+            return "SHUTTER_ACTION_RESULT"
+        case lensName:
+            return "LENS_NAME"
+        case lensFirmwareVersion:
+            return "LENS_FM_VERSION"
+        case lensSerialNumber:
+            return "LENS_SERIAL_NUMBER"
+        case sdCardSlotsInfo:
+            return "SD_CARD_SLOTS_INFO"
+        case readWiFiFrequencyBand:
+            return "READ_WIFI_FREQUENCY_BAND"
+        case setWiFiFrequencyBand:
+            return "SET_WIFI_FREQUENCY_BAND"
+        case cameraDestination:
+            return "CAMERA_DESTINATION"
+        case wifiSSID:
+            return "WIFI_SSID"
+        case wifiPassword:
+            return "WIFI_PASSWORD"
+        case certificateFingerprint:
+            return "CER_FINGER_PRINT"
         case currentSSID:
             return "CURRENT_SSID"
         default:

@@ -1,0 +1,367 @@
+import Foundation
+
+/// 相机媒体类型（对齐 `h6/InterfaceC2329a.java` 与 `LlcService.java`）。
+enum CameraMediaType: Int, Codable, Equatable, CaseIterable {
+    case raw = 1
+    case jpeg = 2
+    case rawPlusJPEG = 3
+    case mp4 = 4
+    case mov = 5
+    case heif = 6
+    case rawPlusHEIF = 7
+
+    var displayName: String {
+        switch self {
+        case .raw:
+            return "RAW"
+        case .jpeg:
+            return "JPEG"
+        case .rawPlusJPEG:
+            return "RAW+JPEG"
+        case .mp4:
+            return "MP4"
+        case .mov:
+            return "MOV"
+        case .heif:
+            return "HEIF"
+        case .rawPlusHEIF:
+            return "RAW+HEIF"
+        }
+    }
+
+    var isComposite: Bool {
+        self == .rawPlusJPEG || self == .rawPlusHEIF
+    }
+
+    var isVideo: Bool {
+        self == .mp4 || self == .mov
+    }
+
+    /// 复合格式拆分后的实际下载类型。
+    var splitTypes: [CameraMediaType] {
+        switch self {
+        case .rawPlusJPEG:
+            return [.raw, .jpeg]
+        case .rawPlusHEIF:
+            return [.raw, .heif]
+        default:
+            return [self]
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .raw, .rawPlusJPEG, .rawPlusHEIF:
+            return "rw2"
+        case .jpeg:
+            return "jpg"
+        case .mp4:
+            return "mp4"
+        case .mov:
+            return "mov"
+        case .heif:
+            return "hif"
+        }
+    }
+}
+
+/// 下载画质：仅 JPEG 支持压缩小图。
+enum CameraImageSize: Int, Codable, Equatable {
+    case original = 1
+    case compressed = 2
+}
+
+struct CameraGalleryItem: Codable, Equatable, Identifiable {
+    let imageID: String
+    let fileName: String?
+    let type: Int?
+    let fileSize: Int?
+    let rating: Int?
+    let date: String?
+    let burstCount: Int?
+    let burstType: Int?
+    let burstID: String?
+    let thumbnailCategory: Int?
+
+    var id: String { imageID }
+
+    var mediaType: CameraMediaType? {
+        guard let type else {
+            return nil
+        }
+        return CameraMediaType(rawValue: type)
+    }
+
+    var isBurst: Bool {
+        (burstCount ?? 0) > 0 || (burstType ?? 0) != 0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case imageID = "ImageId"
+        case fileName = "FileName"
+        case type = "Type"
+        case fileSize = "FileSize"
+        case rating = "Rating"
+        case date = "Date"
+        case burstCount = "BurstCount"
+        case burstType = "BurstType"
+        case burstID = "BurstId"
+        case thumbnailCategory = "ThumbnailCategory"
+    }
+}
+
+struct CameraGalleryCountRequest: Codable {
+    let rating: String?
+    let date: String?
+
+    enum CodingKeys: String, CodingKey {
+        case rating = "Rating"
+        case date = "Date"
+    }
+}
+
+struct CameraGalleryInfoRequest: Codable {
+    let startIndex: Int
+    let limit: Int
+    let rating: String?
+    let date: String?
+
+    enum CodingKeys: String, CodingKey {
+        case startIndex = "StartIndex"
+        case limit = "Limit"
+        case rating = "Rating"
+        case date = "Date"
+    }
+}
+
+struct CameraCurrentSDRequest: Codable {
+    let currentSD: String
+
+    enum CodingKeys: String, CodingKey {
+        case currentSD = "CurrentSd"
+    }
+}
+
+struct CameraThumbnailRequest: Codable {
+    let imageID: String
+    let thumbnailCategory: Int
+    let burstID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case imageID = "ImageId"
+        case thumbnailCategory = "ThumbnailCategory"
+        case burstID = "BurstId"
+    }
+}
+
+struct CameraBurstInfoRequest: Codable {
+    let imageID: String
+    let startIndex: Int
+    let limit: Int
+
+    enum CodingKeys: String, CodingKey {
+        case imageID = "ImageId"
+        case startIndex = "StartIndex"
+        case limit = "Limit"
+    }
+}
+
+struct CameraImageRequest: Codable {
+    let imageID: String
+    let type: Int
+    let imageSize: Int
+    let burstID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case imageID = "ImageId"
+        case type = "Type"
+        case imageSize = "ImageSize"
+        case burstID = "BurstId"
+    }
+}
+
+struct CameraCommandRequest: Codable {
+    let command: String
+
+    enum CodingKeys: String, CodingKey {
+        case command = "Command"
+    }
+}
+
+struct CameraAuthRequest: Codable {
+    let appInfo: String
+    let uuid: String
+    let friendlyName: String
+
+    enum CodingKeys: String, CodingKey {
+        case appInfo = "AppInfo"
+        case uuid = "Uuid"
+        case friendlyName = "FriendlyName"
+    }
+}
+
+struct CameraResponseHeader: Codable, Equatable {
+    let responseCode: Int?
+    let messages: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case responseCode = "ResponseCode"
+        case messages = "Messages"
+    }
+}
+
+struct CameraAuthData: Codable, Equatable {
+    let authToken: String?
+
+    enum CodingKeys: String, CodingKey {
+        case authToken = "AuthToken"
+    }
+}
+
+struct CameraAuthResponse: Codable, Equatable {
+    let header: CameraResponseHeader?
+    let data: CameraAuthData?
+
+    enum CodingKeys: String, CodingKey {
+        case header = "Header"
+        case data = "Data"
+    }
+}
+
+struct CameraCountData: Codable, Equatable {
+    let count: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case count = "Count"
+    }
+}
+
+struct CameraCountResponse: Codable, Equatable {
+    let header: CameraResponseHeader?
+    let data: CameraCountData?
+
+    enum CodingKeys: String, CodingKey {
+        case header = "Header"
+        case data = "Data"
+    }
+}
+
+struct CameraGalleryData: Codable, Equatable {
+    let dataList: [CameraGalleryItem]?
+    let totalCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case dataList = "DataList"
+        case totalCount = "TotalCount"
+    }
+}
+
+struct CameraGalleryResponse: Codable, Equatable {
+    let header: CameraResponseHeader?
+    let data: CameraGalleryData?
+
+    enum CodingKeys: String, CodingKey {
+        case header = "Header"
+        case data = "Data"
+    }
+}
+
+struct CameraCurrentSDData: Codable, Equatable {
+    let currentSD: String?
+
+    enum CodingKeys: String, CodingKey {
+        case currentSD = "CurrentSd"
+    }
+}
+
+struct CameraCurrentSDResponse: Codable, Equatable {
+    let header: CameraResponseHeader?
+    let data: CameraCurrentSDData?
+
+    enum CodingKeys: String, CodingKey {
+        case header = "Header"
+        case data = "Data"
+    }
+}
+
+struct CameraEmptyResponse: Codable, Equatable {
+    let header: CameraResponseHeader?
+
+    enum CodingKeys: String, CodingKey {
+        case header = "Header"
+    }
+}
+
+/// 单次原图/视频下载请求（复合格式已按 `splitTypes` 拆分）。
+struct CameraDownloadRequest: Equatable, Identifiable {
+    let imageID: String
+    let type: CameraMediaType
+    let imageSize: CameraImageSize
+    let burstID: String?
+    let fileName: String?
+
+    var id: String {
+        "\(imageID)#\(type.rawValue)#\(imageSize.rawValue)#\(burstID ?? "-")"
+    }
+}
+
+extension CameraGalleryItem {
+    /// 按用户下载偏好把条目拆成实际下载请求。
+    ///
+    /// - 复合格式（RAW+JPEG / RAW+HEIF）拆为独立请求；
+    /// - 画质规则：仅 `Type=2`（JPEG）支持选择原图或压缩小图，RAW / HEIF / 视频固定原图。
+    func downloadRequests(
+        preferredJPEGSize: CameraImageSize = .original
+    ) -> [CameraDownloadRequest] {
+        guard let mediaType else {
+            return []
+        }
+        return mediaType.splitTypes.map { type in
+            CameraDownloadRequest(
+                imageID: imageID,
+                type: type,
+                imageSize: (type == .jpeg) ? preferredJPEGSize : .original,
+                burstID: burstID,
+                fileName: fileName
+            )
+        }
+    }
+}
+
+enum CameraGalleryFilter: Equatable {
+    case all
+    case photos
+    case raw
+    case videos
+    case rating(Set<Int>)
+
+    var ratingQuery: String? {
+        guard case .rating(let values) = self else {
+            return nil
+        }
+        let sorted = values.sorted()
+        return sorted.isEmpty ? nil : sorted.map(String.init).joined(separator: ",")
+    }
+
+    /// 客户端二次类型过滤（相机端仅支持评分 / 日期过滤）。
+    func matches(_ item: CameraGalleryItem) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .photos:
+            guard let type = item.mediaType else {
+                return true
+            }
+            return !type.isVideo
+        case .raw:
+            guard let type = item.mediaType else {
+                return false
+            }
+            return type == .raw || type == .rawPlusJPEG || type == .rawPlusHEIF
+        case .videos:
+            return item.mediaType?.isVideo == true
+        case .rating:
+            return true
+        }
+    }
+}

@@ -135,6 +135,442 @@ final class LumixCodecTests: XCTestCase {
             Data(hex: "03 03 03 14 07 07 07 07 0B 0B 0B 03 0F 0F 0F 0F FE FD FC 0B")
         )
     }
+
+    // MARK: - v1.0：Wi-Fi 密码解密 / 证书指纹 / 快门指令 / 相册请求拆分
+
+    func testWiFiPasswordDecodeRoundTrip() throws {
+        let key = Data([0x01, 0x02, 0x03, 0x04])
+        let password = "LUMIX-S9-test"
+        let encoded = try LumixHandshakeCodec.encode(Data(password.utf8), key: key)
+
+        XCTAssertEqual(
+            try LumixHandshakeCodec.decodeWiFiPassword(encoded, key: key),
+            password
+        )
+        XCTAssertEqual(
+            try LumixHandshakeCodec.decode(encoded, key: key),
+            LumixHandshakeCodec.pad(Data(password.utf8))
+        )
+    }
+
+    func testWiFiPasswordDecodeRejectsMalformedLengthPrefix() throws {
+        let key = Data([0x0A, 0x0B, 0x0C, 0x0D])
+        var encoded = try LumixHandshakeCodec.encode(Data("short".utf8), key: key)
+        // 解密后的长度前缀位于 enc[3]（块内逆序），改大以模拟畸形载荷。
+        encoded[3] = 0xFF
+
+        XCTAssertThrowsError(
+            try LumixHandshakeCodec.decodePayload(encoded, key: key)
+        ) { error in
+            XCTAssertEqual(
+                error as? LumixCodecError,
+                .invalidPayloadLength
+            )
+        }
+    }
+
+    func testDecodeRejectsInvalidKeyAndBlockLength() {
+        XCTAssertThrowsError(
+            try LumixHandshakeCodec.decode(Data(repeating: 0, count: 4), key: Data([0x01]))
+        )
+        XCTAssertThrowsError(
+            try LumixHandshakeCodec.decode(
+                Data(repeating: 0, count: 5),
+                key: Data([0x01, 0x02, 0x03, 0x04])
+            )
+        )
+    }
+
+    func testCertFingerprintHexParsing() throws {
+        let expected = Data((0..<32).map { UInt8($0) })
+        let plain = expected.map { String(format: "%02x", $0) }.joined()
+        let coloned = stride(from: 0, to: 32, by: 1)
+            .map { String(format: "%02X", $0) }
+            .joined(separator: ":")
+
+        XCTAssertEqual(
+            try LumixHandshakeCodec.parseCertificateFingerprint(plain),
+            expected
+        )
+        XCTAssertEqual(
+            try LumixHandshakeCodec.parseCertificateFingerprint(coloned),
+            expected
+        )
+        XCTAssertEqual(
+            try LumixHandshakeCodec.parseCertificateFingerprint(plain.uppercased()),
+            expected
+        )
+    }
+
+    func testCertFingerprintRejectsInvalidInput() {
+        XCTAssertThrowsError(
+            try LumixHandshakeCodec.parseCertificateFingerprint("00:11")
+        )
+        XCTAssertThrowsError(
+            try LumixHandshakeCodec.parseCertificateFingerprint(
+                String(repeating: "z", count: 64)
+            )
+        )
+    }
+
+    func testSDCardSlotsParsing() {
+        let slots = LumixControlParser.parseSDCardSlots("SD1,1,SD2,0")
+        XCTAssertEqual(slots.count, 2)
+        XCTAssertEqual(slots[0], LumixSDCardSlot(name: "SD1", isInserted: true))
+        XCTAssertEqual(slots[1], LumixSDCardSlot(name: "SD2", isInserted: false))
+        XCTAssertTrue(LumixControlParser.parseSDCardSlots("SD1,1,SD2").isEmpty)
+    }
+
+    func testShutterCommandRawValues() {
+        XCTAssertEqual(LumixShutterCommand.armStep1.rawValue, 0x01)
+        XCTAssertEqual(LumixShutterCommand.armStep2.rawValue, 0x02)
+        XCTAssertEqual(LumixShutterCommand.disarm.rawValue, 0x03)
+        XCTAssertEqual(LumixShutterCommand.shutterPress.rawValue, 0x04)
+        XCTAssertEqual(LumixShutterCommand.shutterRelease.rawValue, 0x05)
+        XCTAssertEqual(LumixShutterCommand.videoPress.rawValue, 0x06)
+        XCTAssertEqual(LumixShutterCommand.videoRelease.rawValue, 0x07)
+    }
+
+    func testShutterStateMachineArmedFlags() {
+        XCTAssertTrue(ShutterRemoteState.armed.isArmed)
+        XCTAssertTrue(ShutterRemoteState.pressingShutter.isArmed)
+        XCTAssertTrue(ShutterRemoteState.bulbLocked.isArmed)
+        XCTAssertFalse(ShutterRemoteState.idle.isArmed)
+        XCTAssertFalse(ShutterRemoteState.armingStep1.isArmed)
+        XCTAssertFalse(ShutterRemoteState.disarming.isArmed)
+        XCTAssertFalse(ShutterRemoteState.error("x").isArmed)
+    }
+
+    func testInAppWiFiSuppressesAutoYield() {
+        XCTAssertFalse(WiFiWorkflowState.idle.suppressesAutoYield)
+        XCTAssertTrue(WiFiWorkflowState.connectingInApp.suppressesAutoYield)
+        XCTAssertTrue(WiFiWorkflowState.connectedInApp.suppressesAutoYield)
+
+        // `.idle` 下收到 AP_STATE=0x01 照常让出。
+        XCTAssertTrue(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false
+            )
+        )
+        // App 内建链 / 已连接期间必须抑制 15 分钟自动让出。
+        XCTAssertFalse(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .connectingInApp,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false
+            )
+        )
+        XCTAssertFalse(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .connectedInApp,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false
+            )
+        )
+        // 其他 AP_STATE / 关闭开关 / 已在让出中均不重复触发。
+        XCTAssertFalse(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x05,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false
+            )
+        )
+        XCTAssertFalse(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x01,
+                autoYieldEnabled: false,
+                syncEnabled: true,
+                isAlreadyYielding: false
+            )
+        )
+        XCTAssertFalse(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: true
+            )
+        )
+    }
+
+    // MARK: - 快门状态机（注入 Mock 传输层）
+
+    @MainActor
+    private final class MockShutterTransport: ShutterCommandTransport {
+        var isReady = true
+        var isShutterSupported = true
+        var shutterCommandProperties: String? = "W"
+        /// 记录已发送指令序列（用于验证 [0x01] -> [0x02] 与 Bulb 退出顺序）。
+        var sentCommands: [LumixShutterCommand] = []
+        var shouldFail = false
+
+        @discardableResult
+        func sendShutterCommand(
+            _ command: LumixShutterCommand,
+            completion: @escaping (Result<Void, Error>) -> Void
+        ) -> Bool {
+            sentCommands.append(command)
+            if shouldFail {
+                completion(.failure(LumixBLEError.notReady))
+            } else {
+                completion(.success(()))
+            }
+            return true
+        }
+    }
+
+    @MainActor
+    private func makeControlService(
+        transport: MockShutterTransport
+    ) -> CameraControlService {
+        CameraControlService(
+            transport: transport,
+            eventLog: EventLogStore(defaults: makeIsolatedDefaults())
+        )
+    }
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suiteName = "lumixgeo.tests.\(UUID().uuidString)"
+        return UserDefaults(suiteName: suiteName) ?? .standard
+    }
+
+    @MainActor
+    func testShutterStateMachineGuardsAndExitCleanup() async throws {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        // 1. 武装：[0x01] -> 收到 0x00 -> [0x02] -> 收到 0x00 -> armed。
+        service.arm()
+        XCTAssertEqual(service.state, .armingStep1)
+        XCTAssertEqual(transport.sentCommands, [.armStep1])
+
+        service.handleShutterActionResult(0x00)
+        XCTAssertEqual(service.state, .armingStep2)
+        XCTAssertEqual(transport.sentCommands, [.armStep1, .armStep2])
+
+        service.handleShutterActionResult(0x00)
+        XCTAssertEqual(service.state, .armed)
+        XCTAssertTrue(service.state.isArmed)
+
+        // 2. 按下 / Bulb 锁定：保持 [0x04] 不释放。
+        service.pressShutter()
+        XCTAssertEqual(service.state, .pressingShutter)
+        XCTAssertTrue(service.isShutterHeld)
+        XCTAssertEqual(transport.sentCommands.last, .shutterPress)
+
+        service.lockBulb()
+        XCTAssertEqual(service.state, .bulbLocked)
+        XCTAssertTrue(service.isBulbLocked)
+        XCTAssertNotNil(service.bulbLockedSince)
+
+        // 3. Bulb 锁定退出：必须先发 [0x05]，延时 400ms 后再发 [0x03]。
+        transport.sentCommands.removeAll()
+        service.disarmIfNeeded()
+        XCTAssertEqual(service.state, .disarming)
+        XCTAssertFalse(service.isShutterHeld)
+        XCTAssertFalse(service.isBulbLocked)
+        XCTAssertEqual(transport.sentCommands, [.shutterRelease])
+
+        // 400ms 退避期间不应提前发出 [0x03]。
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(
+            transport.sentCommands,
+            [.shutterRelease],
+            "[0x03] 不应在 400ms 退避窗口内提前发送"
+        )
+
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertEqual(transport.sentCommands, [.shutterRelease, .disarm])
+        XCTAssertEqual(service.state, .idle)
+    }
+
+    @MainActor
+    func testShutterStateMachineRejectsNonZeroArmResult() {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        service.arm()
+        XCTAssertEqual(service.state, .armingStep1)
+
+        // 非 0 结果：进入 error 且不再发送第 2 步。
+        service.handleShutterActionResult(0x01)
+        XCTAssertFalse(service.state.isArmed)
+        XCTAssertEqual(transport.sentCommands, [.armStep1])
+        if case .error = service.state {
+            // 期望
+        } else {
+            XCTFail("相机拒绝武装后应进入 error 状态，实际为 \(service.state)")
+        }
+
+        // error 态下忽略后续 ACK。
+        service.handleShutterActionResult(0x00)
+        XCTAssertEqual(transport.sentCommands, [.armStep1])
+    }
+
+    @MainActor
+    func testShutterStateMachineGuardsWithoutCharacteristic() {
+        let transport = MockShutterTransport()
+        transport.isShutterSupported = false
+        let service = makeControlService(transport: transport)
+
+        service.arm()
+        XCTAssertTrue(transport.sentCommands.isEmpty)
+        if case .error = service.state {
+            // 期望
+        } else {
+            XCTFail("缺少快门特征时应进入 error 状态")
+        }
+    }
+
+    @MainActor
+    func testShutterStateMachineResetsOnDisconnect() {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        service.arm()
+        service.handleShutterActionResult(0x00)
+        service.handleShutterActionResult(0x00)
+        service.pressShutter()
+        service.lockBulb()
+        XCTAssertTrue(service.isBulbLocked)
+
+        // 断连兜底：强制清空快门保持态，避免相机侧卡死。
+        service.handleConnectionStateChange(.waitingForCamera)
+        XCTAssertEqual(service.state, .idle)
+        XCTAssertFalse(service.isShutterHeld)
+        XCTAssertFalse(service.isBulbLocked)
+        XCTAssertNil(service.bulbLockedSince)
+    }
+
+    @MainActor
+    func testShutterPressThrottlingDoesNotMutateState() {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        service.arm()
+        service.handleShutterActionResult(0x00)
+        service.handleShutterActionResult(0x00)
+        transport.sentCommands.removeAll()
+
+        // 首次按下正常发送。
+        service.pressShutter()
+        XCTAssertEqual(transport.sentCommands.filter { $0 == .shutterPress }.count, 1)
+        service.releaseShutter()
+
+        // 80ms 内的重复按下被节流丢弃：既不发指令，也不应留下「已按下」假象。
+        service.pressShutter()
+        XCTAssertEqual(
+            transport.sentCommands.filter { $0 == .shutterPress }.count,
+            1,
+            "节流窗口内的重复按下不应发送指令"
+        )
+        XCTAssertFalse(service.isShutterHeld)
+
+        // 松开类指令永不节流，避免相机快门卡在按下态。
+        XCTAssertTrue(
+            transport.sentCommands.contains(.shutterRelease),
+            "松开指令不得被节流丢弃"
+        )
+    }
+
+    @MainActor
+    func testShutterArmingHandshakeIsNeverThrottled() {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        // DC-S9 实测 ACK 约 60ms 返回：[0x02] 必须在 80ms 节流窗口内照常发出。
+        service.arm()
+        service.handleShutterActionResult(0x00)
+        XCTAssertEqual(
+            transport.sentCommands,
+            [.armStep1, .armStep2],
+            "武装握手 [0x01] -> [0x02] 不得被节流吞掉"
+        )
+    }
+
+    @MainActor
+    func testShutterDisarmWithoutHeldStateSendsDisarmDirectly() {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        service.arm()
+        service.handleShutterActionResult(0x00)
+        service.handleShutterActionResult(0x00)
+        XCTAssertEqual(service.state, .armed)
+
+        transport.sentCommands.removeAll()
+        service.disarmIfNeeded()
+        // 未按住快门时直接发 [0x03]，无需 [0x05] 退避。
+        XCTAssertEqual(transport.sentCommands, [.disarm])
+        XCTAssertEqual(service.state, .idle)
+    }
+
+    func testGallerySplitDownloadRequests() {
+        let rawJPEG = CameraGalleryItem(
+            imageID: "IMG_0001",
+            fileName: "P1000001.RW2",
+            type: CameraMediaType.rawPlusJPEG.rawValue,
+            fileSize: 1024,
+            rating: nil,
+            date: nil,
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil
+        )
+        let split = rawJPEG.downloadRequests()
+        XCTAssertEqual(split.map(\.type), [.raw, .jpeg])
+        XCTAssertTrue(split.allSatisfy { $0.imageSize == .original })
+
+        let compressedJPEG = rawJPEG.downloadRequests(preferredJPEGSize: .compressed)
+        XCTAssertEqual(compressedJPEG.first(where: { $0.type == .jpeg })?.imageSize, .compressed)
+        XCTAssertEqual(compressedJPEG.first(where: { $0.type == .raw })?.imageSize, .original)
+
+        let rawHEIF = CameraGalleryItem(
+            imageID: "IMG_0002",
+            fileName: nil,
+            type: CameraMediaType.rawPlusHEIF.rawValue,
+            fileSize: nil,
+            rating: nil,
+            date: nil,
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil
+        )
+        XCTAssertEqual(
+            rawHEIF.downloadRequests(preferredJPEGSize: .compressed).map(\.type),
+            [.raw, .heif]
+        )
+
+        let video = CameraGalleryItem(
+            imageID: "IMG_0003",
+            fileName: "P1000003.MP4",
+            type: CameraMediaType.mp4.rawValue,
+            fileSize: 32 * 1024 * 1024,
+            rating: nil,
+            date: nil,
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil
+        )
+        let videoRequests = video.downloadRequests(preferredJPEGSize: .compressed)
+        XCTAssertEqual(videoRequests.count, 1)
+        XCTAssertEqual(videoRequests[0].imageSize, .original)
+    }
 }
 
 private extension Data {

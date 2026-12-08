@@ -1,3 +1,4 @@
+import CoreBluetooth
 import SwiftUI
 
 struct DiagnosticsView: View {
@@ -5,12 +6,22 @@ struct DiagnosticsView: View {
     @EnvironmentObject private var logStore: EventLogStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedCategory: String?
+    @State private var minimumLevel: EventLogEntry.Level?
+
+    private var visibleEntries: [EventLogEntry] {
+        logStore.filtered(category: selectedCategory, minimumLevel: minimumLevel)
+            .reversed()
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 statusSection
+                sessionSection
                 packetSection
                 actionSection
+                filterSection
                 logSection
             }
             .navigationTitle("诊断")
@@ -51,6 +62,66 @@ struct DiagnosticsView: View {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private var sessionSection: some View {
+        Section("控制 / 相册会话") {
+            LabeledContent(
+                "Wi-Fi 工作流",
+                value: coordinator.sessionManager.wifiWorkflowState.displayName
+            )
+            LabeledContent(
+                "相册 Wi-Fi",
+                value: coordinator.wifiManager.state.displayName
+            )
+            if let host = coordinator.wifiManager.gatewayHost {
+                LabeledContent("相机地址", value: host)
+            }
+            LabeledContent(
+                "遥控快门",
+                value: coordinator.controlService.state.displayName
+            )
+            if let properties = coordinator.controlService.shutterCommandProperties {
+                LabeledContent("快门特征属性", value: properties)
+            }
+            if let properties = coordinator.bleManager.describeProperties(
+                for: LumixBLEUUIDs.actionMode
+            ) {
+                LabeledContent("ACTION_MODE 属性", value: properties)
+            }
+            LabeledContent(
+                "已导入文件",
+                value: "\(coordinator.importedStore.assets.count)"
+            )
+            if let lastError = coordinator.wifiManager.lastError {
+                Label(lastError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+            if let lastError = coordinator.controlService.lastError {
+                Label(lastError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private var filterSection: some View {
+        Section("日志筛选") {
+            Picker("分类", selection: $selectedCategory) {
+                Text("全部").tag(String?.none)
+                ForEach(logStore.categories, id: \.self) { category in
+                    Text(category).tag(String?.some(category))
+                }
+            }
+
+            Picker("最低级别", selection: $minimumLevel) {
+                Text("全部").tag(EventLogEntry.Level?.none)
+                ForEach(EventLogEntry.Level.allCases, id: \.self) { level in
+                    Text(level.displayName).tag(EventLogEntry.Level?.some(level))
+                }
             }
         }
     }
@@ -96,12 +167,12 @@ struct DiagnosticsView: View {
     }
 
     private var logSection: some View {
-        Section("最近日志（\(logStore.entries.count)/\(EventLogStore.maximumEntries)）") {
-            if logStore.entries.isEmpty {
-                Text("暂无日志。")
+        Section("最近日志（\(visibleEntries.count)/\(logStore.entries.count)/\(EventLogStore.maximumEntries)）") {
+            if visibleEntries.isEmpty {
+                Text("暂无匹配日志。")
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(Array(logStore.entries.reversed())) { entry in
+                ForEach(visibleEntries) { entry in
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
                             Text(entry.level.displayName)

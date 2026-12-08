@@ -117,14 +117,78 @@ protocol LumixBLEManagerDelegate: AnyObject {
     )
     func bleManager(_ manager: LumixBLEManager, didReceiveGPSAction action: LumixGPSAction)
     func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8)
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveShutterActionResult result: UInt8
+    )
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveSDCardRemovedNotification data: Data
+    )
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveCameraOperateNotification data: Data
+    )
     func bleManager(_ manager: LumixBLEManager, didFailWithError error: Error)
     func bleManager(_ manager: LumixBLEManager, didLog message: String)
+}
+
+/// 面向控制页 / 相册页的次级事件订阅（与主 `delegate` 并存，互不影响定位协调器）。
+@MainActor
+protocol LumixBLEEventObserver: AnyObject {
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didChangeConnectionState state: LumixBLEConnectionState
+    )
+    func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
+    func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8)
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveShutterActionResult result: UInt8
+    )
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveSDCardRemovedNotification data: Data
+    )
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveCameraOperateNotification data: Data
+    )
+}
+
+extension LumixBLEEventObserver {
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didChangeConnectionState state: LumixBLEConnectionState
+    ) {}
+    func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager) {}
+    func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveShutterActionResult result: UInt8
+    ) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveSDCardRemovedNotification data: Data
+    ) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveCameraOperateNotification data: Data
+    ) {}
 }
 
 private enum GATTRequestKind {
     case read(CBCharacteristic)
     case write(CBCharacteristic, Data, CBCharacteristicWriteType)
     case setNotify(CBCharacteristic, Bool)
+}
+
+private struct WeakObserver {
+    weak var value: LumixBLEEventObserver?
+
+    init(_ value: LumixBLEEventObserver) {
+        self.value = value
+    }
 }
 
 private struct GATTRequest {
@@ -138,10 +202,38 @@ final class LumixBLEManager: NSObject, ObservableObject {
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var connectionState: LumixBLEConnectionState = .idle
     @Published private(set) var cameraIdentity = LumixCameraIdentity()
+    @Published private(set) var lensIdentity = LumixLensIdentity()
+    @Published private(set) var sdCardSlots: [LumixSDCardSlot] = []
+    @Published private(set) var wifiFrequencyBand: LumixWiFiFrequencyBand?
+    @Published private(set) var cameraDestination: String?
     @Published private(set) var isScanning = false
     @Published private(set) var discoveredCameras: [LumixDiscoveredCamera] = []
 
     weak var delegate: LumixBLEManagerDelegate?
+
+    private var eventObservers: [WeakObserver] = []
+
+    func addEventObserver(_ observer: LumixBLEEventObserver) {
+        eventObservers.removeAll { $0.value == nil || $0.value === observer }
+        eventObservers.append(WeakObserver(observer))
+    }
+
+    func removeEventObserver(_ observer: LumixBLEEventObserver) {
+        eventObservers.removeAll { $0.value == nil || $0.value === observer }
+    }
+
+    private func notifyObservers(_ body: (LumixBLEEventObserver) -> Void) {
+        eventObservers.removeAll { $0.value == nil }
+        for observer in eventObservers {
+            guard let value = observer.value else {
+                continue
+            }
+            body(value)
+        }
+    }
+
+    /// 握手时从 `INITIAL_INFORM` 读取的 4 字节 XOR 会话密钥（断开时清空）。
+    private(set) var sessionXORKey: Data?
 
     var isConnected: Bool {
         peripheral?.state == .connected
@@ -475,6 +567,258 @@ final class LumixBLEManager: NSObject, ObservableObject {
         writeGPSCommand(0x02)
     }
 
+    // MARK: - 通用 GATT 读写（控制页 / 相册页按需调用）
+
+    /// 读取任意特征原始数据。
+    func readCharacteristic(
+        _ uuid: CBUUID,
+        completion: @escaping (Result<Data, Error>) -> Void
+    ) {
+        guard isReady else {
+            completion(.failure(LumixBLEError.notReady))
+            return
+        }
+        guard let characteristic = characteristics[uuid] else {
+            completion(.failure(LumixBLEError.missingCharacteristic(
+                LumixBLEUUIDs.displayName(for: uuid)
+            )))
+            return
+        }
+        enqueue(.read(characteristic)) { result in
+            switch result {
+            case .success(let data):
+                completion(.success(data ?? Data()))
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// 读取 UTF-8 文本特征（自动去除尾部空字节与首尾空白）。
+    func readStringCharacteristic(
+        _ uuid: CBUUID,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        readCharacteristic(uuid) { result in
+            completion(result.map { Self.decodeString($0) ?? "" })
+        }
+    }
+
+    /// 写入任意特征；写入方式按特征真实属性自适应（DC-S9 实测优先 `.withResponse`）。
+    @discardableResult
+    func writeCharacteristic(
+        _ uuid: CBUUID,
+        data: Data,
+        preferWithResponse: Bool = true,
+        completion: ((Result<CBCharacteristicWriteType, Error>) -> Void)? = nil
+    ) -> Bool {
+        guard isReady else {
+            completion?(.failure(LumixBLEError.notReady))
+            return false
+        }
+        guard let characteristic = characteristics[uuid] else {
+            completion?(.failure(LumixBLEError.missingCharacteristic(
+                LumixBLEUUIDs.displayName(for: uuid)
+            )))
+            return false
+        }
+
+        let writeType = preferredWriteType(
+            for: characteristic,
+            preferWithResponse: preferWithResponse
+        )
+        enqueue(.write(characteristic, data, writeType)) { [weak self] result in
+            switch result {
+            case .success:
+                completion?(.success(writeType))
+            case .failure(let error):
+                completion?(.failure(error))
+                self?.report(error)
+            }
+        }
+        return true
+    }
+
+    /// 特征是否存在于当前连接（用于 UI 判断能力是否可用）。
+    func hasCharacteristic(_ uuid: CBUUID) -> Bool {
+        characteristics[uuid] != nil
+    }
+
+    /// 特征真实 CoreBluetooth 属性描述（用于真机探测日志与 UI 提示）。
+    func describeProperties(for uuid: CBUUID) -> String? {
+        guard let characteristic = characteristics[uuid] else {
+            return nil
+        }
+        return Self.describeProperties(characteristic.properties)
+    }
+
+    /// 刷新镜头 / SD 卡槽 / Wi-Fi 频段 / 地区码等控制页遥测。
+    func refreshControlTelemetry() {
+        guard isReady else {
+            return
+        }
+
+        readIdentityCharacteristic(LumixBLEUUIDs.lensName, name: "LENS_NAME") { [weak self] value in
+            self?.lensIdentity.name = value
+        }
+        readIdentityCharacteristic(
+            LumixBLEUUIDs.lensFirmwareVersion,
+            name: "LENS_FM_VERSION"
+        ) { [weak self] value in
+            self?.lensIdentity.firmwareVersion = value
+        }
+        readIdentityCharacteristic(
+            LumixBLEUUIDs.lensSerialNumber,
+            name: "LENS_SERIAL_NUMBER"
+        ) { [weak self] value in
+            self?.lensIdentity.serialNumber = value
+        }
+        readStringCharacteristic(LumixBLEUUIDs.cameraDestination) { [weak self] result in
+            if case .success(let value) = result, !value.isEmpty {
+                self?.cameraDestination = value
+            }
+        }
+        refreshSDCardSlots()
+        refreshWiFiFrequencyBand()
+    }
+
+    func refreshSDCardSlots() {
+        readStringCharacteristic(LumixBLEUUIDs.sdCardSlotsInfo) { [weak self] result in
+            guard let self else {
+                return
+            }
+            switch result {
+            case .success(let raw):
+                let slots = Self.parseSDCardSlots(raw)
+                self.sdCardSlots = slots
+                if slots.isEmpty, !raw.isEmpty {
+                    self.log("无法解析 SD_CARD_SLOTS_INFO：\(raw)")
+                }
+            case .failure(let error):
+                self.log("读取 SD_CARD_SLOTS_INFO 失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func refreshWiFiFrequencyBand() {
+        readCharacteristic(LumixBLEUUIDs.readWiFiFrequencyBand) { [weak self] result in
+            guard let self else {
+                return
+            }
+            switch result {
+            case .success(let data):
+                guard let raw = data.first,
+                      let band = LumixWiFiFrequencyBand(rawValue: raw) else {
+                    self.log("无法解析 READ_WIFI_FREQUENCY_BAND：\(data.lumixHexString)")
+                    return
+                }
+                self.wifiFrequencyBand = band
+            case .failure(let error):
+                self.log("读取 Wi-Fi 频段失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    @discardableResult
+    func setWiFiFrequencyBand(
+        _ band: LumixWiFiFrequencyBand,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) -> Bool {
+        writeCharacteristic(
+            LumixBLEUUIDs.setWiFiFrequencyBand,
+            data: Data([band.rawValue])
+        ) { [weak self] result in
+            switch result {
+            case .success:
+                self?.wifiFrequencyBand = band
+                completion?(.success(()))
+            case .failure(let error):
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    /// 触发相机动作模式（`ACTION_MODE`），相册能力用 `0x01` 拉起相机 Wi-Fi AP。
+    @discardableResult
+    func writeActionMode(
+        _ value: UInt8,
+        completion: ((Result<Void, Error>) -> Void)? = nil
+    ) -> Bool {
+        writeCharacteristic(LumixBLEUUIDs.actionMode, data: Data([value])) { result in
+            completion?(result.map { _ in () })
+        }
+    }
+
+    /// 读取相机 Wi-Fi 凭证（SSID / XOR 密码）与 HTTPS 证书指纹。
+    func readWiFiCredentials(
+        completion: @escaping (Result<LumixWiFiCredentials, Error>) -> Void
+    ) {
+        guard isReady else {
+            completion(.failure(LumixBLEError.notReady))
+            return
+        }
+        guard let key = sessionXORKey else {
+            completion(.failure(LumixBLEError.handshakeFailed("缺少会话 XOR 密钥")))
+            return
+        }
+
+        readStringCharacteristic(LumixBLEUUIDs.wifiSSID) { [weak self] ssidResult in
+            guard let self else {
+                return
+            }
+            switch ssidResult {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let ssid):
+                guard !ssid.isEmpty else {
+                    completion(.failure(LumixBLEError.invalidPayload("WIFI_SSID 为空")))
+                    return
+                }
+                self.readCharacteristic(LumixBLEUUIDs.wifiPassword) { passwordResult in
+                    switch passwordResult {
+                    case .failure(let error):
+                        completion(.failure(error))
+                    case .success(let encrypted):
+                        do {
+                            let password = try LumixHandshakeCodec.decodeWiFiPassword(
+                                encrypted,
+                                key: key
+                            )
+                            self.readStringCharacteristic(
+                                LumixBLEUUIDs.certificateFingerprint
+                            ) { fingerprintResult in
+                                switch fingerprintResult {
+                                case .failure(let error):
+                                    completion(.failure(error))
+                                case .success(let fingerprintText):
+                                    do {
+                                        let fingerprint = try LumixHandshakeCodec
+                                            .parseCertificateFingerprint(fingerprintText)
+                                        completion(.success(
+                                            LumixWiFiCredentials(
+                                                ssid: ssid,
+                                                password: password,
+                                                certificateFingerprint: fingerprint
+                                            )
+                                        ))
+                                    } catch {
+                                        completion(.failure(error))
+                                    }
+                                }
+                            }
+                        } catch {
+                            completion(.failure(error))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static func parseSDCardSlots(_ raw: String) -> [LumixSDCardSlot] {
+        LumixControlParser.parseSDCardSlots(raw)
+    }
+
     func writeGPS(
         _ data: Data,
         completion: ((Result<CBCharacteristicWriteType, Error>) -> Void)? = nil
@@ -660,6 +1004,11 @@ final class LumixBLEManager: NSObject, ObservableObject {
         characteristics.removeAll()
         pendingRequests.removeAll()
         activeRequest = nil
+        sessionXORKey = nil
+        lensIdentity = LumixLensIdentity()
+        sdCardSlots = []
+        wifiFrequencyBand = nil
+        cameraDestination = nil
     }
 
     private func setConnectionState(_ state: LumixBLEConnectionState) {
@@ -668,6 +1017,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
         }
         connectionState = state
         delegate?.bleManager(self, didChangeConnectionState: state)
+        notifyObservers { $0.bleManager(self, didChangeConnectionState: state) }
     }
 
     private func scheduleReconnect(after delay: TimeInterval) {
@@ -927,6 +1277,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
                     return
                 }
                 let key = Data(data.prefix(4))
+                self.sessionXORKey = key
                 self.log("已读取 INITIAL_INFORM 密钥（\(key.count) 字节），开始写入身份信息。")
                 self.performIdentityHandshake(key: key)
             }
@@ -1026,7 +1377,9 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         setConnectionState(.ready)
         readCameraIdentity()
+        refreshControlTelemetry()
         delegate?.bleManagerDidCompleteHandshake(self)
+        notifyObservers { $0.bleManagerDidCompleteHandshake(self) }
     }
 
     private func readCameraIdentity() {
@@ -1116,9 +1469,25 @@ final class LumixBLEManager: NSObject, ObservableObject {
         case LumixBLEUUIDs.apState:
             log("收到相机状态通知 AP_STATE：\(value.lumixHexString)")
             delegate?.bleManager(self, didReceiveAPState: firstByte)
+            notifyObservers { $0.bleManager(self, didReceiveAPState: firstByte) }
 
-        case LumixBLEUUIDs.cameraOperateNotification,
-             LumixBLEUUIDs.autoTransferStartNotify,
+        case LumixBLEUUIDs.shutterActionResult:
+            log("收到快门武装结果 SHUTTER_ACTION_RESULT：\(value.lumixHexString)")
+            delegate?.bleManager(self, didReceiveShutterActionResult: firstByte)
+            notifyObservers { $0.bleManager(self, didReceiveShutterActionResult: firstByte) }
+
+        case LumixBLEUUIDs.sdCardRemovedNotify:
+            log("收到 SD 卡移除通知：\(value.lumixHexString)")
+            refreshSDCardSlots()
+            delegate?.bleManager(self, didReceiveSDCardRemovedNotification: value)
+            notifyObservers { $0.bleManager(self, didReceiveSDCardRemovedNotification: value) }
+
+        case LumixBLEUUIDs.cameraOperateNotification:
+            log("收到相机操作通知 CAMERA_OPERATE_NOTIFICATION：\(value.lumixHexString)")
+            delegate?.bleManager(self, didReceiveCameraOperateNotification: value)
+            notifyObservers { $0.bleManager(self, didReceiveCameraOperateNotification: value) }
+
+        case LumixBLEUUIDs.autoTransferStartNotify,
              LumixBLEUUIDs.imageTransferNotification:
             log("收到相机状态通知 \(LumixBLEUUIDs.displayName(for: characteristic.uuid))：\(value.lumixHexString)")
 
@@ -1644,7 +2013,15 @@ final class LumixBLEManager: NSObject, ObservableObject {
             (LumixBLEUUIDs.timeInformation, "TIME_INFO"),
             (LumixBLEUUIDs.apState, "AP_STATE"),
             (LumixBLEUUIDs.cameraOperateNotification, "CAM_OP"),
-            (LumixBLEUUIDs.currentSSID, "CURRENT_SSID")
+            (LumixBLEUUIDs.currentSSID, "CURRENT_SSID"),
+            (LumixBLEUUIDs.actionMode, "ACTION_MODE"),
+            (LumixBLEUUIDs.shutterActionCommand, "SHUTTER_CMD"),
+            (LumixBLEUUIDs.shutterActionResult, "SHUTTER_RESULT"),
+            (LumixBLEUUIDs.sdCardSlotsInfo, "SD_SLOTS"),
+            (LumixBLEUUIDs.sdCardRemovedNotify, "SD_REMOVED"),
+            (LumixBLEUUIDs.wifiSSID, "WIFI_SSID"),
+            (LumixBLEUUIDs.wifiPassword, "WIFI_PASSWORD"),
+            (LumixBLEUUIDs.certificateFingerprint, "CER_FINGERPRINT")
         ]
         let propSummary = inspectList.compactMap { uuid, label -> String? in
             guard let char = characteristics[uuid] else { return nil }
@@ -1740,6 +2117,29 @@ final class LumixBLEManager: NSObject, ObservableObject {
             completeActiveRequest(with: .failure(error))
         } else {
             completeActiveRequest(with: .success(nil))
+        }
+    }
+}
+
+extension LumixBLEManager: ShutterCommandTransport {
+    var isShutterSupported: Bool {
+        hasCharacteristic(LumixBLEUUIDs.shutterActionCommand)
+    }
+
+    var shutterCommandProperties: String? {
+        describeProperties(for: LumixBLEUUIDs.shutterActionCommand)
+    }
+
+    @discardableResult
+    func sendShutterCommand(
+        _ command: LumixShutterCommand,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) -> Bool {
+        writeCharacteristic(
+            LumixBLEUUIDs.shutterActionCommand,
+            data: Data([command.rawValue])
+        ) { result in
+            completion(result.map { _ in () })
         }
     }
 }

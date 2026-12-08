@@ -7,8 +7,28 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A000000000000000000000431 /* CameraControlService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000039 /* CameraControlService.swift */; };
+		A000000000000000000000441 /* EventLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000C /* EventLogStore.swift */; };
+		A000000000000000000000451 /* LumixBLEUUIDs.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */; };
+		A000000000000000000000401 /* LumixControlModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000040 /* LumixControlModels.swift */; };
+		A000000000000000000000411 /* CameraGalleryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003E /* CameraGalleryModels.swift */; };
+		A000000000000000000000421 /* LumixControlModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000040 /* LumixControlModels.swift */; };
+		A000000000000000000000301 /* MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000030 /* MainTabView.swift */; };
+		A000000000000000000000311 /* LocationTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000031 /* LocationTabView.swift */; };
+		A000000000000000000000321 /* LiquidGlassModifiers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000032 /* LiquidGlassModifiers.swift */; };
+		A000000000000000000000331 /* CameraControlView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000033 /* CameraControlView.swift */; };
+		A000000000000000000000341 /* CameraAlbumView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000034 /* CameraAlbumView.swift */; };
+		A000000000000000000000351 /* PhotoPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000035 /* PhotoPreviewView.swift */; };
+		A000000000000000000000361 /* BurstGroupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000036 /* BurstGroupView.swift */; };
+		A000000000000000000000371 /* ImportedAlbumView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000037 /* ImportedAlbumView.swift */; };
+		A000000000000000000000381 /* CameraSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000038 /* CameraSessionManager.swift */; };
+		A000000000000000000000391 /* CameraControlService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000039 /* CameraControlService.swift */; };
+		A0000000000000000000003A1 /* CameraWiFiManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003A /* CameraWiFiManager.swift */; };
+		A0000000000000000000003B1 /* CameraAlbumService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003B /* CameraAlbumService.swift */; };
+		A0000000000000000000003C1 /* ImportedAssetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003C /* ImportedAssetStore.swift */; };
+		A0000000000000000000003D1 /* CameraHTTPSClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003D /* CameraHTTPSClient.swift */; };
+		A0000000000000000000003E1 /* CameraGalleryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003E /* CameraGalleryModels.swift */; };
 		A00000000000000000000017 /* LumixGeoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000A /* LumixGeoApp.swift */; };
-		A00000000000000000000018 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000B /* ContentView.swift */; };
 		A00000000000000000000019 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000008 /* Assets.xcassets */; };
 		B1B1B1B10000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000001 /* AppDelegate.swift */; };
 		B1B1B1B10000000000000002 /* LumixBLEUUIDs.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */; };
@@ -31,10 +51,26 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A00000000000000000000040 /* LumixControlModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixControlModels.swift; sourceTree = "<group>"; };
+		A00000000000000000000030 /* MainTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainTabView.swift; sourceTree = "<group>"; };
+		A00000000000000000000031 /* LocationTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationTabView.swift; sourceTree = "<group>"; };
+		A00000000000000000000032 /* LiquidGlassModifiers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassModifiers.swift; sourceTree = "<group>"; };
+		A00000000000000000000033 /* CameraControlView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlView.swift; sourceTree = "<group>"; };
+		A00000000000000000000034 /* CameraAlbumView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAlbumView.swift; sourceTree = "<group>"; };
+		A00000000000000000000035 /* PhotoPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoPreviewView.swift; sourceTree = "<group>"; };
+		A00000000000000000000036 /* BurstGroupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstGroupView.swift; sourceTree = "<group>"; };
+		A00000000000000000000037 /* ImportedAlbumView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedAlbumView.swift; sourceTree = "<group>"; };
+		A00000000000000000000038 /* CameraSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionManager.swift; sourceTree = "<group>"; };
+		A00000000000000000000039 /* CameraControlService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlService.swift; sourceTree = "<group>"; };
+		A0000000000000000000003A /* CameraWiFiManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraWiFiManager.swift; sourceTree = "<group>"; };
+		A0000000000000000000003B /* CameraAlbumService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAlbumService.swift; sourceTree = "<group>"; };
+		A0000000000000000000003C /* ImportedAssetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedAssetStore.swift; sourceTree = "<group>"; };
+		A0000000000000000000003D /* CameraHTTPSClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraHTTPSClient.swift; sourceTree = "<group>"; };
+		A0000000000000000000003E /* CameraGalleryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryModels.swift; sourceTree = "<group>"; };
+		A0000000000000000000003F /* LumixGeo.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LumixGeo.entitlements; sourceTree = "<group>"; };
 		A00000000000000000000008 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A00000000000000000000009 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A0000000000000000000000A /* LumixGeoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixGeoApp.swift; sourceTree = "<group>"; };
-		A0000000000000000000000B /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A0000000000000000000000C /* LumixGeo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LumixGeo.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F1F1F1F10000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixBLEUUIDs.swift; sourceTree = "<group>"; };
@@ -96,6 +132,7 @@
 				C1C1C1C10000000000000001 /* Protocol */,
 				C1C1C1C10000000000000002 /* Services */,
 				C1C1C1C10000000000000003 /* Storage */,
+				C1C1C1C10000000000000006 /* Network */,
 				A00000000000000000000006 /* UI */,
 				C1C1C1C10000000000000004 /* Tests */,
 				A00000000000000000000007 /* Resources */,
@@ -109,6 +146,7 @@
 				A0000000000000000000000A /* LumixGeoApp.swift */,
 				F1F1F1F10000000000000001 /* AppDelegate.swift */,
 				A00000000000000000000009 /* Info.plist */,
+				A0000000000000000000003F /* LumixGeo.entitlements */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -116,11 +154,51 @@
 		A00000000000000000000006 /* UI */ = {
 			isa = PBXGroup;
 			children = (
-				A0000000000000000000000B /* ContentView.swift */,
+				A00000000000000000000030 /* MainTabView.swift */,
+				A00000000000000000000031 /* LocationTabView.swift */,
+				C1C1C1C10000000000000007 /* Control */,
+				C1C1C1C10000000000000008 /* Album */,
+				C1C1C1C10000000000000005 /* Theme */,
 				F1F1F1F1000000000000000D /* PairingView.swift */,
 				F1F1F1F1000000000000000E /* DiagnosticsView.swift */,
 			);
 			path = UI;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000005 /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000032 /* LiquidGlassModifiers.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000007 /* Control */ = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000033 /* CameraControlView.swift */,
+			);
+			path = Control;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000008 /* Album */ = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000034 /* CameraAlbumView.swift */,
+				A00000000000000000000035 /* PhotoPreviewView.swift */,
+				A00000000000000000000036 /* BurstGroupView.swift */,
+				A00000000000000000000037 /* ImportedAlbumView.swift */,
+			);
+			path = Album;
+			sourceTree = "<group>";
+		};
+		C1C1C1C10000000000000006 /* Network */ = {
+			isa = PBXGroup;
+			children = (
+				A0000000000000000000003D /* CameraHTTPSClient.swift */,
+				A0000000000000000000003E /* CameraGalleryModels.swift */,
+			);
+			path = Network;
 			sourceTree = "<group>";
 		};
 		A00000000000000000000007 /* Resources */ = {
@@ -138,6 +216,7 @@
 				F1F1F1F10000000000000003 /* LumixHandshakeCodec.swift */,
 				F1F1F1F10000000000000004 /* LumixGPSPacket.swift */,
 				F1F1F1F10000000000000005 /* LumixTimePacket.swift */,
+				A00000000000000000000040 /* LumixControlModels.swift */,
 			);
 			path = Protocol;
 			sourceTree = "<group>";
@@ -150,6 +229,10 @@
 				F1F1F1F10000000000000008 /* OnDemandLocationService.swift */,
 				F1F1F1F10000000000000009 /* GeoSyncCoordinator.swift */,
 				F1F1F1F1000000000000000A /* NotificationService.swift */,
+				A00000000000000000000038 /* CameraSessionManager.swift */,
+				A00000000000000000000039 /* CameraControlService.swift */,
+				A0000000000000000000003A /* CameraWiFiManager.swift */,
+				A0000000000000000000003B /* CameraAlbumService.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -159,6 +242,7 @@
 			children = (
 				F1F1F1F1000000000000000B /* CameraStore.swift */,
 				F1F1F1F1000000000000000C /* EventLogStore.swift */,
+				A0000000000000000000003C /* ImportedAssetStore.swift */,
 			);
 			path = Storage;
 			sourceTree = "<group>";
@@ -281,9 +365,25 @@
 				B1B1B1B1000000000000000A /* NotificationService.swift in Sources */,
 				B1B1B1B1000000000000000B /* CameraStore.swift in Sources */,
 				B1B1B1B1000000000000000C /* EventLogStore.swift in Sources */,
-				A00000000000000000000018 /* ContentView.swift in Sources */,
 				B1B1B1B1000000000000000D /* PairingView.swift in Sources */,
 				B1B1B1B1000000000000000E /* DiagnosticsView.swift in Sources */,
+				A000000000000000000000301 /* MainTabView.swift in Sources */,
+				A000000000000000000000311 /* LocationTabView.swift in Sources */,
+				A000000000000000000000321 /* LiquidGlassModifiers.swift in Sources */,
+				A000000000000000000000331 /* CameraControlView.swift in Sources */,
+				A000000000000000000000341 /* CameraAlbumView.swift in Sources */,
+				A000000000000000000000351 /* PhotoPreviewView.swift in Sources */,
+				A000000000000000000000361 /* BurstGroupView.swift in Sources */,
+				A000000000000000000000371 /* ImportedAlbumView.swift in Sources */,
+				A000000000000000000000381 /* CameraSessionManager.swift in Sources */,
+				A000000000000000000000391 /* CameraControlService.swift in Sources */,
+				A0000000000000000000003A1 /* CameraWiFiManager.swift in Sources */,
+				A0000000000000000000003B1 /* CameraAlbumService.swift in Sources */,
+				A0000000000000000000003C1 /* ImportedAssetStore.swift in Sources */,
+				A0000000000000000000003D1 /* CameraHTTPSClient.swift in Sources */,
+				A0000000000000000000003E1 /* CameraGalleryModels.swift in Sources */,
+				A000000000000000000000401 /* LumixControlModels.swift in Sources */,
+
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -295,6 +395,11 @@
 				B1B1B1B10000000000000012 /* LumixGPSPacket.swift in Sources */,
 				B1B1B1B10000000000000013 /* LumixTimePacket.swift in Sources */,
 				B1B1B1B10000000000000014 /* LumixCodecTests.swift in Sources */,
+				A000000000000000000000411 /* CameraGalleryModels.swift in Sources */,
+				A000000000000000000000421 /* LumixControlModels.swift in Sources */,
+				A000000000000000000000431 /* CameraControlService.swift in Sources */,
+				A000000000000000000000441 /* EventLogStore.swift in Sources */,
+				A000000000000000000000451 /* LumixBLEUUIDs.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -314,7 +419,7 @@
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
-				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
@@ -334,7 +439,7 @@
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				VALIDATE_PRODUCT = YES;
@@ -346,12 +451,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = LumixGeo/App/LumixGeo.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LumixGeo/App/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -372,12 +478,13 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = LumixGeo/App/LumixGeo.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LumixGeo/App/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -400,7 +507,7 @@
 				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_TESTING_SEARCH_PATHS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -426,7 +533,7 @@
 				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_TESTING_SEARCH_PATHS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

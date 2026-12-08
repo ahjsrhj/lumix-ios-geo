@@ -2,16 +2,22 @@ import CoreLocation
 import SwiftUI
 import UIKit
 
-struct ContentView: View {
+/// 「定位」Tab：完整保留 v0.6.1 的定位同步能力，升级为全出血通透画布 + 液态玻璃卡片。
+struct LocationTabView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
 
-    @State private var showingPairing = false
-    @State private var showingDiagnostics = false
+    @Binding var showingPairing: Bool
+    @Binding var showingDiagnostics: Bool
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    GlassTopBar(
+                        showingPairing: $showingPairing,
+                        showingDiagnostics: $showingDiagnostics
+                    )
+
                     header
 
                     if coordinator.locationAuthorization != .authorizedAlways {
@@ -33,39 +39,15 @@ struct ContentView: View {
 
                     tipsCard
                 }
-                .padding()
+                .padding(.horizontal)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
             }
-            .background(Color(.systemGroupedBackground))
+            // 全出血画布：不使用实心背景遮挡，确保玻璃折射与 iOS 27 系统透明度滑块生效。
+            .background(Color.clear.ignoresSafeArea())
             .navigationTitle("Lumix Geo")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showingPairing = true
-                    } label: {
-                        Label("配件", systemImage: "camera")
-                    }
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingDiagnostics = true
-                    } label: {
-                        Label("诊断", systemImage: "waveform.path.ecg")
-                    }
-                }
-            }
-            .sheet(isPresented: $showingPairing) {
-                PairingView()
-                    .environmentObject(coordinator)
-            }
-            .sheet(isPresented: $showingDiagnostics) {
-                DiagnosticsView()
-                    .environmentObject(coordinator)
-                    .environmentObject(coordinator.eventLog)
-            }
-            .onAppear {
-                coordinator.refreshLocationAuthorization()
-            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
@@ -96,29 +78,26 @@ struct ContentView: View {
 
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("当前状态")
-                    .font(.headline)
-                Spacer()
+            GlassCardHeader("当前状态", systemImage: "waveform.path.ecg") {
                 connectionBadge
             }
 
-            StatusRow(
+            GlassStatusRow(
                 title: "相机",
                 value: coordinator.cameraStatusText,
                 systemImage: "camera"
             )
-            StatusRow(
+            GlassStatusRow(
                 title: "蓝牙",
                 value: coordinator.bluetoothStateText,
                 systemImage: "antenna.radiowaves.left.and.right"
             )
-            StatusRow(
+            GlassStatusRow(
                 title: "连接",
                 value: coordinator.connectionStateText,
                 systemImage: "link"
             )
-            StatusRow(
+            GlassStatusRow(
                 title: "GPS",
                 value: coordinator.gpsStateText,
                 systemImage: coordinator.gpsState == .syncing
@@ -134,7 +113,7 @@ struct ContentView: View {
             }
         }
         .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .liquidGlassCard()
     }
 
     private var connectionBadge: some View {
@@ -156,16 +135,12 @@ struct ContentView: View {
             .foregroundStyle(tint)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(
-                tint.opacity(0.12),
-                in: Capsule()
-            )
+            .liquidGlassCapsule(tint: tint)
     }
 
     private var setupCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("添加相机", systemImage: "camera.badge.ellipsis")
-                .font(.headline)
+            GlassCardHeader("添加相机", systemImage: "camera.badge.ellipsis")
 
             Text("通过蓝牙扫描绑定 LUMIX 相机。绑定后无需常驻定位，即使 App 在后台，相机开机也会由系统蓝牙守护进程自动唤醒连接。")
                 .font(.subheadline)
@@ -181,7 +156,7 @@ struct ContentView: View {
             .controlSize(.large)
         }
         .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .liquidGlassCard()
     }
 
     private var syncCard: some View {
@@ -202,12 +177,12 @@ struct ContentView: View {
                 .labelsHidden()
             }
 
-            StatusRow(
+            GlassStatusRow(
                 title: "相机端 GPS",
                 value: coordinator.cameraGPSEnabled ? "已请求开启" : "未开启",
                 systemImage: "camera.metering.center.weighted"
             )
-            StatusRow(
+            GlassStatusRow(
                 title: "最近写入",
                 value: coordinator.lastWriteText,
                 systemImage: "clock"
@@ -266,13 +241,12 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
         }
         .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .liquidGlassCard()
     }
 
     private var settingsCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Label("同步选项", systemImage: "slider.horizontal.3")
-                .font(.headline)
+            GlassCardHeader("同步选项", systemImage: "slider.horizontal.3")
 
             Picker(
                 "定位精度",
@@ -301,7 +275,7 @@ struct ContentView: View {
             ) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("相机开 Wi-Fi 时自动让出 15 分钟")
-                    Text("检测到相机启动 Wi-Fi 时自动断开蓝牙，避免其他传图工具提示被占用，15 分钟后后台自动恢复。")
+                    Text("检测到相机启动 Wi-Fi 时自动断开蓝牙，避免其他传图工具提示被占用，15 分钟后后台自动恢复。App 内「相册」建链期间不会触发。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -336,7 +310,7 @@ struct ContentView: View {
             }
         }
         .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .liquidGlassCard()
     }
 
     private var permissionBanner: some View {
@@ -384,16 +358,12 @@ struct ContentView: View {
             }
         }
         .padding()
-        .background(
-            Color.orange.opacity(0.08),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+        .liquidGlassCard()
     }
 
     private var tipsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("使用提示", systemImage: "lightbulb")
-                .font(.headline)
+            GlassCardHeader("使用提示", systemImage: "lightbulb")
 
             TipRow(
                 systemImage: "checkmark.shield",
@@ -409,7 +379,7 @@ struct ContentView: View {
             )
         }
         .padding()
-        .background(.background, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .liquidGlassCard()
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -422,7 +392,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding()
-        .background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
+        .liquidGlassCard()
     }
 
     private func openSystemSettings() {
@@ -430,26 +400,6 @@ struct ContentView: View {
             return
         }
         UIApplication.shared.open(url)
-    }
-}
-
-private struct StatusRow: View {
-    let title: String
-    let value: String
-    let systemImage: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Label(title, systemImage: systemImage)
-                .foregroundStyle(.secondary)
-
-            Spacer(minLength: 12)
-
-            Text(value)
-                .multilineTextAlignment(.trailing)
-                .foregroundStyle(.primary)
-        }
-        .font(.subheadline)
     }
 }
 
