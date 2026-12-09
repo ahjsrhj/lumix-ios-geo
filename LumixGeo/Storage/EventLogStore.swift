@@ -96,6 +96,7 @@ final class EventLogStore: ObservableObject {
     var exportText: String {
         let header = """
         Lumix Geo 诊断日志
+        版本: \(Self.appVersionText)
         导出时间: \(Self.formatter.string(from: Date()))
         条目数: \(entries.count)/\(Self.maximumEntries)
         分类: \(categories.joined(separator: ", "))
@@ -134,4 +135,15 @@ final class EventLogStore: ObservableObject {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         return formatter
     }()
+
+    /// 导出头部使用的版本标识：`营销版本 (构建号)`。
+    ///
+    /// 排查真机问题时必须先确认跑的是哪个包，否则日志里的行为对不上代码，
+    /// 很容易把「旧包的表现」误判成「修复无效」。
+    private static var appVersionText: String {
+        let info = Bundle.main.infoDictionary
+        let marketing = info?["CFBundleShortVersionString"] as? String ?? "未知"
+        let build = info?["CFBundleVersion"] as? String ?? "未知"
+        return "\(marketing) (\(build))"
+    }
 }
