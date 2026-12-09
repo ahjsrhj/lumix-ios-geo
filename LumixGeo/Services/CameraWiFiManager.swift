@@ -59,6 +59,8 @@ final class CameraWiFiManager: ObservableObject {
 
     /// `ACTION_MODE = 0x01`：拉起相机 Wi-Fi AP。
     private let actionModeEnableWiFi: UInt8 = 0x01
+    /// `ACTION_MODE = 0x00`：退出动作模式并收回相机 AP，用于清理残留会话。
+    private let actionModeRelease: UInt8 = 0x00
     private let apStateEnabled: UInt8 = 0x01
     /// `ACTION_MODE_RESULT = 0x01`：相机已接受动作模式并开始拉起 Wi-Fi。
     ///
@@ -642,6 +644,39 @@ final class CameraWiFiManager: ObservableObject {
         lastError = message
         state = .failed(message)
         eventLog.log(message, level: .error, category: "Wi-Fi")
+        // 相机侧仍留着 App 内 Wi-Fi 会话时，后续每次 `/auth` 都会被 `err_critical` 拒绝。
+        // 鉴权本身没成功时发不了 `wifioff`（需要 token），因此改为复位相机 AP：
+        // 写 `ACTION_MODE = 0x00` 让相机退出动作模式并收回热点，
+        // 与 LUMIX Lab `CameraWifiConnectFragment.G()` 失败时清 authToken + 断开 Wi-Fi 等价。
+        releaseCameraAP(reason: message)
+    }
+
+    /// 复位相机 Wi-Fi AP，清理相机侧残留的会话状态。
+    ///
+    /// 相机嵌入式 HTTPS 服务是单会话的：上一个 App 内会话没关干净时，
+    /// 下一次 `/auth` 会被直接拒绝（`ResponseCode=400 err_critical`），
+    /// 表现为「第一次成功、之后全部失败」或「一直失败直到相机重启」。
+    private func releaseCameraAP(reason: String) {
+        let dispatched = sessionManager.bleManager.writeActionMode(actionModeRelease) {
+            [weak self] result in
+            guard let self else {
+                return
+            }
+            if case .failure(let error) = result {
+                self.eventLog.log(
+                    "复位相机 Wi-Fi AP 失败（\(error.localizedDescription)）。",
+                    level: .warning,
+                    category: "Wi-Fi"
+                )
+            }
+        }
+        eventLog.log(
+            dispatched
+                ? "已复位相机 Wi-Fi AP（ACTION_MODE=0x00），原因：\(reason)"
+                : "未能复位相机 Wi-Fi AP：相机未提供 ACTION_MODE 特征。",
+            level: .warning,
+            category: "Wi-Fi"
+        )
     }
 }
 

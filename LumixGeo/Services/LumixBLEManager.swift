@@ -768,12 +768,20 @@ final class LumixBLEManager: NSObject, ObservableObject {
     }
 
     /// 触发相机动作模式（`ACTION_MODE`），相册能力用 `0x01` 拉起相机 Wi-Fi AP。
+    ///
+    /// LUMIX Lab 3.1.0 写该特征时强制 `setWriteType(1)`（`WRITE_TYPE_NO_RESPONSE`），
+    /// 见 `CameraWifiConnectFragment.java:490`。相机不保证对带应答的写入回 ACK，
+    /// 等待应答会与相机推送 `ACTION_MODE_RESULT` 通知的时序冲突。
     @discardableResult
     func writeActionMode(
         _ value: UInt8,
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) -> Bool {
-        writeCharacteristic(LumixBLEUUIDs.actionMode, data: Data([value])) { result in
+        writeCharacteristic(
+            LumixBLEUUIDs.actionMode,
+            data: Data([value]),
+            preferWithResponse: false
+        ) { result in
             completion?(result.map { _ in () })
         }
     }

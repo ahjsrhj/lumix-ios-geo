@@ -239,3 +239,37 @@ Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBu
 
 **遗留待验证**：修复后若仍报 `err_critical`，需用新日志确认
 `Uuid` 位数、`FriendlyName` 与握手值是否一致，以及相机是否回 `ACTION_MODE_RESULT = 1`。
+
+---
+
+## 7. 身份字段一致后仍 `err_critical`：两个真正根因（2026-12-09）
+
+beta.10 真机日志确认 `AppInfo` / `Uuid`（32 位）/ `FriendlyName=iPhone` 全部正确，
+相机**仍然** `err_critical` —— 推翻第 6 节「身份字段不一致」是主因的判断。
+
+**根因 A：鉴权失败后从不拆除相机侧会话（主因）**
+
+- 我们的 `wifioff` 只在 `state == .ready` 时发送（`CameraWiFiManager.disconnect()`）；
+- 鉴权失败走 `fail()`，此时 `state == .failed`，**既没发 `wifioff` 也没复位相机 AP**；
+- 相机嵌入式 HTTPS 服务是单会话的：上一个 App 内会话没关干净时，
+  下一次 `/auth` 直接被拒，表现为「重启 App / 重新连接都失败，直到相机重启」。
+- **这与真机现象完全吻合**：beta.8、beta.9 各自失败后，后续尝试连续失败；
+  而 23:18:38 出现过 `AP_STATE：05` 后相机断连（相机侧自行复位），之后 23:30 的尝试仍失败。
+
+**根因 B：`ACTION_MODE` 写入类型与 Lab 不一致**
+
+- Lab 强制 `setWriteType(1)` = `WRITE_TYPE_NO_RESPONSE`
+  （`CameraWifiConnectFragment.java:490`）；
+- 我们用 `.withResponse` 等待 ACK。相机不保证对该特征回 ACK，
+  等待应答会与相机推送 `ACTION_MODE_RESULT` 通知的时序冲突，
+  这解释了失败时日志里**完全没有** `相机动作模式结果：xx`。
+
+**本次修复**
+
+- `fail()` 新增 `releaseCameraAP(reason:)`：写 `ACTION_MODE = 0x00` 复位相机 AP，
+  清理残留会话（鉴权失败时没有 token，发不了 `wifioff`）；
+- `writeActionMode` 改为 `preferWithResponse: false`，对齐 Lab 的 NO_RESPONSE；
+- 诊断日志导出头部新增版本号与构建号。
+
+**结论修正**：第 6 节把「身份字段不一致」列为根因是**误判**，
+该改动本身与 Lab 一致（应保留），但不是 `err_critical` 的原因。
