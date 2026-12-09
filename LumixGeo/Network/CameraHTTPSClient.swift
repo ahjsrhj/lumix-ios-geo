@@ -85,6 +85,9 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
+    /// 诊断日志回调（`CameraHTTPSClient` 不直接依赖 `EventLogStore`，避免循环持有）。
+    var eventLogHandler: ((String, String) -> Void)?
+
     /// 收到未加引号的 401 后是否已尝试过备选鉴权头格式。
     private var didRetryWithUnquotedAuthorization = false
 
@@ -195,11 +198,18 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
             uuid: uuid,
             friendlyName: friendlyName
         )
-        let response: CameraAuthResponse = try await post(
+        let body = try encoder.encode(request)
+        let responseData = try await performRequest(
             path: "auth",
-            body: request,
+            body: body,
             requiresAuth: false
         )
+        let response: CameraAuthResponse
+        do {
+            response = try decoder.decode(CameraAuthResponse.self, from: responseData)
+        } catch {
+            throw Self.decodingError(path: "auth", error: error, payload: responseData)
+        }
         // `err_critical` 的拒绝原因无法从错误码表推出（Lab 的码表只有 0–28），
         // 因此失败时保留相机返回的原始 `Header`，交给调用方写进诊断日志。
         do {
@@ -213,7 +223,10 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                     "AppInfo=\(appInfo)",
                     "Uuid=\(uuid)（\(uuid.count) 位）",
                     "FriendlyName=\(friendlyName)",
-                    "AuthToken=\(response.data?.authToken?.isEmpty == false ? "非空" : "空")"
+                    "AuthToken=\(response.data?.authToken?.isEmpty == false ? "非空" : "空")",
+                    // 相机返回的原始 body：400 不在 Lab 错误码表（0–28）内，
+                    // 只看解析后的字段无法判断相机到底在拒绝什么。
+                    "原始响应=\(Self.summarize(responseData))"
                 ]
             )
         }
@@ -444,13 +457,17 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         error: Error,
         payload: Data
     ) -> CameraHTTPError {
-        let text = String(data: payload, encoding: .utf8) ?? "<\(payload.count) 字节非 UTF-8>"
-        let truncated = text.count > 400 ? String(text.prefix(400)) + "…（已截断）" : text
         return .decodingFailed(
             path: path,
             detail: error.localizedDescription,
-            payload: truncated
+            payload: summarize(payload)
         )
+    }
+
+    /// 把相机原始响应压成可写进诊断日志的一行摘要（截断到 400 字符）。
+    static func summarize(_ payload: Data) -> String {
+        let text = String(data: payload, encoding: .utf8) ?? "<\(payload.count) 字节非 UTF-8>"
+        return text.count > 400 ? String(text.prefix(400)) + "…（已截断）" : text
     }
 
     private func postBinary(
@@ -539,6 +556,11 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
             }
 
             guard (200...299).contains(http.statusCode) else {
+                // 带上原始 body：相机把业务错误放在 body 里，只报状态码会丢掉 `Messages`。
+                eventLogHandler?(
+                    "相机返回 HTTP \(http.statusCode)（\(path)）：\(Self.summarize(data))",
+                    "Wi-Fi"
+                )
                 throw CameraHTTPError.httpStatus(http.statusCode)
             }
             return data

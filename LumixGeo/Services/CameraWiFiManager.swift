@@ -98,6 +98,12 @@ final class CameraWiFiManager: ObservableObject {
         self.sessionManager = sessionManager
         self.eventLog = eventLog
         self.httpClient = httpClient
+        // 让 HTTPS 层把相机原始响应写进诊断日志（`/auth` 的 400 无法从错误码表反推）。
+        httpClient.eventLogHandler = { message, category in
+            Task { @MainActor in
+                eventLog.log(message, level: .warning, category: category)
+            }
+        }
         sessionManager.bleManager.addEventObserver(self)
     }
 
