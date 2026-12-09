@@ -493,12 +493,20 @@ final class CameraWiFiManager: ObservableObject {
 
         state = .authenticating
         do {
+            // LUMIX Lab 用 `android.os.Build.MODEL`（机型）而非用户自定义设备名：
+            // 设备名可能含 emoji / 特殊字符，相机端按 UTF-8 定长字段解析时更容易出问题。
             let deviceName = await MainActor.run {
-                UIDevice.current.name
+                UIDevice.current.model
             }
             _ = try await httpClient.authenticate(
                 appInfo: LumixBLEConstants.appInfoText,
-                uuid: sessionManager.clientUUID.uuidString,
+                // 相机要求 32 位无连字符 UUID。LUMIX Lab 3.1.0 `C1559v.C0()` 明确做了
+                // `UUID.randomUUID().toString().replaceAll("-", "")`，而 `UUID.uuidString`
+                // 是带连字符的 36 位格式，相机会以 `err_critical`（異常終了）拒绝鉴权。
+                uuid: sessionManager.clientUUID.uuidString.replacingOccurrences(
+                    of: "-",
+                    with: ""
+                ),
                 friendlyName: deviceName.isEmpty ? "Lumix Geo" : deviceName
             )
             lastError = nil

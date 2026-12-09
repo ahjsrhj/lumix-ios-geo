@@ -102,6 +102,53 @@ Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBu
 
 ---
 
+## 2.3 `/auth` 请求字段格式（关键）
+
+**【静态】** 请求体由 `AuthRequestBean`（`com/panasonic/jp/lumixlab/bean/AuthRequestBean.java`）构造，
+三个字段都有精确格式要求：
+
+| 字段 | 格式 | 证据 |
+| --- | --- | --- |
+| `AppInfo` | `"LUMIX LUT Creators APP" + " " + versionName`（如 `LUMIX LUT Creators APP 3.1.0`） | `AuthRequestBean` 构造器 + `C1559v.H()` |
+| `Uuid` | **32 位无连字符**十六进制（`UUID.randomUUID().toString().replaceAll("-", "")`） | `C1559v.C0()`，其中 `DEFAULT_SERVICE_PATH = ""` |
+| `FriendlyName` | `android.os.Build.MODEL`（机型，非用户自定义设备名） | `com/panasonic/jp/lumixlab/util/M.java:82` |
+
+**【实测】** 传带连字符的 36 位 `UUID.uuidString` 会被相机以
+`err_critical`（異常終了，`K5/C0661x0.java` 中 code `1`）拒绝，鉴权直接失败。
+
+**我方修复**：鉴权前对 `clientUUID.uuidString` 去掉连字符；`FriendlyName` 改用 `UIDevice.current.model`。
+`AppInfo` 经字节比对与 Lab 完全一致（28 字节）。
+
+### 2.4 `/auth` 成功判定
+
+**【静态】** `i6/p.java`：必须 `ResponseCode == 200` 且 `Data.AuthToken` 非空，否则视为失败；
+`401` 时清空本地 authToken。
+
+### 2.5 错误码含义表
+
+**【静态】** `K5/C0661x0.java` / `K5/C0638l0.java`（code → 含义）：
+
+| code | 标识 | 含义 |
+| --- | --- | --- |
+| 0 | `ok` | 正常终了 |
+| 1 | `err_critical` | 异常终了（通用失败） |
+| 2 | `err_param` | 参数非法 |
+| 3 | `err_busy` | 资源使用中 |
+| 4 | `err_retry` | 要求立即重发命令 |
+| 5 | `err_non_support` | 不支持的命令 |
+| 6 | `err_sysytem_error` | 相机系统错误（注意官方拼写有误） |
+| 10 | `err_already_connected` | 已有其他设备连接 |
+| 12 | `err_reject` | 命令被拒 |
+| 17 | `err_db` | 内容 DB 未生成 |
+| 18 | `err_others_requesting` | 其他终端正在请求连接 |
+| 21 | `err_user_refused` | 用户操作拒绝 |
+| 22 | `err_unsuitable_app` | App 版本不符 |
+| 26 | `err_sdcard_access` | SD 访问中 |
+
+排查鉴权失败时先对照此表，比只看 `Messages` 文本更快定位。
+
+---
+
 ## 3. 存储卡槽
 
 ### 3.1 接口存在，但该机型无卡槽概念
@@ -143,3 +190,5 @@ Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBu
 | 2026-12-09 | 401 无需特殊处理 | 401 必须清空 authToken | 对齐 `h6/h.java:b()` / `L5/g.java`（见 1.3） |
 | 2026-12-09 | 缩略图请求可无条件透传 `item.burstID` | 只有连拍组内帧才带 `BurstId`，网格条目必须省略 | `f5/X.java` vs `Y5/C1002d.java`（见 2.2）；真机表现为请求卡到超时 |
 | 2026-12-09 | 超时 / 5xx 视为断链 | 超时与 5xx 只算 busy，链路与鉴权均正常 | 真机日志 22:39：缩略图超时触发误判，整段相册会话被清空 |
+| 2026-12-09 | 鉴权 UUID 直接传 `UUID.uuidString` | 必须为 32 位无连字符格式 | `C1559v.C0()`（见 2.3）；带连字符会被相机以 `err_critical` 拒绝 |
+| 2026-12-09 | `FriendlyName` 用 `UIDevice.current.name` | 改用 `UIDevice.current.model`（对齐 `Build.MODEL`） | `util/M.java:82`；设备名可能含 emoji 等特殊字符 |
