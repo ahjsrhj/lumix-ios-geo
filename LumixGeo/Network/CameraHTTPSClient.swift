@@ -47,7 +47,9 @@ enum CameraHTTPError: LocalizedError {
         case .notAuthenticated, .invalidBaseURL, .certificateMismatch:
             return true
         case .httpStatus(let status):
-            return status == 401 || status == 403 || status >= 500
+            // 只认鉴权失效。相机嵌入式服务在过载 / 请求异常时会返回 5xx，
+            // 此时相机仍在网且链路正常，把它算作断链会误杀整个相册会话。
+            return status == 401 || status == 403
         case .transport(let error):
             return CameraHTTPSClient.isLinkFailure(error)
         case .malformedResponse, .decodingFailed, .cameraRejected:
@@ -131,10 +133,8 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         }
         if let urlError = error as? URLError {
             switch urlError.code {
-            case .timedOut,
-                 .cannotFindHost,
+            case .cannotFindHost,
                  .cannotConnectToHost,
-                 .networkConnectionLost,
                  .notConnectedToInternet,
                  .dataNotAllowed,
                  .internationalRoamingOff,
@@ -150,6 +150,10 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                  .badServerResponse:
                 return true
             default:
+                // `.timedOut` / `.networkConnectionLost` 不算断链：
+                // 相机嵌入式 HTTPS 服务过载时会卡到超时，此时链路与鉴权均正常。
+                // 真机日志（2026-12-09 22:39）证明把超时当断链会误杀整段相册会话，
+                // 缩略图请求超时后应只归为 busy，由调用方按需重试。
                 return false
             }
         }

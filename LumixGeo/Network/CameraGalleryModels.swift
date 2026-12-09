@@ -145,6 +145,15 @@ struct CameraCurrentSDRequest: Codable {
 struct CameraThumbnailRequest: Codable {
     let imageID: String
     let thumbnailCategory: Int
+    /// 仅连拍组内的帧才携带 `BurstId`。
+    ///
+    /// LUMIX Lab 3.1.0 反编译证据：
+    /// - 相册网格（`f5/X.java` case 0）只发 `ImageId` + `ThumbnailCategory` 两个字段；
+    /// - 连拍组（`Y5/C1002d.java` case 2）才追加 `BurstId`；
+    /// - 大图预览（`widget/L0.java`）仅在 `BurstId != "-1"` 时才带上该字段。
+    ///
+    /// 相机对带 `BurstId` 但该条目并非连拍帧的请求会卡住直到超时，
+    /// 因此必须按条目来源区分，不能无条件透传 `item.burstID`。
     let burstID: String?
 
     enum CodingKeys: String, CodingKey {

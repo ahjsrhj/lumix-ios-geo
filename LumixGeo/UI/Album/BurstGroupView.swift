@@ -74,7 +74,9 @@ struct BurstGroupView: View {
                                     AlbumGridCell(
                                         item: frame,
                                         isSelected: selection.contains(frame.imageID),
-                                        isSelecting: true
+                                        isSelecting: true,
+                                        // 连拍组内的帧必须携带 BurstId，否则相机会卡到超时。
+                                        isBurstFrame: true
                                     )
                                     .onTapGesture {
                                         toggleSelection(frame)
@@ -140,7 +142,8 @@ struct BurstGroupView: View {
                     item: frame,
                     preferredJPEGSize: preferredJPEGSize,
                     saveToPhotoLibrary: saveToPhotoLibrary,
-                    preferLightShare: preferLightShare
+                    preferLightShare: preferLightShare,
+                    isBurstFrame: true
                 )
                 .environmentObject(coordinator)
             }

@@ -388,9 +388,14 @@ final class CameraAlbumService: ObservableObject {
     }
 
     /// 异步拉取、离线程预解码并缓存缩略图（`category == 1` 为列表缩略图，`category == 0` 为高清预览缩略图）。
+    ///
+    /// - Parameter isBurstFrame: 该条目是否来自连拍组展开后的帧。
+    ///   只有连拍帧才允许携带 `BurstId`；相册网格条目即使自身有 `burstID` 也不能带，
+    ///   否则相机会一直卡到请求超时（详见 `CameraThumbnailRequest` 注释中的反编译证据）。
     func thumbnailImage(
         for item: CameraGalleryItem,
-        category: Int = 1
+        category: Int = 1,
+        isBurstFrame: Bool = false
     ) async -> UIImage? {
         let key = thumbnailCacheKey(for: item, category: category)
         let targetCache = cache(for: category)
@@ -416,10 +421,11 @@ final class CameraAlbumService: ObservableObject {
 
         let data: Data
         do {
-            data = try await httpClient.fetchThumbnail(
+            data = try await Self.fetchThumbnailWithRetry(
+                httpClient: httpClient,
                 imageID: item.imageID,
                 category: category,
-                burstID: item.burstID
+                burstID: isBurstFrame ? item.burstID : nil
             )
             await thumbnailSemaphore.release()
         } catch {
@@ -445,11 +451,20 @@ final class CameraAlbumService: ObservableObject {
     }
 
     /// 加载预览图：优先获取更清晰版本（`ThumbnailCategory=0`）；若无则回退下载原图到临时文件解码并立即清理。
-    func loadPreviewImage(for item: CameraGalleryItem) async -> PreviewImageResult {
+    ///
+    /// - Parameter isBurstFrame: 该条目是否来自连拍组展开后的帧，决定高清缩略图请求是否携带 `BurstId`。
+    func loadPreviewImage(
+        for item: CameraGalleryItem,
+        isBurstFrame: Bool = false
+    ) async -> PreviewImageResult {
         if let cachedOriginal = previewImageCache.object(forKey: originalPreviewCacheKey(for: item)) {
             return PreviewImageResult(image: cachedOriginal, source: .original)
         }
-        if let hdImage = await thumbnailImage(for: item, category: 0) {
+        if let hdImage = await thumbnailImage(
+            for: item,
+            category: 0,
+            isBurstFrame: isBurstFrame
+        ) {
             return PreviewImageResult(image: hdImage, source: .hdPreview)
         }
         if let original = await loadOriginalPreviewImage(for: item) {
@@ -900,6 +915,38 @@ final class CameraAlbumService: ObservableObject {
     }
 
     // MARK: - 内部辅助
+
+    /// 缩略图拉取带一次重试。
+    ///
+    /// 相机嵌入式 HTTPS 服务在并发缩略图请求下偶尔会卡到超时（真机日志 2026-12-09 22:39
+    /// 「加载缩略图：The request timed out」）。这类失败链路与鉴权均正常，
+    /// 直接放弃会让网格永久停在骨架屏，因此退避后重试一次。
+    private static func fetchThumbnailWithRetry(
+        httpClient: CameraHTTPSClient,
+        imageID: String,
+        category: Int,
+        burstID: String?
+    ) async throws -> Data {
+        do {
+            return try await httpClient.fetchThumbnail(
+                imageID: imageID,
+                category: category,
+                burstID: burstID
+            )
+        } catch {
+            guard !CameraHTTPSClient.isCancellation(error),
+                  !CameraHTTPSClient.isLinkFailure(error),
+                  !Task.isCancelled else {
+                throw error
+            }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            return try await httpClient.fetchThumbnail(
+                imageID: imageID,
+                category: category,
+                burstID: burstID
+            )
+        }
+    }
 
     /// 通信类错误统一上报：Wi-Fi 管理器会探测相机是否仍在网，不可达时回落到「相机已断开」并给出重连入口。
     private func reportLinkFailureIfNeeded(_ error: Error?, context: String) {

@@ -1013,6 +1013,8 @@ struct AlbumGridCell: View {
     let item: CameraGalleryItem
     let isSelected: Bool
     let isSelecting: Bool
+    /// 是否为连拍组展开后的帧：只有连拍帧的缩略图请求才允许携带 `BurstId`。
+    var isBurstFrame: Bool = false
 
     @State private var thumbnail: UIImage?
 
@@ -1087,7 +1089,8 @@ struct AlbumGridCell: View {
             }
             guard let loaded = await coordinator.albumService.thumbnailImage(
                 for: item,
-                category: 1
+                category: 1,
+                isBurstFrame: isBurstFrame
             ) else {
                 return
             }

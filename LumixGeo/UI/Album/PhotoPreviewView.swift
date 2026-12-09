@@ -10,6 +10,8 @@ struct PhotoPreviewView: View {
     var preferredJPEGSize: CameraImageSize = .original
     var saveToPhotoLibrary: Bool = true
     var preferLightShare: Bool = true
+    /// 是否为连拍组展开后的帧：决定高清缩略图请求是否携带 `BurstId`。
+    var isBurstFrame: Bool = false
 
     @Namespace private var previewNamespace
     @State private var image: UIImage?
@@ -274,7 +276,10 @@ struct PhotoPreviewView: View {
             isPreviewLoading = false
         }
         isUpgradingPreview = true
-        let result = await coordinator.albumService.loadPreviewImage(for: item)
+        let result = await coordinator.albumService.loadPreviewImage(
+            for: item,
+            isBurstFrame: isBurstFrame
+        )
         guard !Task.isCancelled else {
             return
         }

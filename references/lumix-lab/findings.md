@@ -80,6 +80,28 @@
 
 ---
 
+## 2.2 缩略图请求的 `BurstId` 规则（关键）
+
+**【静态】** `BurstId` **不能无条件透传**，必须按条目来源区分：
+
+| 场景 | 请求 JSON 字段 | 证据位置 |
+| --- | --- | --- |
+| 相册网格缩略图 | 仅 `ImageId` + `ThumbnailCategory`（**无 `BurstId`**） | `f5/X.java` case 0 |
+| 连拍组内帧缩略图 | `ImageId` + `ThumbnailCategory` + `BurstId` | `Y5/C1002d.java` case 2 |
+| 大图预览（category 0） | 仅当 `BurstId != "-1"` 时才带 | `com/panasonic/jp/lumixlab/widget/L0.java:377` |
+
+Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBurstId`；
+连拍组（`e5/C1854s.java:83`）才调用。预览用 `"-1"` 作为「无连拍」的哨兵值
+（`L0.java:252`），请求前再判断是否省略。
+
+**【实测】** 违反该规则会导致相机**卡到请求超时**而非报错：
+2026-12-09 22:39 日志中「加载缩略图：The request timed out」即为此因。
+
+**我方修复**：`thumbnailImage` / `loadPreviewImage` 新增 `isBurstFrame` 参数，
+仅连拍组展开后的帧才携带 `BurstId`，相册网格条目一律省略。
+
+---
+
 ## 3. 存储卡槽
 
 ### 3.1 接口存在，但该机型无卡槽概念
@@ -119,3 +141,5 @@
 | 2026-12-09 | 通信失败只需写 `lastError` | 新增 `linkLost` 态 + 重连入口 | 用户真机日志：相册失败后无断连提示、无重连口子 |
 | 2026-12-09 | 判断取消只判 `CancellationError` | 必须同时判 `URLError(.cancelled)` | `URLSession` 取消抛的是后者，导致关闭预览被误记为通信失败 |
 | 2026-12-09 | 401 无需特殊处理 | 401 必须清空 authToken | 对齐 `h6/h.java:b()` / `L5/g.java`（见 1.3） |
+| 2026-12-09 | 缩略图请求可无条件透传 `item.burstID` | 只有连拍组内帧才带 `BurstId`，网格条目必须省略 | `f5/X.java` vs `Y5/C1002d.java`（见 2.2）；真机表现为请求卡到超时 |
+| 2026-12-09 | 超时 / 5xx 视为断链 | 超时与 5xx 只算 busy，链路与鉴权均正常 | 真机日志 22:39：缩略图超时触发误判，整段相册会话被清空 |
