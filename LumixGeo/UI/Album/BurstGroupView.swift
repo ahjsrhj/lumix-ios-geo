@@ -50,15 +50,15 @@ struct BurstGroupView: View {
                                 count: 9
                             )
                         } else if frames.isEmpty {
-                            ContentUnavailableView(
-                                "未能读取连拍帧",
-                                systemImage: "exclamationmark.triangle",
-                                description: Text(
+                            ContentUnavailableView {
+                                Label("未能读取连拍帧", systemImage: "exclamationmark.triangle")
+                            } description: {
+                                Text(
                                     loadFailed
                                         ? "相机可能已断开 Wi-Fi 连接。"
                                         : "该连拍组没有可展开的帧。"
                                 )
-                            ) {
+                            } actions: {
                                 if loadFailed {
                                     Button("重试") {
                                         Task { await load() }
