@@ -13,6 +13,9 @@ enum CameraWiFiState: Equatable {
     case probingGateway
     case authenticating
     case ready
+    /// 相机热点 / 鉴权曾经可用，但链路已被确认中断（相机断电、热点被关、系统切走 Wi-Fi）。
+    /// 与 `.idle` 区分开：界面需要明确告诉用户「相机已断开」并提供重连入口。
+    case linkLost
     case failed(String)
 
     var displayName: String {
@@ -33,6 +36,8 @@ enum CameraWiFiState: Equatable {
             return "正在鉴权"
         case .ready:
             return "相机 Wi-Fi 已就绪"
+        case .linkLost:
+            return "相机连接已中断"
         case .failed(let message):
             return message
         }
@@ -61,6 +66,20 @@ final class CameraWiFiManager: ObservableObject {
 
     private var apStateWaitTask: Task<Void, Never>?
     private var didObserveAPEnabled = false
+    private var linkCheckTask: Task<Void, Never>?
+    /// 系统网络可达性监听：对应 LUMIX Lab 的 `ConnectivityManager.NetworkCallback`。
+    ///
+    /// LUMIX Lab 3.1.0 反编译确认它**没有任何 HTTP 轮询看门狗**，断链完全由系统网络事件驱动：
+    /// - `I5/b.java` / `z5/C3984s2.java`：`NetworkCallback.onLost` → 清 authToken、置 `WIFI_UNCONNECTED`、清相册缓存；
+    /// - `z5/A2.java`：`WIFI_STATE_CHANGED`（`wifi_state == 3` 已关闭）广播；
+    /// - `MainActivity.java:184` `f0()`：BLE 断开时连带拆除 Wi-Fi 会话。
+    ///
+    /// 因此这里用 `NWPathMonitor` 取代轮询：系统级事件零开销，也不会在批量下载期间
+    /// 额外插入请求打断相机的嵌入式 HTTPS 服务。
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "lumixgeo.wifi.path")
+    /// 最近一次已知的网络可达性，避免同一事件重复处理。
+    private var isNetworkReachable = true
 
     init(
         sessionManager: CameraSessionManager,
@@ -79,10 +98,12 @@ final class CameraWiFiManager: ObservableObject {
 
     /// 上一次建链失败，允许用户重新点击「连接相机相册」重试。
     var isFailedState: Bool {
-        if case .failed = state {
+        switch state {
+        case .failed, .linkLost:
             return true
+        default:
+            return false
         }
-        return false
     }
 
     // MARK: - 连接
@@ -107,6 +128,12 @@ final class CameraWiFiManager: ObservableObject {
 
         lastError = nil
         requiresManualJoin = false
+        linkCheckTask?.cancel()
+        linkCheckTask = nil
+        stopNetworkMonitoring()
+        // 重新建链前必须清掉上一轮的鉴权令牌与在飞请求，否则会带着失效 token 直接失败。
+        httpClient.reset()
+        gatewayHost = nil
         sessionManager.beginInAppWiFiWorkflow(reason: "用户点击连接相机相册")
         state = .readingCredentials
 
@@ -160,6 +187,9 @@ final class CameraWiFiManager: ObservableObject {
     func disconnect() {
         apStateWaitTask?.cancel()
         apStateWaitTask = nil
+        linkCheckTask?.cancel()
+        linkCheckTask = nil
+        stopNetworkMonitoring()
 
         let ssid = credentials?.ssid
         Task { [weak self] in
@@ -183,12 +213,163 @@ final class CameraWiFiManager: ObservableObject {
                 NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
             }
             self.gatewayHost = nil
+            self.lastError = nil
+            self.requiresManualJoin = false
             self.state = .idle
             self.sessionManager.endInAppWiFiWorkflow(reason: "用户断开相机 Wi-Fi")
         }
     }
 
     // MARK: - 内部流程
+
+    /// 启动系统网络可达性监听（对应 LUMIX Lab 的 `NetworkCallback`）。
+    ///
+    /// 只在会话就绪期间开启；系统判定 Wi-Fi 不可用时立刻回落到「相机已断开」。
+    private func startNetworkMonitoring() {
+        guard pathMonitor == nil else {
+            return
+        }
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isReachable = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    return
+                }
+                guard isReachable != self.isNetworkReachable else {
+                    return
+                }
+                self.isNetworkReachable = isReachable
+                guard !isReachable, self.state == .ready else {
+                    return
+                }
+                self.handleCameraLinkLost(reason: "系统网络不可达")
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        eventLog.log(
+            "已开启系统网络可达性监听（对应 LUMIX Lab 的 NetworkCallback.onLost）。",
+            level: .debug,
+            category: "Wi-Fi"
+        )
+    }
+
+    private func stopNetworkMonitoring() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        isNetworkReachable = true
+    }
+
+    /// 相册层上报「与相机通信失败」时调用：探测相机是否仍在网，不可达则立刻回落到断连态。
+    ///
+    /// 之前的问题：相册请求失败只写入 `lastError`，Wi-Fi 状态仍停留在 `.ready`，
+    /// 界面既没有回到「相机已断开」，也没有任何重连入口，用户只能杀进程重开。
+    func reportCommunicationFailure(reason: String) {
+        guard state == .ready else {
+            return
+        }
+        linkCheckTask?.cancel()
+        linkCheckTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            let status = await self.verifyCameraLink()
+            guard !Task.isCancelled else {
+                return
+            }
+            self.linkCheckTask = nil
+            switch status {
+            case .healthy, .busy:
+                self.eventLog.log(
+                    "相机通信异常（\(reason)）后复检通过，链路仍然可用，保留当前相册会话。",
+                    level: .debug,
+                    category: "Wi-Fi"
+                )
+                return
+            case .lost:
+                self.handleCameraLinkLost(reason: "\(reason)后复检失败")
+            }
+        }
+    }
+
+    /// 链路复检结论。
+    enum CameraLinkStatus {
+        /// 相机在网且鉴权仍然有效。
+        case healthy
+        /// 相机在网但暂时繁忙（请求超时 / 传输中被打断），不应判定为掉线。
+        case busy
+        /// 相机已确认不在网，或鉴权已失效。
+        case lost
+    }
+
+    /// 复检相机链路：TCP:443 不可达即判定掉线；可达时再用轻量 `media/gallery/count` 校验鉴权。
+    ///
+    /// 关键点：相机嵌入式 HTTPS 服务在批量下载期间可能超时，因此「超时」只能算 busy，
+    /// 否则会把正常的繁忙误判为掉线并强行打断用户正在进行的传输。
+    ///
+    /// 这只是**被动兜底**：常态断链由 `NWPathMonitor`（对应 LUMIX Lab 的 `NetworkCallback.onLost`）
+    /// 主动上报，只有相册请求真实失败时才会走到这里做一次性确认，不做周期性轮询。
+    private func verifyCameraLink() async -> CameraLinkStatus {
+        let host = gatewayHost ?? "192.168.54.1"
+        guard await Self.canReach(host: host, timeout: 2) else {
+            return .lost
+        }
+        do {
+            _ = try await httpClient.fetchCount()
+            return .healthy
+        } catch {
+            if Self.isTransientBusyError(error) {
+                return .busy
+            }
+            if CameraHTTPSClient.isLinkFailure(error) {
+                return .lost
+            }
+            // 业务层拒绝（例如相机正在处理其他请求）不代表链路断开。
+            return .busy
+        }
+    }
+
+    /// 请求超时 / 连接被相机主动重置属于「相机繁忙」，不计入掉线。
+    private static func isTransientBusyError(_ error: Error) -> Bool {
+        guard let urlError = Self.underlyingURLError(error) else {
+            return false
+        }
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func underlyingURLError(_ error: Error) -> URLError? {
+        if let urlError = error as? URLError {
+            return urlError
+        }
+        if case CameraHTTPError.transport(let underlying) = error {
+            return underlying as? URLError
+        }
+        return nil
+    }
+
+    /// 相机链路已确认中断：清理会话并回落到「相机已断开」态，界面给出重连入口。
+    private func handleCameraLinkLost(reason: String) {
+        stopNetworkMonitoring()
+        linkCheckTask?.cancel()
+        linkCheckTask = nil
+        eventLog.log(
+            "相机 Wi-Fi 链路已中断（\(reason)），相册回落到断连态并等待用户重连。",
+            level: .error,
+            category: "Wi-Fi"
+        )
+        httpClient.reset()
+        gatewayHost = nil
+        requiresManualJoin = false
+        state = .linkLost
+        lastError = "相机连接已中断：\(reason)。请确认相机 Wi-Fi 热点仍在开启状态后点击「重新连接相机」。"
+        sessionManager.endInAppWiFiWorkflow(reason: "相机 Wi-Fi 链路中断")
+    }
 
     private func requestCameraAP() {
         state = .requestingAP
@@ -320,8 +501,13 @@ final class CameraWiFiManager: ObservableObject {
                 uuid: sessionManager.clientUUID.uuidString,
                 friendlyName: deviceName.isEmpty ? "Lumix Geo" : deviceName
             )
+            lastError = nil
+            requiresManualJoin = false
+            linkCheckTask?.cancel()
+            linkCheckTask = nil
             state = .ready
             sessionManager.markInAppWiFiConnected(reason: "HTTPS 鉴权成功")
+            startNetworkMonitoring()
             eventLog.log(
                 "相机相册鉴权成功（Authorization 头格式：\(httpClient.authorizationHeaderFormat)）。",
                 category: "Wi-Fi"
@@ -428,6 +614,9 @@ final class CameraWiFiManager: ObservableObject {
     }
 
     private func fail(_ message: String) {
+        stopNetworkMonitoring()
+        linkCheckTask?.cancel()
+        linkCheckTask = nil
         lastError = message
         state = .failed(message)
         eventLog.log(message, level: .error, category: "Wi-Fi")
@@ -446,14 +635,18 @@ extension CameraWiFiManager: LumixBLEEventObserver {
         didChangeConnectionState state: LumixBLEConnectionState
     ) {
         switch state {
-        case .idle, .paused, .bluetoothUnavailable, .waitingForCamera:
+        case .idle, .paused, .bluetoothUnavailable:
             if self.state != .idle {
                 apStateWaitTask?.cancel()
                 apStateWaitTask = nil
+                linkCheckTask?.cancel()
+                linkCheckTask = nil
+                stopNetworkMonitoring()
                 httpClient.reset()
                 gatewayHost = nil
                 self.state = .idle
                 requiresManualJoin = false
+                sessionManager.endInAppWiFiWorkflow(reason: "蓝牙连接已中断")
             }
         default:
             break

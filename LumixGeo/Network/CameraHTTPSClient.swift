@@ -37,6 +37,31 @@ enum CameraHTTPError: LocalizedError {
             return "与相机通信失败：\(error.localizedDescription)"
         }
     }
+
+    /// 是否属于「链路不可用」类错误（相机断电 / 热点消失 / Wi-Fi 被系统切走 / 鉴权失效）。
+    ///
+    /// 这类错误说明相册会话已经不可继续，相册层必须立刻回落到「相机已断开」并给出重连入口，
+    /// 而不是让界面停留在「加载失败」但仍显示旧数据的假在线状态。
+    var isLinkFailure: Bool {
+        switch self {
+        case .notAuthenticated, .invalidBaseURL, .certificateMismatch:
+            return true
+        case .httpStatus(let status):
+            return status == 401 || status == 403 || status >= 500
+        case .transport(let error):
+            return CameraHTTPSClient.isLinkFailure(error)
+        case .malformedResponse, .decodingFailed, .cameraRejected:
+            return false
+        }
+    }
+
+    /// 是否属于「请求被主动取消」（视图销毁 / 用户取消 / 会话重置），不应记为通信故障。
+    var isCancellation: Bool {
+        guard case .transport(let error) = self else {
+            return false
+        }
+        return CameraHTTPSClient.isCancellation(error)
+    }
 }
 
 /// 相机 HTTPS 客户端：TLS 叶证书 SHA-256 指纹 Pinning + `'Bearer <token>'` 鉴权头。
@@ -93,6 +118,65 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         session.getAllTasks { tasks in
             tasks.forEach { $0.cancel() }
         }
+    }
+
+    /// 判断任意错误是否属于「相机链路不可用」（用于相册层统一触发断链回落）。
+    static func isLinkFailure(_ error: Error) -> Bool {
+        // 用户 / 视图主动取消不算断链，否则返回列表或关闭预览都会被误判成相机掉线。
+        if isCancellation(error) {
+            return false
+        }
+        if let cameraError = error as? CameraHTTPError {
+            return cameraError.isLinkFailure
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut,
+                 .cannotFindHost,
+                 .cannotConnectToHost,
+                 .networkConnectionLost,
+                 .notConnectedToInternet,
+                 .dataNotAllowed,
+                 .internationalRoamingOff,
+                 .secureConnectionFailed,
+                 .serverCertificateUntrusted,
+                 .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid,
+                 .clientCertificateRejected,
+                 .clientCertificateRequired,
+                 .appTransportSecurityRequiresSecureConnection,
+                 .cannotParseResponse,
+                 .badServerResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        if error is CancellationError {
+            return false
+        }
+        // 其余 Foundation 传输错误（NSURLErrorDomain 包装等）一律按断链处理，避免假在线。
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain
+    }
+
+    /// 判断任意错误是否属于「主动取消」。
+    ///
+    /// `URLSession` 在任务被取消时抛的是 `URLError(.cancelled)`，会被包装成 `.transport`；
+    /// 相册层若只判断 `CancellationError`，就会把「返回列表 / 关闭预览」误记为「与相机通信失败」。
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let cameraError = error as? CameraHTTPError {
+            return cameraError.isCancellation
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
     }
 
     // MARK: - 鉴权
@@ -428,6 +512,12 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                 )
             }
 
+            // 对齐 LUMIX Lab：任何响应（含 body 内 ResponseCode）返回 401 时立即清空鉴权令牌，
+            // 避免后续请求继续带着已失效的 token 空转（`L5/g.java`、`h6/h.java:b()` 均如此处理）。
+            if requiresAuth, http.statusCode == 401 {
+                authToken = nil
+            }
+
             guard (200...299).contains(http.statusCode) else {
                 throw CameraHTTPError.httpStatus(http.statusCode)
             }
@@ -444,6 +534,10 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
             return
         }
         if let code = header.responseCode, code != 0, code != 200 {
+            // 对齐 LUMIX Lab：body 内 ResponseCode=401 同样清空令牌（`L5/g.java` 等回调）。
+            if code == 401 {
+                authToken = nil
+            }
             throw CameraHTTPError.cameraRejected(
                 code: code,
                 messages: header.messages.map { [$0] } ?? []

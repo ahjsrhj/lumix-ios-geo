@@ -16,3 +16,4 @@ Payload/
 # 第三方官方样本与反编译产物（仅供本地协议研究，不提交版本库）
 references/**/*.apk
 references/**/decompiled/
+references/**/decompiled-legacy/

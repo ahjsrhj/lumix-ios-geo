@@ -1,0 +1,121 @@
+# LUMIX Lab 3.1.0 反编译结论汇总
+
+> 证据等级标注：
+> - **【静态】** 反编译代码可证（附类/方法位置）；
+> - **【实测】** 真机日志或 EXIF 验证（附机型固件）；
+> - **【推断】** 尚未证实，需真机确认。
+>
+> 产物位置：`references/lumix-lab/decompiled/`（完整 jadx 产物，约 13495 个 `.java`，已 gitignore）。
+> 复现方式见 [`获取与分析状态.md`](获取与分析状态.md) 与仓库根目录 [`AGENTS.md`](../../AGENTS.md) 第 3 节。
+
+---
+
+## 1. 相册 / Wi-Fi 会话的断链检测机制
+
+### 1.1 结论：Lumix Lab **没有任何 HTTP 轮询看门狗**
+
+**【静态】** 断链完全由系统网络事件与 BLE 状态驱动，代码中不存在周期性 HTTP 探测。
+
+| 触发源 | 处理逻辑 | 证据位置 |
+| --- | --- | --- |
+| 系统网络丢失 | `NetworkCallback.onLost` → 清 authToken、置 `WIFI_UNCONNECTED`、清空相册缓存 Map | `I5/b.java`、`z5/C3984s2.java` |
+| 系统 Wi-Fi 关闭 | 广播 `WIFI_STATE_CHANGED`，`wifi_state == 3` 判定已关闭 | `z5/A2.java` |
+| BLE 断开 | `MainActivity.f0()` → 断开网络绑定、清凭证、置 `WIFI_UNCONNECTED` | `MainActivity.java:184` |
+| 网络不可用 | `NetworkCallback.onUnavailable` → 弹重连引导 | `z5/C3984s2.java` |
+| 响应 401 | 清空 authToken（见 1.3） | `L5/g.java`、`h6/h.java:b()` |
+
+排查方法（供参考）：搜 `postDelayed` / `scheduleAtFixedRate` / `ScheduledExecutor` / `Timer(` 后逐个确认，
+命中的均为一次性超时、UI 动画或连接等待，**没有**周期性健康探测。
+
+### 1.2 我方实现映射
+
+- `LumixGeo/Services/CameraWiFiManager.swift`：`NWPathMonitor` 对应 `NetworkCallback.onLost`；
+  BLE 断开回调对应 `MainActivity.f0()`。
+- **禁止**再引入周期性 `media/gallery/count` 探测 —— 相机嵌入式 HTTPS 服务脆弱，
+  额外请求会打断正在进行的批量下载。
+
+### 1.3 401 处理
+
+**【静态】** 任何响应返回 401 都立即清空 authToken，包含两种来源：
+
+- HTTP 状态码 401：`h6/h.java` 的 `b(Throwable)`；
+- body 内 `Header.ResponseCode == 401`：`L5/g.java` 等各接口回调。
+
+**我方原先缺失该行为，已补**：`CameraHTTPSClient.performRequest` 与 `validate(header:)` 两处清 token，
+避免后续请求带着失效 token 空转。
+
+### 1.4 超时配置
+
+**【静态】** `h6/h.java` 中所有客户端 connect / read / write 超时统一 15 秒，**无重试**：
+
+- `h6/h.java:f()` / `i()` / `h()` / `d()` / `j()`：`q0Var.a(15L, SECONDS)` 等。
+- 我方 `timeoutIntervalForRequest = 15` 与之一致。
+
+### 1.5 相机 AP 拉起与等待
+
+**【静态】** `CameraWifiConnectFragment.onViewCreated` 写 `ACTION_MODE` 后，
+通过 LiveData 观察 `AP_STATE`；`F()` 中另有 30 秒兜底 `postDelayed`。
+
+---
+
+## 2. HTTPS 接口清单
+
+**【静态】** `h6/InterfaceC2329a.java`（Retrofit）。相册相关：
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `auth` | POST | 鉴权，返回 `AuthToken` |
+| `media/gallery/count` | POST | 条目总数（`C` 带 body / `c0` 空 body） |
+| `media/gallery/info` | POST | 分页列表 |
+| `media/gallery/thumbnail` | POST | 缩略图（`@Streaming`） |
+| `media/gallery/current-sd` | POST | 切卡（见 3.1） |
+| `media/burst/info` | POST | 连拍帧 |
+| `media/image` | POST | 原图，支持 `Range`（`@Streaming`） |
+| `remote/camcmd` | POST | 相机指令（如 `wifioff`） |
+
+### 2.1 鉴权头格式
+
+**【静态 + 实测】** `Authorization` 值带英文单引号包裹：`'Bearer <token>'`。
+`h6/h.java` 另有无引号变体（`h6/e.java` 拦截器），我方保留 401 后自动切换一次重试。
+
+---
+
+## 3. 存储卡槽
+
+### 3.1 接口存在，但该机型无卡槽概念
+
+**【静态】** `media/gallery/current-sd` 端点确实存在（`InterfaceC2329a.java:Q`），
+`L5/g.java` 判定成功条件为 `ResponseCode == 200 && Data.Result == 0`；
+返回体只有 `Result`，**不回传当前卡槽名**。
+
+**【实测】** DC-S9 上切换 SD2 / SSD 后列表内容不随切换变化，切卡无效。
+
+**结论**：相册不暴露任何卡槽切换入口，`CameraAlbumService.selectSD` 保持 private，
+仅在会话初始化时固定调用一次。控制页"存储卡槽"展示的是 BLE 特征
+`SD_CARD_SLOTS_INFO`（`H5/a.java` 映射 `d6bbd828-eb91-4b00-acfc-b2c5821ff0f7`）读回的硬件状态，
+属事实展示而非切换能力。
+
+---
+
+## 4. BLE 协议（摘录，详见 `ble-gps-protocol.md`）
+
+**【静态】** UUID→名称映射见 `H5/a.java`（含 `WIFI_PASSWORD`、`INITIAL_INFORM`、`APP_INFO`、
+`FRIENDLY_NAME`、`APP_UUID`、`ACTION_MODE`、`AP_STATE`、`SD_CARD_SLOTS_INFO`、`GPS_INFORMATION` 等）。
+
+**【实测】** DC-S9 FW 2.01：
+
+- 不支持 BLE SMP Bonding，重启会轮换随机地址（RPA）；
+- `AccessorySetupKit` 无法建立 GATT 连接（`ASErrorDomain 150`），必须用标准 `CoreBluetooth`；
+- `AP_STATE = 0x01` 表示相机手动开启 Wi-Fi；此时 BLE 继续占用会导致其他 Wi-Fi 客户端
+  `req_acc_e` 收到 `err_others_requesting`。
+
+---
+
+## 5. 结论变更记录
+
+| 日期 | 原结论 | 新结论 | 依据 |
+| --- | --- | --- | --- |
+| 2026-12-09 | 相册需 8 秒周期性 `media/gallery/count` 探活 | **删除轮询**，改用 `NWPathMonitor` 系统事件 | 完整反编译确认 Lab 无任何 HTTP 轮询（见 1.1） |
+| 2026-12-09 | 通信失败只需写 `lastError` | 新增 `linkLost` 态 + 重连入口 | 用户真机日志：相册失败后无断连提示、无重连口子 |
+| 2026-12-09 | 判断取消只判 `CancellationError` | 必须同时判 `URLError(.cancelled)` | `URLSession` 取消抛的是后者，导致关闭预览被误记为通信失败 |
+| 2026-12-09 | 401 无需特殊处理 | 401 必须清空 authToken | 对齐 `h6/h.java:b()` / `L5/g.java`（见 1.3） |

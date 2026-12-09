@@ -36,7 +36,8 @@ struct MainTabView: View {
             }
         }
         .tint(.accentColor)
-        .tabBarMinimizeBehavior(.onScrollDown)
+        // Dock 必须常驻：相册长列表上下滑动时也不允许自动收起，保证「定位 / 控制 / 相册」随时可点。
+        .tabBarMinimizeBehavior(.never)
         .sheet(isPresented: $showingPairing) {
             PairingView()
                 .environmentObject(coordinator)

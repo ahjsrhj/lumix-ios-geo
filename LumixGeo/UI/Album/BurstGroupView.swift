@@ -270,7 +270,9 @@ struct BurstGroupView: View {
         let loaded = await coordinator.albumService.fetchBurstFrames(
             for: item,
             startIndex: 0,
-            limit: max(item.burstCount ?? 50, 50)
+            limit: max(item.burstCount ?? 50, 50),
+            // 连拍组列表自身可能已包含同 ImageId 的条目，避免展开后出现重复 ID。
+            existingIDs: []
         )
         frames = loaded
         loadFailed = loaded.isEmpty && coordinator.albumService.lastError != nil

@@ -30,7 +30,6 @@ struct CameraAlbumView: View {
     @State private var preferredJPEGSize: CameraImageSize = .original
     @State private var saveToPhotoLibrary = true
     @State private var preferLightShare = true
-    @State private var showingProtocolNotice = false
     @State private var showingDisconnectConfirmation = false
 
     private let columns = [
@@ -96,11 +95,6 @@ struct CameraAlbumView: View {
                 ActivityShareSheet(urls: batch.urls)
             }
             .cameraShareSheet($shareBatch, albumService: coordinator.albumService)
-            .alert("相机卡只读", isPresented: $showingProtocolNotice) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                Text("Panasonic LUMIX Lab 协议未开放相机存储卡写入 / 删除指令，App 只能浏览、下载与临时分享。删除卡内原片需在相机机身操作。")
-            }
             .confirmationDialog(
                 "断开相机 Wi-Fi？",
                 isPresented: $showingDisconnectConfirmation,
@@ -233,6 +227,9 @@ struct CameraAlbumView: View {
         case .manualJoinRequired:
             manualJoinCard
                 .padding(.horizontal)
+        case .linkLost:
+            linkLostCard
+                .padding(.horizontal)
         case .idle, .failed:
             connectCard
                 .padding(.horizontal)
@@ -240,6 +237,42 @@ struct CameraAlbumView: View {
             progressCard
                 .padding(.horizontal)
         }
+    }
+
+    /// 相机链路已确认中断：明确告知「相机已断开」并给出重连入口，而不是让界面卡在「加载失败」。
+    private var linkLostCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GlassCardHeader("相机已断开", systemImage: "wifi.slash")
+
+            Text(
+                coordinator.wifiManager.lastError
+                    ?? "与相机的 Wi-Fi 通信已中断，相册内容已清空。请确认相机 Wi-Fi 热点仍处于开启状态后重新连接。"
+            )
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                coordinator.connectCameraAlbum()
+            } label: {
+                Label("重新连接相机", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+            .disabled(coordinator.connectionState != .ready)
+
+            Button {
+                coordinator.disconnectCameraAlbum()
+            } label: {
+                Text("关闭相机 Wi-Fi 并恢复定位")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+        }
+        .padding()
+        .liquidGlassCard()
     }
 
     private var connectCard: some View {
@@ -266,16 +299,6 @@ struct CameraAlbumView: View {
             .buttonStyle(.glassProminent)
             .controlSize(.large)
             .disabled(coordinator.connectionState != .ready)
-
-            Button {
-                showingProtocolNotice = true
-            } label: {
-                Label("为什么不能删除相机卡照片？", systemImage: "info.circle")
-                    .font(.footnote)
-                    .frame(minHeight: 44, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
         }
         .padding()
         .liquidGlassCard()
@@ -384,33 +407,6 @@ struct CameraAlbumView: View {
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     Menu {
-                        ForEach(coordinator.albumService.availableSlots, id: \.self) { slot in
-                            Button {
-                                Task {
-                                    await coordinator.albumService.selectSD(slot)
-                                }
-                            } label: {
-                                if coordinator.albumService.currentSD == slot {
-                                    Label(slot, systemImage: "checkmark")
-                                } else {
-                                    Text(slot)
-                                }
-                            }
-                        }
-                    } label: {
-                        Label(
-                            coordinator.albumService.currentSD ?? "卡槽",
-                            systemImage: "memorychip"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(interactive: true)
-                    .glassEffectID("slot", in: albumNamespace)
-
-                    Menu {
                         Button("全部") {
                             Task { await coordinator.albumService.setFilter(.all) }
                         }
@@ -453,12 +449,6 @@ struct CameraAlbumView: View {
                         ))
                         Toggle("下载后写入系统相册", isOn: $saveToPhotoLibrary)
                         Toggle("分享复合格式时仅发成片 (JPEG/HEIF)", isOn: $preferLightShare)
-                        Divider()
-                        Button {
-                            showingProtocolNotice = true
-                        } label: {
-                            Label("为何不可删相机照片", systemImage: "info.circle")
-                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.body.weight(.semibold))
@@ -1031,17 +1021,19 @@ struct AlbumGridCell: View {
             ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 1)
 
         ZStack {
-            Group {
-                if let displayImage {
-                    Image(uiImage: displayImage)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    SkeletonBlock(cornerRadius: 0)
+            // `scaledToFill` 的固有尺寸会大于父级提案，直接 `.frame` 无法真正夹紧，
+            // 必须用「透明底 + overlay + clipped」把图片严格约束在方框内，否则图片会顶出格子。
+            Color.clear
+                .overlay {
+                    if let displayImage {
+                        Image(uiImage: displayImage)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        SkeletonBlock(cornerRadius: 0)
+                    }
                 }
-            }
-            .aspectRatio(1, contentMode: .fit)
-            .clipped()
+                .clipped()
 
             VStack {
                 HStack(alignment: .top, spacing: 4) {
@@ -1078,6 +1070,9 @@ struct AlbumGridCell: View {
             .padding(5)
             .accessibilityHidden(true)
         }
+        // 单元格自身固定为正方形，图片与角标都被约束在方框内。
+        .aspectRatio(1, contentMode: .fit)
+        .clipped()
         .overlay {
             if isSelecting && isSelected {
                 Rectangle()

@@ -48,7 +48,6 @@ final class CameraAlbumService: ObservableObject {
     let eventLog: EventLogStore
 
     @Published private(set) var currentSD: String?
-    @Published private(set) var availableSlots: [String] = ["SD1", "SD2", "SSD"]
     @Published private(set) var totalCount = 0
     @Published private(set) var items: [CameraGalleryItem] = []
     @Published private(set) var isLoading = false
@@ -74,12 +73,17 @@ final class CameraAlbumService: ObservableObject {
     private let pageSize: Int
     private var nextStartIndex: Int?
     private var loadGeneration: UInt64 = 0
+    /// 相机卡槽固定为 SD1：真机验证 SD2 / SSD 切换后列表内容不随切换变化，暴露切换入口只会误导用户。
+    static let fixedSlot = "SD1"
     private let gridImageCache = NSCache<NSString, UIImage>()
     private let previewImageCache = NSCache<NSString, UIImage>()
     private let thumbnailSemaphore = AsyncSemaphore(value: 4)
     private let fileManager = FileManager.default
     /// 正在拉取中的缩略图数量。
     private var pendingThumbnailCount = 0
+    private var cancellables: Set<AnyCancellable> = []
+    /// 已上报过的通信中断时间戳：避免同一轮断链被缩略图并发失败重复触发几十次探测。
+    private var lastLinkFailureReport: Date?
 
     init(
         httpClient: CameraHTTPSClient,
@@ -94,8 +98,42 @@ final class CameraAlbumService: ObservableObject {
         self.eventLog = eventLog
         self.pageSize = max(1, pageSize)
         gridImageCache.countLimit = 300
+        // 缩略图按 480px 解码，单张约 0.4~1 MB；预览图可达 2048~2560px，单张数 MB。
+        // 只靠 countLimit 无法防止相册长时间浏览后内存暴涨导致 App 被系统强杀（表现为「相册加载失败」）。
+        gridImageCache.totalCostLimit = 96 * 1024 * 1024
         previewImageCache.countLimit = 24
+        previewImageCache.totalCostLimit = 72 * 1024 * 1024
         cleanupOrphanedTempDirectories()
+
+        // Wi-Fi 会话一旦离开 `.ready`（相机断连 / 热点消失 / 鉴权失效），相册必须立刻回到空态，
+        // 否则界面会继续展示上一轮的照片并让用户以为「还在连接中」。
+        wifiManager.$state
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] state in
+                Task { @MainActor [weak self] in
+                    guard let self, state != .ready, self.hasSessionState else {
+                        return
+                    }
+                    self.resetSession()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    /// 是否持有需要清理的会话状态（避免每次状态机跳变都做一次临时目录磁盘扫描）。
+    private var hasSessionState: Bool {
+        !items.isEmpty
+            || currentSD != nil
+            || totalCount > 0
+            || lastError != nil
+            || isLoading
+            || isRefreshing
+            || isLoadingMore
+            || pendingThumbnailCount > 0
+            || batchProgress != nil
+            || shareProgress != nil
+            || batchSummary != nil
     }
 
     var canLoadMore: Bool {
@@ -107,8 +145,16 @@ final class CameraAlbumService: ObservableObject {
 
     // MARK: - 卡槽与分页（首屏 20 张从新到旧懒加载）
 
+    /// 确保已选中固定卡槽 SD1（不再暴露切换能力）。
+    func ensureSD1Selected() async {
+        guard currentSD != Self.fixedSlot else {
+            return
+        }
+        await selectSD(Self.fixedSlot)
+    }
+
     /// 切卡：S9 刚切入 Wi-Fi 时卡目录初始化可能延迟，最多退避重试 5 次（与 LUMIX Lab 一致）。
-    func selectSD(_ slot: String) async {
+    private func selectSD(_ slot: String) async {
         loadGeneration &+= 1
         isLoading = true
         defer {
@@ -136,6 +182,7 @@ final class CameraAlbumService: ObservableObject {
             }
         }
         lastError = "切换存储卡失败：\(lastFailure?.localizedDescription ?? "未知错误")"
+        reportLinkFailureIfNeeded(lastFailure, context: "切换存储卡")
     }
 
     /// 刷新最新列表。
@@ -193,6 +240,7 @@ final class CameraAlbumService: ObservableObject {
                 level: .error,
                 category: "相册"
             )
+            reportLinkFailureIfNeeded(error, context: "加载相册列表")
         }
     }
 
@@ -203,9 +251,7 @@ final class CameraAlbumService: ObservableObject {
         }
         eventLog.log("相册鉴权已完成，开始加载相机卡最新 \(pageSize) 项。", category: "相册")
         if currentSD == nil {
-            let insertedSlot = wifiManager.sessionManager.sdCardSlots
-                .first(where: { $0.isInserted && availableSlots.contains($0.name) })?.name
-            await selectSD(insertedSlot ?? availableSlots.first ?? "SD1")
+            await ensureSD1Selected()
             return
         }
         await reload()
@@ -243,6 +289,7 @@ final class CameraAlbumService: ObservableObject {
                 return
             }
             lastError = error.localizedDescription
+            reportLinkFailureIfNeeded(error, context: "加载更早照片")
         }
     }
 
@@ -307,16 +354,25 @@ final class CameraAlbumService: ObservableObject {
     func fetchBurstFrames(
         for item: CameraGalleryItem,
         startIndex: Int = 0,
-        limit: Int = 50
+        limit: Int = 50,
+        existingIDs: Set<String> = []
     ) async -> [CameraGalleryItem] {
         do {
-            return try await httpClient.fetchBurstInfo(
+            let frames = try await httpClient.fetchBurstInfo(
                 imageID: item.imageID,
                 startIndex: startIndex,
                 limit: limit
             )
+            // 连拍组内可能存在同 ImageId 的多帧（相机按连拍序号复用条目），必须按出现顺序去重，
+            // 否则 LazyVGrid 的 ForEach(id:) 会因重复 ID 触发运行时断言并让整页渲染失败。
+            var seen = existingIDs
+            return frames.filter { seen.insert($0.imageID).inserted }
         } catch {
+            if CameraHTTPSClient.isCancellation(error) {
+                return []
+            }
             lastError = error.localizedDescription
+            reportLinkFailureIfNeeded(error, context: "读取连拍帧")
             return []
         }
     }
@@ -368,6 +424,7 @@ final class CameraAlbumService: ObservableObject {
             await thumbnailSemaphore.release()
         } catch {
             await thumbnailSemaphore.release()
+            reportLinkFailureIfNeeded(error, context: "加载缩略图")
             return nil
         }
 
@@ -383,7 +440,7 @@ final class CameraAlbumService: ObservableObject {
         guard !Task.isCancelled, let decoded else {
             return nil
         }
-        targetCache.setObject(decoded, forKey: key)
+        targetCache.setObject(decoded, forKey: key, cost: Self.cacheCost(for: decoded))
         return decoded
     }
 
@@ -441,15 +498,20 @@ final class CameraAlbumService: ObservableObject {
             guard !Task.isCancelled, let decoded else {
                 return nil
             }
-            previewImageCache.setObject(decoded, forKey: key)
+            previewImageCache.setObject(
+                decoded,
+                forKey: key,
+                cost: Self.cacheCost(for: decoded)
+            )
             return decoded
         } catch {
-            if !(error is CancellationError) {
+            if !CameraHTTPSClient.isCancellation(error) {
                 eventLog.log(
                     "加载原图预览失败（\(item.fileName ?? item.imageID)）：\(error.localizedDescription)",
                     level: .warning,
                     category: "相册"
                 )
+                reportLinkFailureIfNeeded(error, context: "加载原图预览")
             }
             return nil
         }
@@ -466,6 +528,7 @@ final class CameraAlbumService: ObservableObject {
 
     func resetSession() {
         loadGeneration &+= 1
+        lastLinkFailureReport = nil
         clearCaches()
         cleanupOrphanedTempDirectories()
         items = []
@@ -560,10 +623,11 @@ final class CameraAlbumService: ObservableObject {
                     }
                 }
                 downloadedURLs.append(destination)
-            } catch is CancellationError {
-                try? fileManager.removeItem(at: shareDir)
-                return nil
             } catch {
+                if CameraHTTPSClient.isCancellation(error) {
+                    try? fileManager.removeItem(at: shareDir)
+                    return nil
+                }
                 try? fileManager.removeItem(at: destination)
                 failedCount += 1
                 eventLog.log(
@@ -571,6 +635,7 @@ final class CameraAlbumService: ObservableObject {
                     level: .warning,
                     category: "相册"
                 )
+                reportLinkFailureIfNeeded(error, context: "准备分享文件")
             }
             shareProgress = Double(index + 1) / totalJobs
         }
@@ -713,12 +778,16 @@ final class CameraAlbumService: ObservableObject {
             return true
         } catch {
             try? fileManager.removeItem(at: temporary)
+            if CameraHTTPSClient.isCancellation(error) {
+                return false
+            }
             lastError = error.localizedDescription
             eventLog.log(
                 "下载 \(request.imageID) 失败：\(error.localizedDescription)",
                 level: .error,
                 category: "相册"
             )
+            reportLinkFailureIfNeeded(error, context: "下载文件")
             if notify {
                 postToast(
                     kind: .failure,
@@ -832,8 +901,33 @@ final class CameraAlbumService: ObservableObject {
 
     // MARK: - 内部辅助
 
+    /// 通信类错误统一上报：Wi-Fi 管理器会探测相机是否仍在网，不可达时回落到「相机已断开」并给出重连入口。
+    private func reportLinkFailureIfNeeded(_ error: Error?, context: String) {
+        guard let error, CameraHTTPSClient.isLinkFailure(error) else {
+            return
+        }
+        let now = Date()
+        if let lastLinkFailureReport, now.timeIntervalSince(lastLinkFailureReport) < 5 {
+            return
+        }
+        lastLinkFailureReport = now
+        eventLog.log(
+            "检测到相机通信异常（\(context)）：\(error.localizedDescription)，开始校验链路。",
+            level: .warning,
+            category: "相册"
+        )
+        wifiManager.reportCommunicationFailure(reason: context)
+    }
+
     private func cache(for category: Int) -> NSCache<NSString, UIImage> {
         category == 1 ? gridImageCache : previewImageCache
+    }
+
+    /// 按像素估算缓存成本（字节），供 `NSCache.totalCostLimit` 精确淘汰。
+    private static func cacheCost(for image: UIImage) -> Int {
+        let scale = image.scale
+        let pixels = image.size.width * scale * image.size.height * scale
+        return Int(max(pixels * 4, 1))
     }
 
     private func thumbnailCacheKey(

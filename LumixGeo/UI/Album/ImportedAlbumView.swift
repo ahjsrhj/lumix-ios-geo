@@ -290,29 +290,30 @@ private struct ImportedGridCell: View {
         let displayImage = thumbnail ?? store.cachedThumbnail(for: asset, maxPixel: 480)
 
         ZStack {
-            Group {
-                if let displayImage {
-                    Image(uiImage: displayImage)
-                        .resizable()
-                        .scaledToFill()
-                } else if !didAttemptLoad {
-                    SkeletonBlock(cornerRadius: 0)
-                } else {
-                    VStack(spacing: 6) {
-                        Image(systemName: asset.cameraMediaType?.isVideo == true
-                              ? "film"
-                              : "doc")
-                            .font(.title3)
-                        Text(asset.cameraMediaType?.displayName ?? "文件")
-                            .font(.caption2)
+            // 与相机卡网格一致：透明底 + overlay + clipped，避免 `scaledToFill` 把图片顶出方框。
+            Color.clear
+                .overlay {
+                    if let displayImage {
+                        Image(uiImage: displayImage)
+                            .resizable()
+                            .scaledToFill()
+                    } else if !didAttemptLoad {
+                        SkeletonBlock(cornerRadius: 0)
+                    } else {
+                        VStack(spacing: 6) {
+                            Image(systemName: asset.cameraMediaType?.isVideo == true
+                                  ? "film"
+                                  : "doc")
+                                .font(.title3)
+                            Text(asset.cameraMediaType?.displayName ?? "文件")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.quaternary)
                     }
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(.quaternary)
                 }
-            }
-            .aspectRatio(1, contentMode: .fit)
-            .clipped()
+                .clipped()
 
             VStack {
                 HStack(alignment: .top) {
@@ -357,6 +358,8 @@ private struct ImportedGridCell: View {
             .padding(5)
             .accessibilityHidden(true)
         }
+        .aspectRatio(1, contentMode: .fit)
+        .clipped()
         .overlay {
             if isSelecting && isSelected {
                 Rectangle()
