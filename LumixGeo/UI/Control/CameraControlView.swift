@@ -11,39 +11,62 @@ struct CameraControlView: View {
 
     @Namespace private var shutterNamespace
     @State private var shutterDragOffset: CGFloat = 0
+    /// 本次拖动是否已判定为纵向滚动或横向回退（避免误触发快门）。
+    @State private var shutterGestureYielded = false
+    @State private var shutterDragEngaged = false
     @State private var bulbElapsed: TimeInterval = 0
     @State private var timerTask: Task<Void, Never>?
-    @State private var isVideoPressed = false
 
     private let lockSlotThreshold: CGFloat = 56
+    private let dragEngageThreshold: CGFloat = 12
+
+    @ScaledMetric(relativeTo: .body) private var shutterOuterSize: CGFloat = 108
+    @ScaledMetric(relativeTo: .body) private var shutterRingSize: CGFloat = 94
+    @ScaledMetric(relativeTo: .body) private var shutterCoreSize: CGFloat = 78
+    @ScaledMetric(relativeTo: .body) private var sideButtonSize: CGFloat = 60
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    GlassTopBar(
-                        showingPairing: $showingPairing,
-                        showingDiagnostics: $showingDiagnostics
-                    )
+            ZStack {
+                NightShootingCanvas()
 
-                    if !coordinator.isPaired {
-                        notPairedCard
-                    } else if coordinator.connectionState != .ready {
-                        waitingCard
-                    } else {
-                        shutterCard
-                        telemetryCard
-                        configurationCard
+                ScrollView {
+                    VStack(spacing: 16) {
+                        if !coordinator.isPaired {
+                            notPairedCard
+                        } else if coordinator.connectionState != .ready {
+                            waitingCard
+                        } else {
+                            shutterCard
+                            telemetryCard
+                            configurationCard
+                        }
                     }
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                 }
-                .padding(.horizontal)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
             }
-            .background(Color.clear.ignoresSafeArea())
+            .environment(\.colorScheme, .dark)
+            .safeAreaInset(edge: .top) {
+                GlassTopBar(
+                    showingPairing: $showingPairing,
+                    showingDiagnostics: $showingDiagnostics
+                )
+                .padding(.horizontal)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+            }
             .navigationTitle("相机控制")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
+            .animation(.snappy, value: coordinator.connectionState)
+            .animation(.snappy, value: coordinator.controlService.state)
+            .animation(.snappy, value: coordinator.controlService.isBulbLocked)
+            .animation(.snappy, value: coordinator.controlService.isRecording)
+            .announceOnChange(of: coordinator.controlService.lastError) {
+                "遥控错误：\($0)"
+            }
             .onAppear {
                 coordinator.controlService.arm()
             }
@@ -76,37 +99,46 @@ struct CameraControlView: View {
                 Text(coordinator.controlService.state.displayName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(shutterStateTint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .liquidGlassCapsule(tint: shutterStateTint)
+                    .background(shutterStateTint.opacity(0.18), in: .capsule)
+                    .accessibilityLabel("遥控状态：\(coordinator.controlService.state.displayName)")
             }
 
-            GlassEffectContainer(spacing: 18) {
-                HStack(spacing: 18) {
+            // 保持录像 - 快门 - 锁槽水平排列，确保向右拖入锁槽方向始终与布局一致。
+            GlassEffectContainer(spacing: 16) {
+                HStack(spacing: 16) {
                     videoButton
                     shutterButton
                     lockSlot
                 }
                 .frame(maxWidth: .infinity)
             }
+            .padding(.vertical, 4)
 
             if coordinator.controlService.isBulbLocked {
                 Label(
-                    "Bulb 已锁定 \(formattedElapsed)",
+                    "Bulb 长曝光锁定中 · \(formattedElapsed)",
                     systemImage: "timer"
                 )
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.orange)
                 .frame(maxWidth: .infinity, alignment: .center)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .accessibilityLabel("Bulb 已锁定")
+                .accessibilityValue(formattedElapsed)
             }
 
             if let lastError = coordinator.controlService.lastError {
                 Label(lastError, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("点按拍照；按住并下滑到右侧锁槽可锁定 Bulb 长曝光 / 持续连拍。离开本页或退到后台时自动释放快门。")
+            Text("轻点快门拍照；向右拖入锁槽或直接点击右侧锁槽开启 Bulb 长曝光。离开页面或切到后台时自动释放。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -116,96 +148,181 @@ struct CameraControlView: View {
 
     private var shutterButton: some View {
         let service = coordinator.controlService
+        let boundedOuter = min(shutterOuterSize, 128)
+        let boundedRing = min(shutterRingSize, 112)
+        let boundedCore = min(shutterCoreSize, 94)
+
         return ZStack {
             Circle()
-                .fill(Color.white.opacity(0.12))
-                .frame(width: 120, height: 120)
+                .fill(.white.opacity(0.06))
+                .frame(width: boundedOuter, height: boundedOuter)
 
             Circle()
-                .strokeBorder(Color.white.opacity(0.85), lineWidth: 4)
-                .frame(width: 104, height: 104)
+                .strokeBorder(
+                    service.isBulbLocked
+                        ? Color.orange.opacity(0.9)
+                        : Color.white.opacity(0.8),
+                    lineWidth: 3.5
+                )
+                .frame(width: boundedRing, height: boundedRing)
 
             Circle()
-                .fill(service.isBulbLocked ? Color.orange : Color.white)
+                .fill(
+                    service.isBulbLocked
+                        ? Color.orange
+                        : (service.isShutterHeld ? Color.white.opacity(0.65) : Color.white.opacity(0.92))
+                )
                 .frame(
-                    width: 88 + min(abs(shutterDragOffset), 10),
-                    height: 88 + min(abs(shutterDragOffset), 10)
+                    width: boundedCore + min(abs(shutterDragOffset) * 0.14, 8),
+                    height: boundedCore + min(abs(shutterDragOffset) * 0.14, 8)
+                )
+                .shadow(
+                    color: (service.isBulbLocked ? Color.orange : Color.white).opacity(0.25),
+                    radius: 10
                 )
         }
-        .glassEffect(.clear.interactive(), in: .circle)
+        .liquidGlassCircle(
+            tint: service.isBulbLocked ? .orange : nil,
+            clear: true,
+            interactive: service.state.isArmed
+        )
         .glassEffectID("shutter", in: shutterNamespace)
-        .offset(x: min(0, shutterDragOffset))
-        .gesture(
-            DragGesture(minimumDistance: 0)
+        .offset(x: shutterDragOffset)
+        .opacity(service.state.isArmed ? 1 : 0.52)
+        .contentShape(Circle())
+        .onTapGesture {
+            triggerSingleShot()
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: dragEngageThreshold)
                 .onChanged { value in
-                    let horizontal = value.translation.width
-                    if abs(horizontal) > 4 {
-                        shutterDragOffset = min(max(horizontal, 0), lockSlotThreshold + 12)
+                    guard service.state.isArmed else {
+                        shutterGestureYielded = true
+                        return
                     }
-                    if !service.isShutterHeld {
-                        service.pressShutter()
+                    if !shutterDragEngaged {
+                        // 纵向位移占优时让位给 ScrollView，绝不触发 [0x04]。
+                        if abs(value.translation.height) >= abs(value.translation.width) {
+                            shutterGestureYielded = true
+                            return
+                        }
+                        guard value.translation.width > 0 else {
+                            shutterGestureYielded = true
+                            return
+                        }
+                        shutterDragEngaged = true
+                        if !service.isShutterHeld {
+                            service.pressShutter()
+                        }
                     }
+
+                    guard shutterDragEngaged, !shutterGestureYielded else {
+                        return
+                    }
+                    let horizontal = max(0, value.translation.width)
+                    shutterDragOffset = min(horizontal, lockSlotThreshold + 12)
                     if shutterDragOffset >= lockSlotThreshold {
                         service.lockBulb()
                     }
                 }
                 .onEnded { _ in
+                    let engaged = shutterDragEngaged
+                    let yielded = shutterGestureYielded
                     let locked = service.isBulbLocked
+                    shutterDragEngaged = false
+                    shutterGestureYielded = false
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                         shutterDragOffset = 0
                     }
-                    if locked {
-                        // Bulb 已锁定：保持 [0x04]，等待用户上滑解锁。
+                    guard engaged, !yielded, !locked else {
                         return
                     }
                     service.releaseShutter()
                 }
         )
         .accessibilityLabel("快门")
-        .accessibilityHint("点按拍照，按住并向右下滑动可锁定 Bulb 长曝光")
+        .accessibilityValue(service.state.displayName)
+        .accessibilityHint("轻点拍照；向右拖动或使用转子操作锁定 Bulb 长曝光")
+        .accessibilityAddTraits(.isButton)
+        // 手势必须有非手势等价操作，否则 VoiceOver 用户无法锁定 Bulb。
+        .accessibilityAction(named: Text("拍一张")) {
+            triggerSingleShot()
+        }
+        .accessibilityAction(named: Text("锁定 Bulb 长曝光")) {
+            service.pressShutter()
+            service.lockBulb()
+        }
+        .accessibilityAction(named: Text("解除 Bulb 锁定")) {
+            service.unlockBulb()
+        }
     }
 
     private var lockSlot: some View {
-        VStack(spacing: 6) {
-            Image(systemName: coordinator.controlService.isBulbLocked ? "lock.fill" : "lock.open")
-                .font(.title3.weight(.semibold))
-            Text(coordinator.controlService.isBulbLocked ? "已锁定" : "锁槽")
-                .font(.caption2)
+        let service = coordinator.controlService
+        let boundedSize = min(sideButtonSize, 72)
+
+        return Button {
+            if service.isBulbLocked {
+                service.unlockBulb()
+            } else {
+                service.pressShutter()
+                service.lockBulb()
+            }
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: service.isBulbLocked ? "lock.fill" : "lock.open")
+                    .font(.title3.weight(.semibold))
+                Text(service.isBulbLocked ? "已锁定" : "Bulb")
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .foregroundStyle(service.isBulbLocked ? Color.orange : Color.secondary)
+            .frame(width: boundedSize, height: boundedSize)
+            .contentShape(Circle())
         }
-        .foregroundStyle(coordinator.controlService.isBulbLocked ? .orange : .secondary)
-        .frame(width: 62, height: 62)
-        .liquidGlassCapsule(
-            tint: coordinator.controlService.isBulbLocked ? .orange : nil
+        .buttonStyle(.plain)
+        .disabled(!service.state.isArmed)
+        .liquidGlassCircle(
+            tint: service.isBulbLocked ? .orange : nil,
+            interactive: service.state.isArmed
         )
         .glassEffectID("bulbLock", in: shutterNamespace)
-        .onTapGesture {
-            coordinator.controlService.unlockBulb()
-        }
+        .opacity(service.state.isArmed ? 1 : 0.5)
         .accessibilityLabel("Bulb 锁定槽")
+        .accessibilityValue(service.isBulbLocked ? "已锁定" : "未锁定")
+        .accessibilityHint(service.isBulbLocked ? "点此解除长曝光" : "点此锁定 Bulb 长曝光")
     }
 
     private var videoButton: some View {
-        Button {
-            isVideoPressed.toggle()
-            if isVideoPressed {
-                coordinator.controlService.pressVideo()
-            } else {
-                coordinator.controlService.releaseVideo()
-            }
+        let service = coordinator.controlService
+        let boundedSize = min(sideButtonSize, 72)
+
+        return Button {
+            service.toggleVideo()
         } label: {
-            VStack(spacing: 6) {
-                Image(systemName: isVideoPressed ? "stop.circle.fill" : "record.circle")
+            VStack(spacing: 4) {
+                Image(systemName: service.isRecording ? "stop.circle.fill" : "record.circle")
                     .font(.title2.weight(.semibold))
-                Text(isVideoPressed ? "停止" : "录像")
-                    .font(.caption2)
+                Text(service.isRecording ? "停止" : "录像")
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
-            .foregroundStyle(isVideoPressed ? .red : .primary)
-            .frame(width: 62, height: 62)
+            .foregroundStyle(service.isRecording ? Color.red : Color.primary)
+            .frame(width: boundedSize, height: boundedSize)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .liquidGlassCapsule(tint: isVideoPressed ? .red : nil)
+        .disabled(!service.state.isArmed)
+        .liquidGlassCircle(
+            tint: service.isRecording ? .red : nil,
+            interactive: service.state.isArmed
+        )
         .glassEffectID("video", in: shutterNamespace)
-        .accessibilityLabel(isVideoPressed ? "停止录像" : "开始录像")
+        .opacity(service.state.isArmed ? 1 : 0.5)
+        .accessibilityLabel(service.isRecording ? "停止录像" : "开始录像")
+        .accessibilityValue(service.isRecording ? "录制中" : "未录制")
     }
 
     // MARK: - 机身与镜头遥测
@@ -261,17 +378,34 @@ struct CameraControlView: View {
                         VStack(spacing: 4) {
                             Image(systemName: slot.isInserted ? "memorychip.fill" : "memorychip")
                                 .font(.title3)
+                                .foregroundStyle(slot.isInserted ? Color.green : Color.secondary)
                             Text(slot.name)
                                 .font(.caption.weight(.semibold))
                             Text(slot.isInserted ? "已插入" : "空")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        .foregroundStyle(slot.isInserted ? .primary : .secondary)
+                        .foregroundStyle(slot.isInserted ? Color.primary : Color.secondary)
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity)
-                        .liquidGlassCapsule(
-                            tint: slot.isInserted ? .green : nil
+                        .background(
+                            slot.isInserted
+                                ? Color.green.opacity(0.14)
+                                : Color.white.opacity(0.06),
+                            in: LiquidGlass.innerShape
+                        )
+                        .overlay {
+                            LiquidGlass.innerShape
+                                .strokeBorder(
+                                    slot.isInserted
+                                        ? Color.green.opacity(0.35)
+                                        : Color.white.opacity(0.12),
+                                    lineWidth: 0.75
+                                )
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(
+                            "\(slot.name) 卡槽，\(slot.isInserted ? "已插入" : "空")"
                         )
                     }
                 }
@@ -283,7 +417,8 @@ struct CameraControlView: View {
                 Label("刷新遥测", systemImage: "arrow.clockwise")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
+            .controlSize(.large)
         }
         .padding()
         .liquidGlassCard()
@@ -317,6 +452,9 @@ struct CameraControlView: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(coordinator.wifiManager.isReady)
+                .accessibilityHint(
+                    coordinator.wifiManager.isReady ? "相机 Wi-Fi 已连接，频段不可更改" : ""
+                )
 
                 if coordinator.wifiManager.isReady {
                     Text("相机 Wi-Fi 已连接，频段不可更改。")
@@ -337,14 +475,17 @@ struct CameraControlView: View {
                 Label("一键校准相机时间", systemImage: "clock.arrow.circlepath")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
+            .controlSize(.large)
             .disabled(coordinator.connectionState != .ready)
 
+#if DEBUG
             if let properties = coordinator.controlService.shutterCommandProperties {
                 Text("快门特征属性：\(properties)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+#endif
         }
         .padding()
         .liquidGlassCard()
@@ -364,7 +505,7 @@ struct CameraControlView: View {
                 Label("打开配件", systemImage: "plus.circle.fill")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.large)
         }
         .padding()
@@ -374,22 +515,56 @@ struct CameraControlView: View {
     private var waitingCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCardHeader("等待相机连接", systemImage: "antenna.radiowaves.left.and.right")
-            Text("当前状态：\(coordinator.connectionStateText)。遥控能力需要蓝牙握手完成后才可用。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                if coordinator.connectionState.isHandshaking {
+                    ProgressView()
+                        .accessibilityHidden(true)
+                }
+                Text("当前状态：\(coordinator.connectionStateText)。遥控能力需要蓝牙握手完成后才可用。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("当前状态：\(coordinator.connectionStateText)")
+
             Button {
                 coordinator.reconnectNow()
             } label: {
-                Label("重新连接", systemImage: "bolt.horizontal")
+                Label(
+                    coordinator.isYieldingConnection ? "立即恢复连接" : "重新连接相机",
+                    systemImage: "bolt.horizontal"
+                )
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
+            .controlSize(.large)
+            .disabled(coordinator.connectionState.isHandshaking)
         }
         .padding()
         .liquidGlassCard()
     }
 
     // MARK: - 辅助
+
+    private func triggerSingleShot() {
+        let service = coordinator.controlService
+        guard service.state.isArmed else {
+            service.arm()
+            return
+        }
+        if service.isBulbLocked {
+            service.unlockBulb()
+            return
+        }
+        service.pressShutter()
+        if service.isShutterHeld {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(60))
+                service.releaseShutter()
+            }
+        }
+    }
 
     private var shutterStateTint: Color {
         switch coordinator.controlService.state {
@@ -416,7 +591,11 @@ struct CameraControlView: View {
         bulbElapsed = 0
         timerTask = Task { @MainActor in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                } catch {
+                    break
+                }
                 bulbElapsed = coordinator.controlService.bulbElapsed
             }
         }

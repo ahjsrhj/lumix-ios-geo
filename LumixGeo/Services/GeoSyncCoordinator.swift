@@ -154,18 +154,24 @@ final class GeoSyncCoordinator: ObservableObject {
         locationService.isConnectionActive = { [weak self] in
             self?.bleManager.isConnected == true
         }
-        wifiManager.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
-        controlService.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
+        forwardChanges(from: [
+            sessionManager.objectWillChange,
+            wifiManager.objectWillChange,
+            controlService.objectWillChange,
+            albumService.objectWillChange,
+            importedStore.objectWillChange
+        ])
+    }
+
+    private func forwardChanges(from publishers: [ObservableObjectPublisher]) {
+        for publisher in publishers {
+            publisher
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.objectWillChange.send()
+                }
+                .store(in: &cancellables)
+        }
     }
 
     func start(restoringBluetooth: Bool = false) {
@@ -350,7 +356,7 @@ final class GeoSyncCoordinator: ObservableObject {
     func disconnectCameraAlbum() {
         controlService.disarmIfNeeded()
         wifiManager.disconnect()
-        albumService.clearCaches()
+        albumService.resetSession()
         if syncEnabled, bleManager.isReady {
             startSyncing(reason: "相册 Wi-Fi 已断开，恢复定位同步")
         }
@@ -447,6 +453,11 @@ final class GeoSyncCoordinator: ObservableObject {
             return
         }
         bleManager.reconnectNow()
+    }
+
+    /// 用户手动关闭错误横幅：一次性瞬时错误不应长期占据首屏。
+    func clearLastError() {
+        lastError = nil
     }
 
     func resendLatestLocation() {

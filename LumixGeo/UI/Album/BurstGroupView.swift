@@ -1,17 +1,26 @@
 import SwiftUI
 import UIKit
 
-/// 连拍组展开：逐帧预览与挑选下载。
+/// 连拍组展开：全出血缩略图挑选、大图预览与悬浮玻璃下载/临时分享栏。
 struct BurstGroupView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.dismiss) private var dismiss
 
     let item: CameraGalleryItem
+    var preferredJPEGSize: CameraImageSize = .original
+    var saveToPhotoLibrary: Bool = true
+    var preferLightShare: Bool = true
 
+    @Namespace private var burstNamespace
     @State private var frames: [CameraGalleryItem] = []
-    @State private var selection: Set<String> = []
+    /// 多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
+    @State private var selection: [String] = []
+    @State private var previewFrame: CameraGalleryItem?
     @State private var isLoading = true
+    @State private var loadFailed = false
     @State private var isDownloading = false
+    @State private var shareBatch: PreparedShareBatch?
+    @State private var shareTask: Task<Void, Never>?
 
     private let columns = [
         GridItem(.flexible(), spacing: 2),
@@ -19,76 +28,275 @@ struct BurstGroupView: View {
         GridItem(.flexible(), spacing: 2)
     ]
 
+    private var isSharing: Bool {
+        coordinator.albumService.shareProgress != nil
+    }
+
+    private var isBusy: Bool {
+        isDownloading || isSharing
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    if isLoading {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 40)
-                    } else if frames.isEmpty {
-                        Text("未能读取连拍帧。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 40)
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 2) {
-                            ForEach(frames) { frame in
-                                AlbumGridCell(
-                                    item: frame,
-                                    isSelected: selection.contains(frame.imageID),
-                                    isSelecting: true
+            ZStack(alignment: .bottom) {
+                GlassAmbientCanvas()
+
+                ScrollView {
+                    VStack(spacing: 14) {
+                        if isLoading {
+                            PhotoGridSkeleton(
+                                columns: columns,
+                                message: "正在读取连拍帧…",
+                                count: 9
+                            )
+                        } else if frames.isEmpty {
+                            ContentUnavailableView(
+                                "未能读取连拍帧",
+                                systemImage: "exclamationmark.triangle",
+                                description: Text(
+                                    loadFailed
+                                        ? "相机可能已断开 Wi-Fi 连接。"
+                                        : "该连拍组没有可展开的帧。"
                                 )
-                                .onTapGesture {
-                                    if selection.contains(frame.imageID) {
-                                        selection.remove(frame.imageID)
-                                    } else {
-                                        selection.insert(frame.imageID)
+                            ) {
+                                if loadFailed {
+                                    Button("重试") {
+                                        Task { await load() }
+                                    }
+                                    .buttonStyle(.glassProminent)
+                                }
+                            }
+                            .padding(.horizontal)
+                            .padding(.vertical, 24)
+                        } else {
+                            LazyVGrid(columns: columns, spacing: 2) {
+                                ForEach(frames) { frame in
+                                    AlbumGridCell(
+                                        item: frame,
+                                        isSelected: selection.contains(frame.imageID),
+                                        isSelecting: true
+                                    )
+                                    .onTapGesture {
+                                        toggleSelection(frame)
+                                    }
+                                    .contextMenu {
+                                        Button {
+                                            previewFrame = frame
+                                        } label: {
+                                            Label("查看大图", systemImage: "arrow.up.left.and.arrow.down.right")
+                                        }
+
+                                        Button {
+                                            toggleSelection(frame)
+                                        } label: {
+                                            Label(
+                                                selection.contains(frame.imageID) ? "取消选中" : "选中此帧",
+                                                systemImage: selection.contains(frame.imageID)
+                                                    ? "xmark.circle"
+                                                    : "checkmark.circle"
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    .padding(.bottom, frames.isEmpty ? 24 : 104)
                 }
-                .padding(.bottom, 24)
+
+                if !frames.isEmpty {
+                    floatingActionBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
-            .background(Color.clear.ignoresSafeArea())
-            .navigationTitle("连拍组（\(frames.count) 帧）")
+            // 加载中不显示「0 帧」，避免给出不准确的状态文案。
+            .navigationTitle(isLoading ? "连拍组" : "连拍组（\(frames.count) 帧）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") {
                         dismiss()
                     }
+                    .disabled(isBusy)
                 }
+
                 ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        withAnimation(.snappy) {
+                            if selection.count == frames.count {
+                                selection.removeAll()
+                            } else {
+                                selection = frames.map(\.imageID)
+                            }
+                        }
+                    } label: {
+                        Text(selection.count == frames.count ? "取消全选" : "全选")
+                    }
+                    .disabled(frames.isEmpty || isBusy)
+                }
+            }
+            .fullScreenCover(item: $previewFrame) { frame in
+                PhotoPreviewView(
+                    item: frame,
+                    preferredJPEGSize: preferredJPEGSize,
+                    saveToPhotoLibrary: saveToPhotoLibrary,
+                    preferLightShare: preferLightShare
+                )
+                .environmentObject(coordinator)
+            }
+            .cameraShareSheet($shareBatch, albumService: coordinator.albumService)
+            .task {
+                await load()
+            }
+            .onDisappear {
+                shareTask?.cancel()
+            }
+            .sensoryFeedback(.selection, trigger: selection.count)
+            .albumToast(
+                coordinator.albumService,
+                isActive: previewFrame == nil && shareBatch == nil,
+                topPadding: 8
+            )
+        }
+    }
+
+    private var floatingActionBar: some View {
+        VStack(spacing: 8) {
+            if isSharing, let progress = coordinator.albumService.shareProgress {
+                HStack(spacing: 10) {
+                    ProgressView(value: progress)
+                    Text("\(coordinator.albumService.shareStatusText ?? "准备分享…") \(Int(progress * 100))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .lineLimit(1)
+                    Button("取消") {
+                        shareTask?.cancel()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(tint: .blue)
+                .padding(.horizontal)
+                .transition(.opacity)
+            } else if isDownloading {
+                let progress = coordinator.albumService.batchProgress ?? 0
+                HStack(spacing: 10) {
+                    ProgressView(value: progress)
+                    Text("下载中 \(Int(progress * 100))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule()
+                .padding(.horizontal)
+                .transition(.opacity)
+            }
+
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Text(selection.isEmpty ? "轻点选帧 · 长按预览" : "已选 \(selection.count) 帧")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .liquidGlassCapsule()
+                        .glassEffectID("status", in: burstNamespace)
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        shareSelection()
+                    } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(
+                        tint: selection.isEmpty || isBusy ? nil : .blue,
+                        interactive: !selection.isEmpty && !isBusy
+                    )
+                    .glassEffectID("share", in: burstNamespace)
+                    .disabled(selection.isEmpty || isBusy)
+
                     Button {
                         downloadSelection()
                     } label: {
-                        if isDownloading {
-                            ProgressView()
-                        } else {
-                            Label("下载 \(selection.count)", systemImage: "arrow.down.circle")
-                        }
+                        Label("下载 \(selection.count)", systemImage: "arrow.down.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
                     }
-                    .disabled(selection.isEmpty || isDownloading)
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(
+                        tint: selection.isEmpty || isBusy ? nil : .accentColor,
+                        interactive: !selection.isEmpty && !isBusy
+                    )
+                    .glassEffectID("download", in: burstNamespace)
+                    .disabled(selection.isEmpty || isBusy)
+                    .accessibilityLabel(
+                        isDownloading
+                            ? "正在下载 \(selection.count) 个文件"
+                            : "下载 \(selection.count) 个文件"
+                    )
                 }
+                .padding(.horizontal)
+                .padding(.bottom, 10)
             }
-            .task {
-                let loaded = await coordinator.albumService.fetchBurstFrames(
-                    for: item,
-                    startIndex: 0,
-                    limit: max(item.burstCount ?? 50, 50)
-                )
-                frames = loaded
-                isLoading = false
+        }
+    }
+
+    private func toggleSelection(_ frame: CameraGalleryItem) {
+        if let index = selection.firstIndex(of: frame.imageID) {
+            selection.remove(at: index)
+        } else {
+            selection.append(frame.imageID)
+        }
+    }
+
+    private func orderedSelectedFrames() -> [CameraGalleryItem] {
+        let byID = Dictionary(
+            frames.map { ($0.imageID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return selection.compactMap { byID[$0] }
+    }
+
+    private func load() async {
+        isLoading = true
+        loadFailed = false
+        let loaded = await coordinator.albumService.fetchBurstFrames(
+            for: item,
+            startIndex: 0,
+            limit: max(item.burstCount ?? 50, 50)
+        )
+        frames = loaded
+        loadFailed = loaded.isEmpty && coordinator.albumService.lastError != nil
+        isLoading = false
+    }
+
+    private func shareSelection() {
+        let selected = orderedSelectedFrames()
+        guard !selected.isEmpty else {
+            return
+        }
+        shareTask?.cancel()
+        shareTask = Task {
+            let batch = await coordinator.albumService.prepareShareBatch(
+                for: selected,
+                preferDisplayableMedia: preferLightShare
+            )
+            if let batch {
+                shareBatch = batch
+                selection.removeAll()
             }
         }
     }
 
     private func downloadSelection() {
-        let selected = frames.filter { selection.contains($0.imageID) }
+        let selected = orderedSelectedFrames()
         guard !selected.isEmpty else {
             return
         }
@@ -96,7 +304,8 @@ struct BurstGroupView: View {
         Task {
             await coordinator.albumService.download(
                 items: selected,
-                saveToPhotoLibrary: true
+                preferredJPEGSize: preferredJPEGSize,
+                saveToPhotoLibrary: saveToPhotoLibrary
             )
             isDownloading = false
             selection.removeAll()

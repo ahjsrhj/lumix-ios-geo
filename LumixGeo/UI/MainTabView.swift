@@ -36,18 +36,27 @@ struct MainTabView: View {
             }
         }
         .tint(.accentColor)
+        .tabBarMinimizeBehavior(.onScrollDown)
         .sheet(isPresented: $showingPairing) {
             PairingView()
                 .environmentObject(coordinator)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showingDiagnostics) {
             DiagnosticsView()
                 .environmentObject(coordinator)
                 .environmentObject(coordinator.eventLog)
+                .presentationDragIndicator(.visible)
         }
         .onAppear {
             // 全局状态刷新提升到根视图：用户首次停留在「控制」/「相册」Tab 时也不遗漏权限初始化。
             coordinator.refreshLocationAuthorization()
+        }
+        .onChange(of: selectedTab) { oldTab, newTab in
+            if oldTab == .control && newTab != .control {
+                coordinator.controlService.disarmIfNeeded()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else {
@@ -65,7 +74,7 @@ enum MainTab: Hashable {
     case album
 }
 
-/// 各 Tab 共用的顶部状态胶囊栏 + 配件 / 诊断入口。
+/// 各 Tab 共用的顶部悬浮玻璃状态胶囊栏 + 配件 / 诊断入口。
 struct GlassTopBar: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
 
@@ -76,76 +85,102 @@ struct GlassTopBar: View {
 
     var body: some View {
         GlassEffectContainer(spacing: LiquidGlass.capsuleSpacing) {
-            HStack(spacing: 10) {
-                connectionCapsule
-
-                if coordinator.wifiManager.isReady {
-                    GlassStatusCapsule(
-                        title: "Wi-Fi 已就绪",
-                        systemImage: "wifi",
-                        tint: .green
-                    )
-                    .glassEffectID("wifi", in: capsuleNamespace)
+            // 大字号 / 窄屏下优先保证连接状态可读，Wi-Fi 状态让位。
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    connectionCapsule
+                    wifiCapsule
+                    Spacer(minLength: 0)
+                    actionButtons
                 }
 
-                Spacer(minLength: 0)
-
-                Button {
-                    showingPairing = true
-                } label: {
-                    Image(systemName: "camera")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 34, height: 34)
+                HStack(spacing: 10) {
+                    connectionCapsule
+                    Spacer(minLength: 0)
+                    actionButtons
                 }
-                .buttonStyle(.plain)
-                .liquidGlassCapsule()
-                .glassEffectID("pairing", in: capsuleNamespace)
-                .accessibilityLabel("配件")
-
-                Button {
-                    showingDiagnostics = true
-                } label: {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassCapsule()
-                .glassEffectID("diagnostics", in: capsuleNamespace)
-                .accessibilityLabel("诊断")
             }
+        }
+        .animation(.snappy, value: coordinator.connectionState)
+        .animation(.snappy, value: coordinator.wifiManager.isReady)
+        .animation(.snappy, value: coordinator.isYieldingConnection)
+    }
+
+    @ViewBuilder
+    private var wifiCapsule: some View {
+        if coordinator.wifiManager.isReady {
+            GlassStatusCapsule(
+                title: "Wi-Fi 已就绪",
+                systemImage: "wifi",
+                tint: .green
+            )
+            .glassEffectID("wifi", in: capsuleNamespace)
+            .glassEffectTransition(.materialize)
+        }
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 10) {
+            Button {
+                showingPairing = true
+            } label: {
+                Image(systemName: "camera")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .liquidGlassCircle(interactive: true)
+            .glassEffectID("pairing", in: capsuleNamespace)
+            .accessibilityLabel("配件与权限")
+            .accessibilityHint("绑定或解除 LUMIX 相机")
+
+            Button {
+                showingDiagnostics = true
+            } label: {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .liquidGlassCircle(interactive: true)
+            .glassEffectID("diagnostics", in: capsuleNamespace)
+            .accessibilityLabel("诊断日志")
+            .accessibilityHint("查看蓝牙、GPS 与 Wi-Fi 诊断信息")
         }
     }
 
     private var connectionCapsule: some View {
-        let title: String
-        let systemImage: String
-        let tint: Color
-
-        switch coordinator.connectionState {
-        case .ready:
-            title = "已连接 BLE"
-            systemImage = "antenna.radiowaves.left.and.right"
-            tint = .blue
-        case .paused:
-            title = coordinator.isYieldingConnection ? "已让出" : "已暂停"
-            systemImage = "pause.circle"
-            tint = .orange
-        case .waitingForCamera, .connecting:
-            title = "等待相机"
-            systemImage = "camera.badge.ellipsis"
-            tint = .secondary
-        default:
-            title = "待机"
-            systemImage = "moon.zzz"
-            tint = .secondary
-        }
+        let stateInfo = connectionCapsuleInfo
 
         return GlassStatusCapsule(
-            title: title,
-            systemImage: systemImage,
-            tint: tint
+            title: stateInfo.title,
+            systemImage: stateInfo.systemImage,
+            tint: stateInfo.tint
         )
         .glassEffectID("connection", in: capsuleNamespace)
+        .accessibilityLabel("蓝牙连接状态：\(stateInfo.title)")
+    }
+
+    private var connectionCapsuleInfo: (title: String, systemImage: String, tint: Color) {
+        switch coordinator.connectionState {
+        case .ready:
+            return ("已连接 BLE", "antenna.radiowaves.left.and.right", .blue)
+        case .connecting, .discoveringServices, .discoveringCharacteristics, .handshaking:
+            return ("连接中", "dot.radiowaves.left.and.right", .blue)
+        case .paused:
+            return (
+                coordinator.isYieldingConnection ? "已让出" : "已暂停",
+                "pause.circle",
+                .orange
+            )
+        case .waitingForCamera:
+            return ("等待相机", "camera.badge.ellipsis", .secondary)
+        case .bluetoothUnavailable:
+            return ("蓝牙不可用", "antenna.radiowaves.left.and.right.slash", .orange)
+        case .idle:
+            return ("未配对", "moon.zzz", .secondary)
+        }
     }
 }

@@ -14,6 +14,16 @@ enum LumixBLEConnectionState: Equatable {
     case paused
     case bluetoothUnavailable
 
+    /// 蓝牙链路正在建立 / 握手中（UI 需要给出活动指示器）。
+    var isHandshaking: Bool {
+        switch self {
+        case .connecting, .discoveringServices, .discoveringCharacteristics, .handshaking:
+            return true
+        default:
+            return false
+        }
+    }
+
     var displayName: String {
         switch self {
         case .idle:

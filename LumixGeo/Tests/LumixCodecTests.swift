@@ -614,6 +614,100 @@ final class LumixCodecTests: XCTestCase {
         XCTAssertEqual(videoRequests.count, 1)
         XCTAssertEqual(videoRequests[0].imageSize, .original)
     }
+
+    @MainActor
+    func testVideoToggleSendsPressThenReleaseAndResetsOnDisarm() async throws {
+        let transport = MockShutterTransport()
+        let service = makeControlService(transport: transport)
+
+        service.arm()
+        service.handleShutterActionResult(0x00)
+        service.handleShutterActionResult(0x00)
+        transport.sentCommands.removeAll()
+
+        // 单击录像键应依次发出 [0x06]（按下）与 [0x07]（松开）。
+        service.toggleVideo()
+        XCTAssertTrue(service.isVideoHeld)
+        XCTAssertEqual(transport.sentCommands, [.videoPress])
+
+        try await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertFalse(service.isVideoHeld)
+        XCTAssertTrue(service.isRecording)
+        XCTAssertEqual(transport.sentCommands, [.videoPress, .videoRelease])
+
+        // 若在录像按键仍按下时退出页面，必须先补发 [0x07] 再发 [0x03]。
+        transport.sentCommands.removeAll()
+        service.pressVideo()
+        XCTAssertTrue(service.isVideoHeld)
+        service.disarmIfNeeded()
+        XCTAssertFalse(service.isVideoHeld)
+        XCTAssertFalse(service.isRecording)
+        XCTAssertEqual(transport.sentCommands, [.videoRelease])
+
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(transport.sentCommands, [.videoRelease, .disarm])
+        XCTAssertEqual(service.state, .idle)
+    }
+
+    func testCurrentSDResponseDecodesResult() throws {
+        let okJSON = Data(#"{"Header":{"ResponseCode":200,"Messages":""},"Data":{"Result":0}}"#.utf8)
+        let okDecoded = try JSONDecoder().decode(CameraCurrentSDResponse.self, from: okJSON)
+        XCTAssertEqual(okDecoded.header?.responseCode, 200)
+        XCTAssertEqual(okDecoded.data?.result, 0)
+
+        let failJSON = Data(#"{"Header":{"ResponseCode":200},"Data":{"Result":-1}}"#.utf8)
+        let failDecoded = try JSONDecoder().decode(CameraCurrentSDResponse.self, from: failJSON)
+        XCTAssertEqual(failDecoded.data?.result, -1)
+    }
+
+    func testGalleryShareAndPreviewFallbackRequests() {
+        let rawJPEG = CameraGalleryItem(
+            imageID: "IMG_0100",
+            fileName: "P1000100.RW2",
+            type: CameraMediaType.rawPlusJPEG.rawValue,
+            fileSize: 32_000_000,
+            rating: nil,
+            date: "2026-12-09 10:00:00",
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil
+        )
+        // 默认优先发成片 JPEG，避免 AirDrop 时携带 30MB+ RAW。
+        XCTAssertEqual(rawJPEG.shareRequests(preferDisplayableMedia: true).map(\.type), [.jpeg])
+        XCTAssertEqual(rawJPEG.shareRequests(preferDisplayableMedia: false).map(\.type), [.raw, .jpeg])
+        XCTAssertEqual(rawJPEG.previewDownloadRequest?.type, .jpeg)
+
+        let rawOnly = CameraGalleryItem(
+            imageID: "IMG_0101",
+            fileName: "P1000101.RW2",
+            type: CameraMediaType.raw.rawValue,
+            fileSize: 28_000_000,
+            rating: nil,
+            date: nil,
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil
+        )
+        XCTAssertEqual(rawOnly.shareRequests(preferDisplayableMedia: true).map(\.type), [.raw])
+        XCTAssertEqual(rawOnly.previewDownloadRequest?.type, .raw)
+
+        let video = CameraGalleryItem(
+            imageID: "IMG_0102",
+            fileName: "P1000102.MP4",
+            type: CameraMediaType.mp4.rawValue,
+            fileSize: 64_000_000,
+            rating: nil,
+            date: nil,
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil
+        )
+        XCTAssertEqual(video.shareRequests(preferDisplayableMedia: true).map(\.type), [.mp4])
+        XCTAssertNil(video.previewDownloadRequest)
+    }
 }
 
 private extension Data {

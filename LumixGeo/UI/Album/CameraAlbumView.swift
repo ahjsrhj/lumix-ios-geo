@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
-/// 「相册」Tab：BLE 触发 Wi-Fi -> 浏览相机卡 / 管理本地已导入。
+/// 「相册」Tab：首屏懒加载最新 20 张、从新到旧排列、下拉刷新与上拉分页、多选下载/临时目录 AirDrop 分享及本地管理。
 struct CameraAlbumView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.scenePhase) private var scenePhase
@@ -11,13 +12,26 @@ struct CameraAlbumView: View {
 
     @Namespace private var albumNamespace
     @State private var segment: AlbumSegment = .cameraCard
-    @State private var selection: Set<String> = []
+    /// 相机卡多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
+    @State private var selection: [String] = []
     @State private var isSelecting = false
+    /// 已导入多选状态与分享项。
+    @State private var importedSelection: Set<UUID> = []
+    @State private var isSelectingImported = false
+    @State private var importedShareBatch: ImportedShareBatch?
+    @State private var pendingDeleteImportedBatch = false
+    @State private var isSavingImportedBatch = false
+
     @State private var previewItem: CameraGalleryItem?
     @State private var burstItem: CameraGalleryItem?
+    @State private var shareBatch: PreparedShareBatch?
+    @State private var shareTask: Task<Void, Never>?
+
     @State private var preferredJPEGSize: CameraImageSize = .original
     @State private var saveToPhotoLibrary = true
+    @State private var preferLightShare = true
     @State private var showingProtocolNotice = false
+    @State private var showingDisconnectConfirmation = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 2),
@@ -25,38 +39,122 @@ struct CameraAlbumView: View {
         GridItem(.flexible(), spacing: 2)
     ]
 
+    private var hasActiveBottomBar: Bool {
+        (segment == .cameraCard && isSelecting)
+            || (segment == .imported && isSelectingImported)
+    }
+
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottom) {
+                GlassAmbientCanvas()
+
                 content
 
-                if isSelecting, segment == .cameraCard {
+                if segment == .cameraCard && isSelecting {
                     floatingSelectionBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if segment == .imported && isSelectingImported {
+                    floatingImportedSelectionBar
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .background(Color.clear.ignoresSafeArea())
+            .safeAreaInset(edge: .top) {
+                floatingHeader
+            }
             .navigationTitle("相册")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
-            .sheet(item: $previewItem) { item in
-                PhotoPreviewView(item: item)
-                    .environmentObject(coordinator)
+            .animation(.snappy, value: segment)
+            .animation(.snappy, value: isSelecting)
+            .animation(.snappy, value: isSelectingImported)
+            .animation(.snappy, value: coordinator.wifiManager.state)
+            .sensoryFeedback(.selection, trigger: selection.count)
+            .sensoryFeedback(.selection, trigger: importedSelection.count)
+            .sensoryFeedback(.selection, trigger: segment)
+            // 沉浸式全出血预览用 fullScreenCover，避免 sheet 圆角裁切与下滑误关。
+            .fullScreenCover(item: $previewItem) { item in
+                PhotoPreviewView(
+                    item: item,
+                    preferredJPEGSize: preferredJPEGSize,
+                    saveToPhotoLibrary: saveToPhotoLibrary,
+                    preferLightShare: preferLightShare
+                )
+                .environmentObject(coordinator)
             }
             .sheet(item: $burstItem) { item in
-                BurstGroupView(item: item)
-                    .environmentObject(coordinator)
+                BurstGroupView(
+                    item: item,
+                    preferredJPEGSize: preferredJPEGSize,
+                    saveToPhotoLibrary: saveToPhotoLibrary,
+                    preferLightShare: preferLightShare
+                )
+                .environmentObject(coordinator)
+                .presentationDragIndicator(.visible)
             }
+            .sheet(item: $importedShareBatch) { batch in
+                ActivityShareSheet(urls: batch.urls)
+            }
+            .cameraShareSheet($shareBatch, albumService: coordinator.albumService)
             .alert("相机卡只读", isPresented: $showingProtocolNotice) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("Panasonic LUMIX Lab 协议未开放相机存储卡写入 / 删除指令，App 只能浏览与下载。删除卡内原片需在相机机身操作。")
+                Text("Panasonic LUMIX Lab 协议未开放相机存储卡写入 / 删除指令，App 只能浏览、下载与临时分享。删除卡内原片需在相机机身操作。")
+            }
+            .confirmationDialog(
+                "断开相机 Wi-Fi？",
+                isPresented: $showingDisconnectConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("断开并恢复定位", role: .destructive) {
+                    shareTask?.cancel()
+                    selection.removeAll()
+                    isSelecting = false
+                    coordinator.disconnectCameraAlbum()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text(
+                    coordinator.albumService.batchProgress != nil
+                        || coordinator.albumService.shareProgress != nil
+                        ? "当前仍有传输任务进行中，断开后会立即中止并关闭相机 Wi-Fi。"
+                        : "将通知相机关闭 Wi-Fi 热点，并恢复蓝牙 GPS 同步。"
+                )
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     coordinator.wifiManager.resumeAfterManualJoin()
                 }
             }
+            .onDisappear {
+                shareTask?.cancel()
+            }
+            .albumToast(
+                coordinator.albumService,
+                isActive: previewItem == nil && burstItem == nil && shareBatch == nil,
+                topPadding: 8
+            )
         }
+    }
+
+    // MARK: - 顶部悬浮玻璃控制区
+
+    private var floatingHeader: some View {
+        VStack(spacing: 10) {
+            GlassTopBar(
+                showingPairing: $showingPairing,
+                showingDiagnostics: $showingDiagnostics
+            )
+
+            segmentControl
+
+            if segment == .cameraCard, coordinator.wifiManager.state == .ready {
+                filterBar
+            }
+        }
+        .padding(.horizontal)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
     }
 
     // MARK: - 内容
@@ -65,24 +163,26 @@ struct CameraAlbumView: View {
     private var content: some View {
         ScrollView {
             VStack(spacing: 14) {
-                GlassTopBar(
-                    showingPairing: $showingPairing,
-                    showingDiagnostics: $showingDiagnostics
-                )
-
-                segmentControl
-
                 switch segment {
                 case .cameraCard:
                     cameraCardSection
                 case .imported:
-                    ImportedAlbumView()
-                        .environmentObject(coordinator)
+                    ImportedAlbumView(
+                        isSelecting: $isSelectingImported,
+                        selection: $importedSelection,
+                        shareBatch: $importedShareBatch,
+                        pendingDeleteBatch: $pendingDeleteImportedBatch
+                    )
+                    .environmentObject(coordinator)
                 }
             }
-            .padding(.horizontal)
-            .padding(.top, 8)
-            .padding(.bottom, isSelecting ? 96 : 24)
+            .padding(.top, 6)
+            .padding(.bottom, hasActiveBottomBar ? 104 : 28)
+        }
+        .refreshable {
+            if segment == .cameraCard, coordinator.wifiManager.state == .ready {
+                await coordinator.albumService.reload(preservingExisting: true)
+            }
         }
     }
 
@@ -95,18 +195,23 @@ struct CameraAlbumView: View {
                             segment = item
                             selection.removeAll()
                             isSelecting = false
+                            importedSelection.removeAll()
+                            isSelectingImported = false
                         }
                     } label: {
                         Text(item.displayName)
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(
-                        tint: segment == item ? .accentColor : nil
+                        tint: segment == item ? .accentColor : nil,
+                        interactive: true
                     )
                     .glassEffectID(item.rawValue, in: albumNamespace)
+                    .accessibilityAddTraits(segment == item ? [.isSelected] : [])
                 }
             }
         }
@@ -118,18 +223,22 @@ struct CameraAlbumView: View {
     private var cameraCardSection: some View {
         switch coordinator.wifiManager.state {
         case .ready:
-            filterBar
+            statusBanners
+                .padding(.horizontal)
             grid
                 .task(id: coordinator.wifiManager.state) {
-                    // 鉴权成功后自动加载首屏，避免用户必须先手动选卡槽才看到照片。
+                    // 鉴权成功后自动懒加载首屏最新 20 张。
                     await coordinator.albumService.loadInitialIfNeeded()
                 }
         case .manualJoinRequired:
             manualJoinCard
+                .padding(.horizontal)
         case .idle, .failed:
             connectCard
+                .padding(.horizontal)
         default:
             progressCard
+                .padding(.horizontal)
         }
     }
 
@@ -137,7 +246,7 @@ struct CameraAlbumView: View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCardHeader("连接相机相册", systemImage: "wifi")
 
-            Text("通过蓝牙读取相机 Wi-Fi 凭证并拉起相机热点，随后使用 HTTPS 浏览相机存储卡。连接期间不会触发「相机开 Wi-Fi 自动让出蓝牙」。")
+            Text("通过蓝牙读取相机 Wi-Fi 凭证并拉起相机热点，随后使用 HTTPS 懒加载浏览最新照片，支持直接下载或临时 AirDrop 分享（不进手机相册）。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -145,6 +254,7 @@ struct CameraAlbumView: View {
                 Label(lastError, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Button {
@@ -153,15 +263,16 @@ struct CameraAlbumView: View {
                 Label("连接相机相册", systemImage: "wifi.router")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.large)
             .disabled(coordinator.connectionState != .ready)
 
             Button {
                 showingProtocolNotice = true
             } label: {
-                Label("为什么不能删除相机照片？", systemImage: "info.circle")
+                Label("为什么不能删除相机卡照片？", systemImage: "info.circle")
                     .font(.footnote)
+                    .frame(minHeight: 44, alignment: .leading)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
@@ -172,14 +283,21 @@ struct CameraAlbumView: View {
 
     private var progressCard: some View {
         VStack(spacing: 14) {
-            ProgressView()
-            Text(coordinator.wifiManager.state.displayName)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            VStack(spacing: 14) {
+                ProgressView()
+                    .controlSize(.large)
+                Text(coordinator.wifiManager.state.displayName)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(coordinator.wifiManager.state.displayName)
+
             Button("取消") {
                 coordinator.disconnectCameraAlbum()
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
+            .controlSize(.large)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)
@@ -206,14 +324,27 @@ struct CameraAlbumView: View {
                     value: credentials.password,
                     systemImage: "key"
                 )
+                .privacySensitive()
 
                 Button {
-                    UIPasteboard.general.string = credentials.password
+                    // 剪贴板仅本机可见且 2 分钟后自动失效，避免密码长期留在剪贴板。
+                    UIPasteboard.general.setItems(
+                        [[UTType.utf8PlainText.identifier: credentials.password]],
+                        options: [
+                            .localOnly: true,
+                            .expirationDate: Date().addingTimeInterval(120)
+                        ]
+                    )
+                    coordinator.albumService.toast = ToastMessage(
+                        kind: .info,
+                        text: "密码已复制，2 分钟后自动失效"
+                    )
                 } label: {
                     Label("复制密码", systemImage: "doc.on.doc")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
+                .controlSize(.large)
 
                 Button {
                     openSystemSettings()
@@ -221,123 +352,240 @@ struct CameraAlbumView: View {
                     Label("打开系统设置", systemImage: "gear")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
             }
 
-            Button {
-                coordinator.wifiManager.resumeAfterManualJoin()
-            } label: {
-                Label("已连接，继续", systemImage: "arrow.right.circle")
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 12) {
+                Button {
+                    coordinator.disconnectCameraAlbum()
+                } label: {
+                    Text("取消")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glass)
+
+                Button {
+                    coordinator.wifiManager.resumeAfterManualJoin()
+                } label: {
+                    Label("已连接，继续", systemImage: "arrow.right.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
             }
-            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
         .padding()
         .liquidGlassCard()
     }
 
     private var filterBar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Menu {
-                    ForEach(coordinator.albumService.availableSlots, id: \.self) { slot in
-                        Button {
-                            Task {
-                                await coordinator.albumService.selectSD(slot)
-                            }
-                        } label: {
-                            if coordinator.albumService.currentSD == slot {
-                                Label(slot, systemImage: "checkmark")
-                            } else {
-                                Text(slot)
-                            }
-                        }
-                    }
-                } label: {
-                    Label(
-                        coordinator.albumService.currentSD ?? "选择卡槽",
-                        systemImage: "memorychip"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassClearCapsule(interactive: true)
-
-                Menu {
-                    Button("全部") {
-                        Task { await coordinator.albumService.setFilter(.all) }
-                    }
-                    Button("照片") {
-                        Task { await coordinator.albumService.setFilter(.photos) }
-                    }
-                    Button("RAW") {
-                        Task { await coordinator.albumService.setFilter(.raw) }
-                    }
-                    Button("视频") {
-                        Task { await coordinator.albumService.setFilter(.videos) }
-                    }
-                    Menu("评分") {
-                        ForEach(1...5, id: \.self) { star in
-                            Button("\(star) 星") {
+        VStack(spacing: 8) {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(coordinator.albumService.availableSlots, id: \.self) { slot in
+                            Button {
                                 Task {
-                                    await coordinator.albumService.setFilter(
-                                        .rating([star])
-                                    )
+                                    await coordinator.albumService.selectSD(slot)
+                                }
+                            } label: {
+                                if coordinator.albumService.currentSD == slot {
+                                    Label(slot, systemImage: "checkmark")
+                                } else {
+                                    Text(slot)
                                 }
                             }
                         }
-                    }
-                } label: {
-                    Label(filterTitle, systemImage: "line.3.horizontal.decrease.circle")
+                    } label: {
+                        Label(
+                            coordinator.albumService.currentSD ?? "卡槽",
+                            systemImage: "memorychip"
+                        )
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassClearCapsule(interactive: true)
-
-                Spacer(minLength: 0)
-
-                Button {
-                    withAnimation(.snappy) {
-                        isSelecting.toggle()
-                        if !isSelecting {
-                            selection.removeAll()
-                        }
+                        .frame(minHeight: 44)
                     }
-                } label: {
-                    Image(systemName: isSelecting ? "xmark" : "checklist")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 34, height: 34)
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: true)
+                    .glassEffectID("slot", in: albumNamespace)
+
+                    Menu {
+                        Button("全部") {
+                            Task { await coordinator.albumService.setFilter(.all) }
+                        }
+                        Button("照片") {
+                            Task { await coordinator.albumService.setFilter(.photos) }
+                        }
+                        Button("RAW") {
+                            Task { await coordinator.albumService.setFilter(.raw) }
+                        }
+                        Button("视频") {
+                            Task { await coordinator.albumService.setFilter(.videos) }
+                        }
+                        Menu("评分") {
+                            ForEach(1...5, id: \.self) { star in
+                                Button("\(star) 星") {
+                                    Task {
+                                        await coordinator.albumService.setFilter(
+                                            .rating([star])
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(filterTitle, systemImage: "line.3.horizontal.decrease.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: true)
+                    .glassEffectID("filter", in: albumNamespace)
+
+                    Spacer(minLength: 0)
+
+                    Menu {
+                        Toggle("JPEG 下载保存压缩小图", isOn: Binding(
+                            get: { preferredJPEGSize == .compressed },
+                            set: { preferredJPEGSize = $0 ? .compressed : .original }
+                        ))
+                        Toggle("下载后写入系统相册", isOn: $saveToPhotoLibrary)
+                        Toggle("分享复合格式时仅发成片 (JPEG/HEIF)", isOn: $preferLightShare)
+                        Divider()
+                        Button {
+                            showingProtocolNotice = true
+                        } label: {
+                            Label("为何不可删相机照片", systemImage: "info.circle")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCircle(interactive: true)
+                    .glassEffectID("options", in: albumNamespace)
+                    .accessibilityLabel("下载与分享选项")
+
+                    Button {
+                        withAnimation(.snappy) {
+                            isSelecting.toggle()
+                            if !isSelecting {
+                                selection.removeAll()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: isSelecting ? "xmark" : "checklist")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCircle(
+                        tint: isSelecting ? .accentColor : nil,
+                        interactive: true
+                    )
+                    .glassEffectID("select", in: albumNamespace)
+                    .accessibilityLabel(isSelecting ? "取消多选" : "多选照片")
+
+                    Button {
+                        showingDisconnectConfirmation = true
+                    } label: {
+                        Image(systemName: "wifi.slash")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCircle(tint: .orange, interactive: true)
+                    .glassEffectID("disconnect", in: albumNamespace)
+                    .accessibilityLabel("断开相机 Wi-Fi")
                 }
-                .buttonStyle(.plain)
-                .liquidGlassClearCapsule(interactive: true)
-                .accessibilityLabel(isSelecting ? "取消多选" : "多选")
             }
 
-            HStack(spacing: 10) {
-                Text("共 \(coordinator.albumService.totalCount) 项")
+            HStack(spacing: 8) {
+                Text("已加载 \(coordinator.albumService.items.count) / 共 \(coordinator.albumService.totalCount) 项 · 最新优先")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Spacer()
-
-                Menu {
-                    Toggle("JPEG 保存压缩小图", isOn: Binding(
-                        get: { preferredJPEGSize == .compressed },
-                        set: { preferredJPEGSize = $0 ? .compressed : .original }
-                    ))
-                    Toggle("下载后写入系统相册", isOn: $saveToPhotoLibrary)
-                } label: {
-                    Label("下载选项", systemImage: "ellipsis.circle")
-                        .font(.caption.weight(.semibold))
+                if coordinator.albumService.isLoadingThumbnails {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("正在加载缩略图")
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+
+                Spacer()
             }
         }
+    }
+
+    @ViewBuilder
+    private var statusBanners: some View {
+        if let lastError = coordinator.albumService.lastError {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(lastError)
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("重试") {
+                    Task {
+                        if coordinator.albumService.currentSD == nil {
+                            await coordinator.albumService.loadInitialIfNeeded()
+                        } else {
+                            await coordinator.albumService.reload(preservingExisting: true)
+                        }
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.small)
+            }
+            .padding()
+            .liquidGlassCard()
+        }
+
+        if let summary = coordinator.albumService.batchSummary {
+            HStack(spacing: 10) {
+                Image(systemName: summary.failed.isEmpty
+                      ? "checkmark.circle.fill"
+                      : "exclamationmark.triangle.fill")
+                    .foregroundStyle(summary.failed.isEmpty ? Color.green : Color.orange)
+                Text(summaryDescription(summary))
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    withAnimation(.snappy) {
+                        coordinator.albumService.clearBatchSummary()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("关闭下载摘要")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .liquidGlassCard()
+        }
+    }
+
+    private func summaryDescription(_ summary: BatchDownloadSummary) -> String {
+        if summary.failed.isEmpty {
+            return summary.savedToPhotoLibrary
+                ? "已下载 \(summary.succeeded.count) 个文件到「松下相机」相册"
+                : "已下载 \(summary.succeeded.count) 个文件到「已导入」"
+        }
+        return "成功 \(summary.succeeded.count) 个，失败 \(summary.failed.count) 个"
     }
 
     private var filterTitle: String {
@@ -357,19 +605,21 @@ struct CameraAlbumView: View {
 
     @ViewBuilder
     private var grid: some View {
+        let items = coordinator.albumService.items
         if coordinator.albumService.isLoading {
-            ProgressView()
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
-        } else if coordinator.albumService.items.isEmpty {
-            Text("相机卡内暂无匹配的照片。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+            loadingPlaceholder
+        } else if items.isEmpty {
+            ContentUnavailableView(
+                "相机卡内暂无匹配的照片",
+                systemImage: "photo.on.rectangle.angled",
+                description: Text("试试在筛选中切换为「全部」，或下拉刷新重试。")
+            )
+            .padding(.horizontal)
+            .padding(.vertical, 24)
         } else {
+            let prefetchThresholdIndex = max(0, items.count - 4)
             LazyVGrid(columns: columns, spacing: 2) {
-                ForEach(coordinator.albumService.items) { item in
+                ForEach(Array(items.enumerated()), id: \.element.imageID) { index, item in
                     AlbumGridCell(
                         item: item,
                         isSelected: selection.contains(item.imageID),
@@ -379,7 +629,7 @@ struct CameraAlbumView: View {
                         handleTap(item)
                     }
                     .onAppear {
-                        if item.imageID == coordinator.albumService.items.last?.imageID {
+                        if index >= prefetchThresholdIndex {
                             Task {
                                 await coordinator.albumService.loadMore()
                             }
@@ -388,86 +638,307 @@ struct CameraAlbumView: View {
                 }
             }
 
-            if coordinator.albumService.canLoadMore {
-                Button {
-                    Task {
-                        await coordinator.albumService.loadMore()
-                    }
-                } label: {
-                    Label("加载更多", systemImage: "arrow.down.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .padding(.top, 8)
-            }
+            paginationFooter
+                .padding(.horizontal)
+                .padding(.top, 10)
         }
     }
 
-    private var floatingSelectionBar: some View {
-        GlassEffectContainer(spacing: 12) {
-            HStack(spacing: 12) {
-                Button {
-                    selection = Set(coordinator.albumService.items.map(\.imageID))
-                } label: {
-                    Label("全选", systemImage: "checkmark.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+    @ViewBuilder
+    private var paginationFooter: some View {
+        if coordinator.albumService.isLoadingMore {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载更早照片…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .liquidGlassCapsule()
+        } else if coordinator.albumService.canLoadMore {
+            Button {
+                Task {
+                    await coordinator.albumService.loadMore()
                 }
-                .buttonStyle(.plain)
-                .liquidGlassClearCapsule(interactive: true)
-                .glassEffectID("selectAll", in: albumNamespace)
+            } label: {
+                Label("上拉或点击加载更多", systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+        } else if !coordinator.albumService.items.isEmpty {
+            Text("已加载全部 \(coordinator.albumService.items.count) 项")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 4)
+        }
+    }
 
-                Button {
-                    let items = coordinator.albumService.items.filter {
-                        selection.contains($0.imageID)
+    /// 首屏加载骨架：避免「照片还没出来时先闪一下空态」。
+    private var loadingPlaceholder: some View {
+        PhotoGridSkeleton(
+            columns: columns,
+            message: "正在加载最新照片…",
+            count: 9
+        )
+    }
+
+    // MARK: - 相机卡底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 下载 / 取消）
+
+    private var floatingSelectionBar: some View {
+        let items = coordinator.albumService.items
+        let isAllSelected = !items.isEmpty && selection.count == items.count
+        let isDownloading = coordinator.albumService.batchProgress != nil
+        let isSharing = coordinator.albumService.shareProgress != nil
+        let isBusy = isDownloading || isSharing
+
+        return VStack(spacing: 8) {
+            if isSharing, let progress = coordinator.albumService.shareProgress {
+                HStack(spacing: 10) {
+                    ProgressView(value: progress)
+                    Text("\(coordinator.albumService.shareStatusText ?? "准备分享…") \(Int(progress * 100))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .lineLimit(1)
+                    Button("取消") {
+                        shareTask?.cancel()
                     }
-                    Task {
-                        await coordinator.albumService.download(
-                            items: items,
-                            preferredJPEGSize: preferredJPEGSize,
-                            saveToPhotoLibrary: saveToPhotoLibrary
+                    .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(tint: .blue)
+                .padding(.horizontal)
+                .transition(.opacity)
+            } else if isDownloading, let progress = coordinator.albumService.batchProgress {
+                HStack(spacing: 10) {
+                    ProgressView(value: progress)
+                    Text("正在下载… \(Int(progress * 100))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule()
+                .padding(.horizontal)
+                .transition(.opacity)
+            }
+
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button {
+                        if isAllSelected {
+                            selection.removeAll()
+                        } else {
+                            selection = items.map(\.imageID)
+                        }
+                    } label: {
+                        Label(
+                            isAllSelected ? "反选" : "全选",
+                            systemImage: isAllSelected ? "xmark.circle" : "checkmark.circle"
                         )
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: !isBusy && !items.isEmpty)
+                    .glassEffectID("selectAll", in: albumNamespace)
+                    .disabled(isBusy || items.isEmpty)
+
+                    Button {
+                        shareSelectedCameraItems()
+                    } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(
+                        tint: selection.isEmpty || isBusy ? nil : .blue,
+                        interactive: !selection.isEmpty && !isBusy
+                    )
+                    .glassEffectID("share", in: albumNamespace)
+                    .disabled(selection.isEmpty || isBusy)
+                    .accessibilityLabel("下载到临时目录并通过 AirDrop 分享所选 \(selection.count) 项")
+
+                    Button {
+                        let selected = orderedSelectedItems()
+                        Task {
+                            await coordinator.albumService.download(
+                                items: selected,
+                                preferredJPEGSize: preferredJPEGSize,
+                                saveToPhotoLibrary: saveToPhotoLibrary
+                            )
+                            selection.removeAll()
+                            isSelecting = false
+                        }
+                    } label: {
+                        Label("下载 \(selection.count)", systemImage: "arrow.down.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(
+                        tint: selection.isEmpty || isBusy ? nil : .accentColor,
+                        interactive: !selection.isEmpty && !isBusy
+                    )
+                    .glassEffectID("download", in: albumNamespace)
+                    .disabled(selection.isEmpty || isBusy)
+
+                    Button {
                         selection.removeAll()
                         isSelecting = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
-                } label: {
-                    Label("下载 \(selection.count)", systemImage: "arrow.down.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
+                    .buttonStyle(.plain)
+                    .liquidGlassCircle(interactive: !isBusy)
+                    .glassEffectID("cancel", in: albumNamespace)
+                    .disabled(isBusy)
+                    .accessibilityLabel("退出多选")
                 }
-                .buttonStyle(.plain)
-                .liquidGlassClearCapsule(interactive: true)
-                .glassEffectID("download", in: albumNamespace)
-                .disabled(selection.isEmpty)
-
-                Button {
-                    selection.removeAll()
-                    isSelecting = false
-                } label: {
-                    Label("取消", systemImage: "xmark.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassClearCapsule(interactive: true)
-                .glassEffectID("cancel", in: albumNamespace)
             }
             .padding(.horizontal)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
+        }
+    }
+
+    // MARK: - 已导入底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 存相册 / 删除）
+
+    private var floatingImportedSelectionBar: some View {
+        let assets = coordinator.importedStore.assets
+        let isAllSelected = !assets.isEmpty && importedSelection.count == assets.count
+
+        return GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    if isAllSelected {
+                        importedSelection.removeAll()
+                    } else {
+                        importedSelection = Set(assets.map(\.id))
+                    }
+                } label: {
+                    Label(
+                        isAllSelected ? "反选" : "全选",
+                        systemImage: isAllSelected ? "xmark.circle" : "checkmark.circle"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCapsule(interactive: !isSavingImportedBatch && !assets.isEmpty)
+                .glassEffectID("impSelectAll", in: albumNamespace)
+                .disabled(isSavingImportedBatch || assets.isEmpty)
+
+                Button {
+                    let urls = assets
+                        .filter { importedSelection.contains($0.id) }
+                        .map { coordinator.importedStore.fileURL(for: $0) }
+                    guard !urls.isEmpty else {
+                        return
+                    }
+                    importedShareBatch = ImportedShareBatch(urls: urls)
+                } label: {
+                    Label("分享", systemImage: "square.and.arrow.up")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCapsule(
+                    tint: importedSelection.isEmpty || isSavingImportedBatch ? nil : .blue,
+                    interactive: !importedSelection.isEmpty && !isSavingImportedBatch
+                )
+                .glassEffectID("impShare", in: albumNamespace)
+                .disabled(importedSelection.isEmpty || isSavingImportedBatch)
+
+                Button {
+                    saveSelectedImportedAssets()
+                } label: {
+                    if isSavingImportedBatch {
+                        ProgressView()
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                    } else {
+                        Label("存相册 \(importedSelection.count)", systemImage: "photo.badge.arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCapsule(
+                    tint: importedSelection.isEmpty || isSavingImportedBatch ? nil : .accentColor,
+                    interactive: !importedSelection.isEmpty && !isSavingImportedBatch
+                )
+                .glassEffectID("impSave", in: albumNamespace)
+                .disabled(importedSelection.isEmpty || isSavingImportedBatch)
+
+                Button(role: .destructive) {
+                    pendingDeleteImportedBatch = true
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCircle(
+                    tint: importedSelection.isEmpty ? nil : .red,
+                    interactive: !importedSelection.isEmpty && !isSavingImportedBatch
+                )
+                .glassEffectID("impDelete", in: albumNamespace)
+                .disabled(importedSelection.isEmpty || isSavingImportedBatch)
+                .accessibilityLabel("删除所选本地文件")
+            }
+            .padding(.horizontal)
+            .padding(.bottom, 10)
         }
     }
 
     // MARK: - 辅助
 
+    private func orderedSelectedItems() -> [CameraGalleryItem] {
+        let byID = Dictionary(
+            coordinator.albumService.items.map { ($0.imageID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return selection.compactMap { byID[$0] }
+    }
+
+    private func shareSelectedCameraItems() {
+        let selected = orderedSelectedItems()
+        guard !selected.isEmpty else {
+            return
+        }
+        shareTask?.cancel()
+        shareTask = Task {
+            let batch = await coordinator.albumService.prepareShareBatch(
+                for: selected,
+                preferDisplayableMedia: preferLightShare
+            )
+            if let batch {
+                shareBatch = batch
+                selection.removeAll()
+                isSelecting = false
+            }
+        }
+    }
+
     private func handleTap(_ item: CameraGalleryItem) {
         if isSelecting {
-            if selection.contains(item.imageID) {
-                selection.remove(item.imageID)
+            if let index = selection.firstIndex(of: item.imageID) {
+                selection.remove(at: index)
             } else {
-                selection.insert(item.imageID)
+                selection.append(item.imageID)
             }
             return
         }
@@ -476,6 +947,48 @@ struct CameraAlbumView: View {
             burstItem = item
         } else {
             previewItem = item
+        }
+    }
+
+    private func saveSelectedImportedAssets() {
+        let targets = coordinator.importedStore.assets.filter {
+            importedSelection.contains($0.id) && !$0.savedToPhotoLibrary
+        }
+        guard !targets.isEmpty else {
+            coordinator.albumService.toast = ToastMessage(
+                kind: .info,
+                text: "所选文件均已保存到「松下相机」相册"
+            )
+            importedSelection.removeAll()
+            isSelectingImported = false
+            return
+        }
+        isSavingImportedBatch = true
+        Task {
+            var successCount = 0
+            var failMessage: String?
+            for asset in targets {
+                do {
+                    try await coordinator.importedStore.saveToPhotoLibrary(asset)
+                    successCount += 1
+                } catch {
+                    failMessage = error.localizedDescription
+                }
+            }
+            isSavingImportedBatch = false
+            importedSelection.removeAll()
+            isSelectingImported = false
+            if let failMessage {
+                coordinator.albumService.toast = ToastMessage(
+                    kind: .failure,
+                    text: "已保存 \(successCount) 个，部分失败：\(failMessage)"
+                )
+            } else {
+                coordinator.albumService.toast = ToastMessage(
+                    kind: .success,
+                    text: "已将 \(successCount) 个文件保存到「松下相机」相册"
+                )
+            }
         }
     }
 
@@ -503,7 +1016,7 @@ enum AlbumSegment: String, CaseIterable, Identifiable {
     }
 }
 
-/// 网格单元：缩略图 + 类型角标 + 连拍标记。
+/// 网格单元：优先同步命中预解码缓存（零闪烁），未命中时再懒加载与离线程解码。
 struct AlbumGridCell: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
 
@@ -514,53 +1027,105 @@ struct AlbumGridCell: View {
     @State private var thumbnail: UIImage?
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Rectangle()
-                .fill(Color.black.opacity(0.08))
-                .aspectRatio(1, contentMode: .fit)
-                .overlay {
-                    if let thumbnail {
-                        Image(uiImage: thumbnail)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        ProgressView()
+        let displayImage = thumbnail
+            ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 1)
+
+        ZStack {
+            Group {
+                if let displayImage {
+                    Image(uiImage: displayImage)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    SkeletonBlock(cornerRadius: 0)
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .clipped()
+
+            VStack {
+                HStack(alignment: .top, spacing: 4) {
+                    if let mediaType = item.mediaType {
+                        Text(mediaType.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.55), in: .capsule)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 4) {
+                        if item.isBurst {
+                            Image(systemName: "square.stack.3d.up.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                                .padding(4)
+                                .background(.black.opacity(0.55), in: .circle)
+                        }
+
+                        if isSelecting {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isSelected ? Color.accentColor : Color.white)
+                                .shadow(color: .black.opacity(0.45), radius: 2)
+                        }
                     }
                 }
-                .clipped()
-
-            HStack(spacing: 4) {
-                if let mediaType = item.mediaType {
-                    Text(mediaType.displayName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .liquidGlassClearCapsule()
-                }
-
-                if item.isBurst {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.caption2)
-                        .padding(5)
-                        .liquidGlassClearCapsule()
-                }
-
-                if isSelecting {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.title3)
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.white)
-                        .padding(4)
-                        .liquidGlassClearCapsule()
-                }
+                Spacer()
             }
-            .padding(4)
+            .padding(5)
+            .accessibilityHidden(true)
         }
+        .overlay {
+            if isSelecting && isSelected {
+                Rectangle()
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+            }
+        }
+        .contentShape(Rectangle())
         .task(id: item.imageID) {
-            guard let data = await coordinator.albumService.thumbnail(for: item),
-                  let image = UIImage(data: data) else {
+            if let cached = coordinator.albumService.cachedThumbnailImage(for: item, category: 1) {
+                thumbnail = cached
                 return
             }
-            thumbnail = image
+            guard let loaded = await coordinator.albumService.thumbnailImage(
+                for: item,
+                category: 1
+            ) else {
+                return
+            }
+            withAnimation(.easeOut(duration: 0.2)) {
+                thumbnail = loaded
+            }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityDescription)
+        .accessibilityValue(isSelecting ? (isSelected ? "已选中" : "未选中") : "")
+        .accessibilityAddTraits(
+            isSelected && isSelecting
+                ? [.isButton, .isSelected]
+                : [.isButton]
+        )
+        .accessibilityHint(
+            isSelecting
+                ? "双击切换选中"
+                : (item.isBurst ? "双击展开连拍组" : "双击查看大图")
+        )
+    }
+
+    private var accessibilityDescription: String {
+        var parts: [String] = []
+        if let fileName = item.fileName {
+            parts.append(fileName)
+        }
+        if let mediaType = item.mediaType {
+            parts.append(mediaType.displayName)
+        }
+        if item.isBurst {
+            parts.append("连拍组")
+        }
+        return parts.isEmpty ? "照片" : parts.joined(separator: "，")
     }
 }

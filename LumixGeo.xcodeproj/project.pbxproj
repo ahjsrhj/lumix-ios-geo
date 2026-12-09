@@ -16,6 +16,8 @@
 		A000000000000000000000301 /* MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000030 /* MainTabView.swift */; };
 		A000000000000000000000311 /* LocationTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000031 /* LocationTabView.swift */; };
 		A000000000000000000000321 /* LiquidGlassModifiers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000032 /* LiquidGlassModifiers.swift */; };
+		A0000000000000000000004F1 /* ToastView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000041 /* ToastView.swift */; };
+		A0000000000000000000004F2 /* LoadingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000042 /* LoadingViews.swift */; };
 		A000000000000000000000331 /* CameraControlView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000033 /* CameraControlView.swift */; };
 		A000000000000000000000341 /* CameraAlbumView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000034 /* CameraAlbumView.swift */; };
 		A000000000000000000000351 /* PhotoPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000035 /* PhotoPreviewView.swift */; };
@@ -55,6 +57,8 @@
 		A00000000000000000000030 /* MainTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainTabView.swift; sourceTree = "<group>"; };
 		A00000000000000000000031 /* LocationTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationTabView.swift; sourceTree = "<group>"; };
 		A00000000000000000000032 /* LiquidGlassModifiers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassModifiers.swift; sourceTree = "<group>"; };
+		A00000000000000000000041 /* ToastView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToastView.swift; sourceTree = "<group>"; };
+		A00000000000000000000042 /* LoadingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadingViews.swift; sourceTree = "<group>"; };
 		A00000000000000000000033 /* CameraControlView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlView.swift; sourceTree = "<group>"; };
 		A00000000000000000000034 /* CameraAlbumView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAlbumView.swift; sourceTree = "<group>"; };
 		A00000000000000000000035 /* PhotoPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoPreviewView.swift; sourceTree = "<group>"; };
@@ -169,6 +173,8 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000032 /* LiquidGlassModifiers.swift */,
+				A00000000000000000000041 /* ToastView.swift */,
+				A00000000000000000000042 /* LoadingViews.swift */,
 			);
 			path = Theme;
 			sourceTree = "<group>";
@@ -370,6 +376,8 @@
 				A000000000000000000000301 /* MainTabView.swift in Sources */,
 				A000000000000000000000311 /* LocationTabView.swift in Sources */,
 				A000000000000000000000321 /* LiquidGlassModifiers.swift in Sources */,
+				A0000000000000000000004F1 /* ToastView.swift in Sources */,
+				A0000000000000000000004F2 /* LoadingViews.swift in Sources */,
 				A000000000000000000000331 /* CameraControlView.swift in Sources */,
 				A000000000000000000000341 /* CameraAlbumView.swift in Sources */,
 				A000000000000000000000351 /* PhotoPreviewView.swift in Sources */,

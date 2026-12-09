@@ -16,6 +16,10 @@ final class CameraControlService: ObservableObject {
     @Published private(set) var isBulbLocked = false
     @Published private(set) var bulbLockedSince: Date?
     @Published private(set) var lastCommand: LumixShutterCommand?
+    /// 录像按键当前是否处于按下保持态（`0x06` 已发出、待 `0x07` 松开）。
+    @Published private(set) var isVideoHeld = false
+    /// 录像按键点击后的录制状态估算（每次完整按下+松开切换一次）。
+    @Published private(set) var isRecording = false
 
     /// 触控高频节流：同一指令最小发送间隔。
     private let minimumCommandInterval: TimeInterval = 0.08
@@ -23,6 +27,7 @@ final class CameraControlService: ObservableObject {
     private var lastPressCommandDate = Date.distantPast
     private var armTimeoutWorkItem: DispatchWorkItem?
     private var pendingDisarmWorkItem: DispatchWorkItem?
+    private var videoReleaseWorkItem: DispatchWorkItem?
     private let armTimeout: TimeInterval = 3
     /// Bulb 锁定退出时，先发 `[0x05]` 延时 400ms 再发 `[0x03]`。
     private let bulbReleaseDelay: TimeInterval = 0.4
@@ -87,6 +92,10 @@ final class CameraControlService: ObservableObject {
         armTimeoutWorkItem = nil
         pendingDisarmWorkItem?.cancel()
         pendingDisarmWorkItem = nil
+        videoReleaseWorkItem?.cancel()
+        videoReleaseWorkItem = nil
+        // 遥控被解除时录像状态一并复位，避免回到页面后按钮与真实状态脱节。
+        isRecording = false
 
         guard state.isArmed || state == .armingStep1 || state == .armingStep2 else {
             if state != .idle {
@@ -100,30 +109,33 @@ final class CameraControlService: ObservableObject {
             return
         }
 
-        let hadHeldState = isShutterHeld || isBulbLocked
+        let hadHeldShutter = isShutterHeld || isBulbLocked
+        let hadHeldVideo = isVideoHeld
         eventLog.log(
-            "开始解除遥控武装\(hadHeldState ? "（先松开快门，\(Int(bulbReleaseDelay * 1000))ms 后发 [0x03]）" : "（直接发 [0x03]）")。",
+            "开始解除遥控武装\(hadHeldShutter || hadHeldVideo ? "（先释放按键，\(Int(bulbReleaseDelay * 1000))ms 后发 [0x03]）" : "（直接发 [0x03]）")。",
             category: "控制"
         )
         state = .disarming
-        if isShutterHeld || isBulbLocked {
+        if hadHeldShutter || hadHeldVideo {
             isShutterHeld = false
             isBulbLocked = false
             bulbLockedSince = nil
-            send(.shutterRelease) { [weak self] _ in
-                guard let self else {
-                    return
-                }
-                let workItem = DispatchWorkItem { [weak self] in
-                    self?.send(.disarm) { _ in }
-                    self?.state = .idle
-                }
-                self.pendingDisarmWorkItem = workItem
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + self.bulbReleaseDelay,
-                    execute: workItem
-                )
+            isVideoHeld = false
+            if hadHeldShutter {
+                send(.shutterRelease) { _ in }
             }
+            if hadHeldVideo {
+                send(.videoRelease) { _ in }
+            }
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.send(.disarm) { _ in }
+                self?.state = .idle
+            }
+            pendingDisarmWorkItem = workItem
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + bulbReleaseDelay,
+                execute: workItem
+            )
         } else {
             send(.disarm) { [weak self] _ in
                 self?.state = .idle
@@ -201,19 +213,61 @@ final class CameraControlService: ObservableObject {
         eventLog.log("Bulb 长曝光已解锁。", category: "控制")
     }
 
+    /// 按下录像键（`[0x06]`，对齐 LUMIX Lab `ShootingVideoView` 瞬时按键协议）。
     func pressVideo() {
         guard state.isArmed else {
             arm()
             return
         }
-        send(.videoPress) { _ in }
-    }
-
-    func releaseVideo() {
-        guard state.isArmed else {
+        guard !isVideoHeld else {
             return
         }
-        send(.videoRelease) { _ in }
+        isVideoHeld = true
+        let dispatched = send(.videoPress) { [weak self] success in
+            guard !success else {
+                return
+            }
+            self?.isVideoHeld = false
+            self?.fail("发送录像按下指令失败。")
+        }
+        guard dispatched else {
+            isVideoHeld = false
+            return
+        }
+        Self.hapticImpact(.medium)
+    }
+
+    /// 松开录像键（`[0x07]`），完成一次完整的录制启停按键周期。
+    func releaseVideo() {
+        guard isVideoHeld else {
+            return
+        }
+        isVideoHeld = false
+        send(.videoRelease) { [weak self] success in
+            guard success else {
+                self?.fail("发送录像松开指令失败。")
+                return
+            }
+            self?.isRecording.toggle()
+        }
+    }
+
+    /// 单击录像键：依次触发按下（`[0x06]`）与松开（`[0x07]`），避免录像键一直卡在按下态。
+    func toggleVideo() {
+        guard state.isArmed else {
+            arm()
+            return
+        }
+        videoReleaseWorkItem?.cancel()
+        pressVideo()
+        guard isVideoHeld else {
+            return
+        }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.releaseVideo()
+        }
+        videoReleaseWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: workItem)
     }
 
     /// 当前 Bulb 已锁定秒数（UI 计时器使用）。
@@ -382,9 +436,13 @@ extension CameraControlService {
             armTimeoutWorkItem = nil
             pendingDisarmWorkItem?.cancel()
             pendingDisarmWorkItem = nil
+            videoReleaseWorkItem?.cancel()
+            videoReleaseWorkItem = nil
             isShutterHeld = false
             isBulbLocked = false
             bulbLockedSince = nil
+            isVideoHeld = false
+            isRecording = false
             if state != .idle {
                 eventLog.log(
                     "蓝牙连接变化（\(connectionState.displayName)），遥控状态由「\(state.displayName)」复位为未启用\(hadHeldState ? "，已强制释放快门保持态" : "")。",

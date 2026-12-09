@@ -332,6 +332,61 @@ extension CameraGalleryItem {
             )
         }
     }
+
+    /// 生成适合 AirDrop / 系统分享的临时下载请求。
+    ///
+    /// - Parameter preferDisplayableMedia: 为 `true` 时，复合格式（RAW+JPEG / RAW+HEIF）
+    ///   优先只下载 JPEG / HEIF 成片，方便接收方直接预览且传输更快。
+    func shareRequests(preferDisplayableMedia: Bool = true) -> [CameraDownloadRequest] {
+        guard let mediaType else {
+            return []
+        }
+        let targetTypes: [CameraMediaType]
+        if preferDisplayableMedia {
+            switch mediaType {
+            case .rawPlusJPEG:
+                targetTypes = [.jpeg]
+            case .rawPlusHEIF:
+                targetTypes = [.heif]
+            default:
+                targetTypes = mediaType.splitTypes
+            }
+        } else {
+            targetTypes = mediaType.splitTypes
+        }
+        return targetTypes.map { type in
+            CameraDownloadRequest(
+                imageID: imageID,
+                type: type,
+                imageSize: .original,
+                burstID: burstID,
+                fileName: fileName
+            )
+        }
+    }
+
+    /// 预览页当高清缩略图缺失时，用于回退拉取原图的单文件请求（视频不做静图回退）。
+    var previewDownloadRequest: CameraDownloadRequest? {
+        guard let mediaType, !mediaType.isVideo else {
+            return nil
+        }
+        let targetType: CameraMediaType
+        switch mediaType {
+        case .rawPlusJPEG:
+            targetType = .jpeg
+        case .rawPlusHEIF:
+            targetType = .heif
+        default:
+            targetType = mediaType
+        }
+        return CameraDownloadRequest(
+            imageID: imageID,
+            type: targetType,
+            imageSize: .original,
+            burstID: burstID,
+            fileName: fileName
+        )
+    }
 }
 
 enum CameraGalleryFilter: Equatable {

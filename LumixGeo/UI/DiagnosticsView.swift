@@ -1,34 +1,43 @@
 import CoreBluetooth
 import SwiftUI
 
+/// 诊断与实时日志页：统一升级为环境光影画布 + 玻璃胶囊筛选条 + 可选择报文日志面板。
 struct DiagnosticsView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @EnvironmentObject private var logStore: EventLogStore
     @Environment(\.dismiss) private var dismiss
 
+    @Namespace private var filterNamespace
     @State private var selectedCategory: String?
     @State private var minimumLevel: EventLogEntry.Level?
-
-    private var visibleEntries: [EventLogEntry] {
-        logStore.filtered(category: selectedCategory, minimumLevel: minimumLevel)
-            .reversed()
-    }
+    @State private var showingClearConfirmation = false
+    /// 缓存筛选结果：避免 header / isEmpty / ForEach 各求值一次造成重复过滤。
+    @State private var visibleEntries: [EventLogEntry] = []
 
     var body: some View {
         NavigationStack {
-            List {
-                statusSection
-                sessionSection
-                packetSection
-                actionSection
-                filterSection
-                logSection
+            ZStack {
+                GlassAmbientCanvas()
+
+                ScrollView {
+                    LazyVStack(spacing: 16) {
+                        statusCard
+                        sessionCard
+                        packetCard
+                        actionCard
+                        filterCard
+                        logCard
+                    }
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
+                }
             }
             .navigationTitle("诊断")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") {
+                    Button("关闭") {
                         dismiss()
                     }
                 }
@@ -37,167 +46,402 @@ struct DiagnosticsView: View {
                     ShareLink(item: logStore.exportText) {
                         Image(systemName: "square.and.arrow.up")
                     }
+                    .accessibilityLabel("导出诊断日志")
 
                     Button(role: .destructive) {
-                        logStore.clear()
+                        showingClearConfirmation = true
                     } label: {
                         Image(systemName: "trash")
                     }
+                    .accessibilityLabel("清空日志")
                 }
+            }
+            .animation(.snappy, value: selectedCategory)
+            .animation(.snappy, value: minimumLevel)
+            .confirmationDialog(
+                "清空全部诊断日志？",
+                isPresented: $showingClearConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("清空日志", role: .destructive) {
+                    logStore.clear()
+                    refreshEntries()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将删除全部 \(logStore.entries.count) 条本地日志，无法恢复。")
+            }
+            .onAppear {
+                refreshEntries()
+            }
+            // 监听末尾条目 ID 与总数：避免日志达 200 条上限滚动淘汰后 count 不变导致界面停止刷新。
+            .onChange(of: logStore.entries.last?.id) { _, _ in
+                refreshEntries()
+            }
+            .onChange(of: logStore.entries.count) { _, _ in
+                refreshEntries()
+            }
+            .onChange(of: selectedCategory) { _, _ in
+                refreshEntries()
+            }
+            .onChange(of: minimumLevel) { _, _ in
+                refreshEntries()
             }
         }
     }
 
-    private var statusSection: some View {
-        Section("实时状态") {
-            LabeledContent("相机", value: coordinator.cameraStatusText)
-            LabeledContent("蓝牙", value: coordinator.bluetoothStateText)
-            LabeledContent("连接", value: coordinator.connectionStateText)
-            LabeledContent("GPS", value: coordinator.gpsStateText)
-            LabeledContent("定位权限", value: coordinator.locationPermissionText)
-            LabeledContent("最近写入", value: coordinator.lastWriteText)
-            LabeledContent("坐标", value: coordinator.lastCoordinateText)
+    private func refreshEntries() {
+        visibleEntries = logStore
+            .filtered(category: selectedCategory, minimumLevel: minimumLevel)
+            .reversed()
+    }
+
+    // MARK: - 实时状态
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCardHeader("实时状态", systemImage: "waveform.path.ecg")
+
+            GlassStatusRow(
+                title: "相机",
+                value: coordinator.cameraStatusText,
+                systemImage: "camera"
+            )
+            GlassStatusRow(
+                title: "蓝牙",
+                value: coordinator.bluetoothStateText,
+                systemImage: "antenna.radiowaves.left.and.right"
+            )
+            GlassStatusRow(
+                title: "连接",
+                value: coordinator.connectionStateText,
+                systemImage: "link"
+            )
+            GlassStatusRow(
+                title: "GPS",
+                value: coordinator.gpsStateText,
+                systemImage: "location"
+            )
+            GlassStatusRow(
+                title: "定位权限",
+                value: coordinator.locationPermissionText,
+                systemImage: "lock.shield"
+            )
+            GlassStatusRow(
+                title: "最近写入",
+                value: coordinator.lastWriteText,
+                systemImage: "clock"
+            )
+            GlassStatusRow(
+                title: "坐标",
+                value: coordinator.lastCoordinateText,
+                systemImage: "mappin.and.ellipse"
+            )
 
             if let error = coordinator.lastError {
+                Divider()
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
+                    .textSelection(.enabled)
             }
         }
+        .padding()
+        .liquidGlassCard()
     }
 
-    private var sessionSection: some View {
-        Section("控制 / 相册会话") {
-            LabeledContent(
-                "Wi-Fi 工作流",
-                value: coordinator.sessionManager.wifiWorkflowState.displayName
+    // MARK: - 控制 / 相册会话
+
+    private var sessionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCardHeader("控制 / 相册会话", systemImage: "slider.horizontal.3")
+
+            GlassStatusRow(
+                title: "Wi-Fi 工作流",
+                value: coordinator.sessionManager.wifiWorkflowState.displayName,
+                systemImage: "arrow.triangle.branch"
             )
-            LabeledContent(
-                "相册 Wi-Fi",
-                value: coordinator.wifiManager.state.displayName
+            GlassStatusRow(
+                title: "相册 Wi-Fi",
+                value: coordinator.wifiManager.state.displayName,
+                systemImage: "wifi"
             )
             if let host = coordinator.wifiManager.gatewayHost {
-                LabeledContent("相机地址", value: host)
+                GlassStatusRow(
+                    title: "相机地址",
+                    value: host,
+                    systemImage: "network"
+                )
             }
-            LabeledContent(
-                "遥控快门",
-                value: coordinator.controlService.state.displayName
+            GlassStatusRow(
+                title: "遥控快门",
+                value: coordinator.controlService.state.displayName,
+                systemImage: "camera.shutter.button"
             )
             if let properties = coordinator.controlService.shutterCommandProperties {
-                LabeledContent("快门特征属性", value: properties)
+                GlassStatusRow(
+                    title: "快门特征属性",
+                    value: properties,
+                    systemImage: "tag"
+                )
             }
             if let properties = coordinator.bleManager.describeProperties(
                 for: LumixBLEUUIDs.actionMode
             ) {
-                LabeledContent("ACTION_MODE 属性", value: properties)
+                GlassStatusRow(
+                    title: "ACTION_MODE 属性",
+                    value: properties,
+                    systemImage: "tag"
+                )
             }
-            LabeledContent(
-                "已导入文件",
-                value: "\(coordinator.importedStore.assets.count)"
+            GlassStatusRow(
+                title: "已导入文件",
+                value: "\(coordinator.importedStore.assets.count)",
+                systemImage: "tray.full"
             )
+
             if let lastError = coordinator.wifiManager.lastError {
+                Divider()
                 Label(lastError, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
+                    .textSelection(.enabled)
             }
             if let lastError = coordinator.controlService.lastError {
+                Divider()
                 Label(lastError, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
-            }
-        }
-    }
-
-    private var filterSection: some View {
-        Section("日志筛选") {
-            Picker("分类", selection: $selectedCategory) {
-                Text("全部").tag(String?.none)
-                ForEach(logStore.categories, id: \.self) { category in
-                    Text(category).tag(String?.some(category))
-                }
-            }
-
-            Picker("最低级别", selection: $minimumLevel) {
-                Text("全部").tag(EventLogEntry.Level?.none)
-                ForEach(EventLogEntry.Level.allCases, id: \.self) { level in
-                    Text(level.displayName).tag(EventLogEntry.Level?.some(level))
-                }
-            }
-        }
-    }
-
-    private var packetSection: some View {
-        Section("最近 GPS 报文") {
-            if coordinator.lastPacketHex.isEmpty {
-                Text("尚未写入 GPS_INFORMATION。")
-                    .foregroundStyle(.secondary)
-            } else {
-                Text(coordinator.lastPacketSummary)
-                    .font(.footnote)
-
-                Text(coordinator.lastPacketHex)
-                    .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
             }
         }
+        .padding()
+        .liquidGlassCard()
     }
 
-    private var actionSection: some View {
-        Section("操作") {
-            Button {
-                coordinator.resendLatestLocation()
-            } label: {
-                Label("立即补发坐标", systemImage: "location.fill")
-            }
-            .disabled(coordinator.connectionState != .ready)
+    // MARK: - 最近 GPS 报文
 
-            Button {
-                coordinator.sendCameraTimeNow()
-            } label: {
-                Label("写入相机时间", systemImage: "clock.arrow.circlepath")
+    private var packetCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCardHeader("最近 GPS 报文", systemImage: "dot.radiowaves.left.and.right")
+
+            if coordinator.lastPacketHex.isEmpty {
+                ContentUnavailableView(
+                    "尚未写入 GPS 报文",
+                    systemImage: "antenna.radiowaves.left.and.right.slash",
+                    description: Text("相机握手完成并请求定位后会出现在这里。")
+                )
+                .padding(.vertical, 8)
+            } else {
+                Text(coordinator.lastPacketSummary)
+                    .font(.footnote)
+                    .textSelection(.enabled)
+
+                Text(coordinator.lastPacketHex)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.45), in: LiquidGlass.innerShape)
             }
-            .disabled(coordinator.connectionState != .ready)
+        }
+        .padding()
+        .liquidGlassCard()
+    }
+
+    // MARK: - 快捷操作
+
+    private var actionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCardHeader("调试操作", systemImage: "wrench.and.screwdriver")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    resendLocationButton
+                    syncTimeButton
+                }
+                VStack(spacing: 10) {
+                    resendLocationButton
+                    syncTimeButton
+                }
+            }
+            .controlSize(.large)
 
             Button {
                 coordinator.reconnectNow()
             } label: {
-                Label("重新挂起连接", systemImage: "bolt.horizontal")
+                Label(
+                    coordinator.isYieldingConnection ? "立即恢复连接" : "重新连接相机",
+                    systemImage: "bolt.horizontal"
+                )
+                .frame(maxWidth: .infinity)
             }
+            .buttonStyle(.glass)
+            .controlSize(.large)
         }
+        .padding()
+        .liquidGlassCard()
     }
 
-    private var logSection: some View {
-        Section("最近日志（\(visibleEntries.count)/\(logStore.entries.count)/\(EventLogStore.maximumEntries)）") {
-            if visibleEntries.isEmpty {
-                Text("暂无匹配日志。")
+    private var resendLocationButton: some View {
+        Button {
+            coordinator.resendLatestLocation()
+        } label: {
+            Label("立即补发坐标", systemImage: "location.fill")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.glass)
+        .disabled(coordinator.connectionState != .ready)
+    }
+
+    private var syncTimeButton: some View {
+        Button {
+            coordinator.sendCameraTimeNow()
+        } label: {
+            Label("写入相机时间", systemImage: "clock.arrow.circlepath")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.glass)
+        .disabled(coordinator.connectionState != .ready)
+    }
+
+    // MARK: - 玻璃胶囊日志筛选
+
+    private var filterCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCardHeader("日志筛选", systemImage: "line.3.horizontal.decrease.circle")
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("分类")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-            } else {
-                ForEach(visibleEntries) { entry in
-                    VStack(alignment: .leading, spacing: 5) {
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainer(spacing: 8) {
                         HStack(spacing: 8) {
-                            Text(entry.level.displayName)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(color(for: entry.level))
+                            GlassFilterChip(
+                                title: "全部",
+                                isSelected: selectedCategory == nil
+                            ) {
+                                selectedCategory = nil
+                            }
+                            .glassEffectID("cat_all", in: filterNamespace)
 
-                            Text(entry.category)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-
-                            Spacer()
-
-                            Text(entry.date.formatted(date: .omitted, time: .standard))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                            ForEach(logStore.categories, id: \.self) { category in
+                                GlassFilterChip(
+                                    title: category,
+                                    isSelected: selectedCategory == category
+                                ) {
+                                    selectedCategory = category
+                                }
+                                .glassEffectID("cat_\(category)", in: filterNamespace)
+                            }
                         }
-
-                        Text(entry.message)
-                            .font(.footnote)
-                            .textSelection(.enabled)
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("最低级别")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            GlassFilterChip(
+                                title: "全部",
+                                isSelected: minimumLevel == nil
+                            ) {
+                                minimumLevel = nil
+                            }
+                            .glassEffectID("lvl_all", in: filterNamespace)
+
+                            ForEach(EventLogEntry.Level.allCases, id: \.self) { level in
+                                GlassFilterChip(
+                                    title: level.displayName,
+                                    isSelected: minimumLevel == level,
+                                    tint: color(for: level)
+                                ) {
+                                    minimumLevel = level
+                                }
+                                .glassEffectID("lvl_\(level.rawValue)", in: filterNamespace)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
                 }
             }
         }
+        .padding()
+        .liquidGlassCard()
+    }
+
+    // MARK: - 最近日志
+
+    private var logCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            GlassCardHeader(
+                "最近日志（\(visibleEntries.count)/\(logStore.entries.count)/\(EventLogStore.maximumEntries)）",
+                systemImage: "doc.text.magnifyingglass"
+            )
+
+            if visibleEntries.isEmpty {
+                ContentUnavailableView(
+                    "暂无匹配日志",
+                    systemImage: "line.3.horizontal.decrease.circle",
+                    description: Text(
+                        selectedCategory == nil && minimumLevel == nil
+                            ? "还没有产生任何日志。"
+                            : "当前筛选条件下没有日志。"
+                    )
+                )
+                .padding(.vertical, 8)
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(visibleEntries) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text(entry.level.displayName)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(color(for: entry.level))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        color(for: entry.level).opacity(0.14),
+                                        in: .capsule
+                                    )
+
+                                Text(entry.category)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+
+                                Spacer()
+
+                                Text(entry.date, format: .dateTime.hour().minute().second())
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(
+                                        entry.date.formatted(date: .abbreviated, time: .standard)
+                                    )
+                            }
+
+                            Text(entry.message)
+                                .font(.footnote)
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary.opacity(0.42), in: LiquidGlass.innerShape)
+                    }
+                }
+            }
+        }
+        .padding()
+        .liquidGlassCard()
     }
 
     private func color(for level: EventLogEntry.Level) -> Color {

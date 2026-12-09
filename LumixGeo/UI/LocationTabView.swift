@@ -2,85 +2,118 @@ import CoreLocation
 import SwiftUI
 import UIKit
 
-/// 「定位」Tab：完整保留 v0.6.1 的定位同步能力，升级为全出血通透画布 + 液态玻璃卡片。
+/// 「定位」Tab：完整保留 v0.6.1 的定位同步能力，升级为环境光影画布 + 悬浮玻璃顶栏 + 材质卡片。
 struct LocationTabView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
 
     @Binding var showingPairing: Bool
     @Binding var showingDiagnostics: Bool
 
+    @State private var showingYieldConfirmation = false
+    @ScaledMetric(relativeTo: .title3) private var badgeSize: CGFloat = 88
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    GlassTopBar(
-                        showingPairing: $showingPairing,
-                        showingDiagnostics: $showingDiagnostics
-                    )
+            ZStack {
+                GlassAmbientCanvas()
 
-                    header
+                ScrollView {
+                    VStack(spacing: 16) {
+                        header
 
-                    if coordinator.locationAuthorization != .authorizedAlways {
-                        permissionBanner
+                        if coordinator.locationAuthorization != .authorizedAlways {
+                            permissionBanner
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
+                        if let lastError = coordinator.lastError {
+                            errorBanner(lastError)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
+                        statusCard
+
+                        if coordinator.isPaired {
+                            syncCard
+                            settingsCard
+                        } else {
+                            setupCard
+                        }
+
+                        tipsCard
                     }
-
-                    if let lastError = coordinator.lastError {
-                        errorBanner(lastError)
-                    }
-
-                    statusCard
-
-                    if coordinator.isPaired {
-                        syncCard
-                        settingsCard
-                    } else {
-                        setupCard
-                    }
-
-                    tipsCard
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+                    .padding(.bottom, 28)
                 }
-                .padding(.horizontal)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
             }
-            // 全出血画布：不使用实心背景遮挡，确保玻璃折射与 iOS 27 系统透明度滑块生效。
-            .background(Color.clear.ignoresSafeArea())
+            .safeAreaInset(edge: .top) {
+                GlassTopBar(
+                    showingPairing: $showingPairing,
+                    showingDiagnostics: $showingDiagnostics
+                )
+                .padding(.horizontal)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+            }
             .navigationTitle("Lumix Geo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
+            .animation(.snappy, value: coordinator.locationAuthorization)
+            .animation(.snappy, value: coordinator.lastError)
+            .animation(.snappy, value: coordinator.isPaired)
+            .animation(.snappy, value: coordinator.isYieldingConnection)
+            .announceOnChange(of: coordinator.lastError) { "错误：\($0)" }
+            .confirmationDialog(
+                "让出蓝牙连接？",
+                isPresented: $showingYieldConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("让出 15 分钟", role: .destructive) {
+                    coordinator.pauseConnectionForTransfer(minutes: 15)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("蓝牙将断开，GPS 同步暂停 15 分钟，到期后后台自动恢复。")
+            }
+            .sensoryFeedback(.selection, trigger: coordinator.syncEnabled)
+            .sensoryFeedback(.selection, trigger: coordinator.powerMode)
         }
     }
 
     private var header: some View {
         VStack(spacing: 12) {
             ZStack {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.12))
-                    .frame(width: 92, height: 92)
-
                 Image(systemName: "location.viewfinder")
-                    .font(.system(size: 44, weight: .medium))
-                    .foregroundStyle(.tint)
+                    .font(.system(size: badgeSize * 0.46, weight: .medium))
+                    .foregroundStyle(
+                        coordinator.gpsState == .syncing
+                            ? Color.accentColor
+                            : Color.primary
+                    )
+                    .symbolEffect(.pulse, isActive: coordinator.gpsState == .syncing)
+                    .frame(width: badgeSize, height: badgeSize)
+                    .liquidGlassCircle(
+                        tint: coordinator.gpsState == .syncing ? .accentColor : nil
+                    )
             }
 
-            Text("LUMIX S9 地理信息同步")
+            Text("LUMIX 地理信息同步")
                 .font(.title3.weight(.semibold))
 
             Text("相机未连接时保持定位完全关闭，连接后再按需同步坐标。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 330)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
     }
 
     private var statusCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            GlassCardHeader("当前状态", systemImage: "waveform.path.ecg") {
-                connectionBadge
-            }
+            GlassCardHeader("当前状态", systemImage: "waveform.path.ecg")
 
             GlassStatusRow(
                 title: "相机",
@@ -107,35 +140,15 @@ struct LocationTabView: View {
 
             if let model = coordinator.cameraModelText {
                 Divider()
-                Text(model)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                GlassStatusRow(
+                    title: "机型 / 固件",
+                    value: model,
+                    systemImage: "info.circle"
+                )
             }
         }
         .padding()
         .liquidGlassCard()
-    }
-
-    private var connectionBadge: some View {
-        let title: String
-        let tint: Color
-        switch coordinator.connectionState {
-        case .ready:
-            title = "在线"
-            tint = .green
-        case .paused:
-            title = "已暂停"
-            tint = .orange
-        default:
-            title = "待机"
-            tint = .secondary
-        }
-        return Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .liquidGlassCapsule(tint: tint)
     }
 
     private var setupCard: some View {
@@ -152,7 +165,7 @@ struct LocationTabView: View {
                 Label("添加 LUMIX 相机", systemImage: "plus.circle.fill")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .controlSize(.large)
         }
         .padding()
@@ -161,20 +174,14 @@ struct LocationTabView: View {
 
     private var syncCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label("定位同步", systemImage: "location.fill")
-                    .font(.headline)
-
-                Spacer()
-
-                Toggle(
-                    "自动同步",
-                    isOn: Binding(
-                        get: { coordinator.syncEnabled },
-                        set: { coordinator.setSyncEnabled($0) }
-                    )
+            Toggle(
+                isOn: Binding(
+                    get: { coordinator.syncEnabled },
+                    set: { coordinator.setSyncEnabled($0) }
                 )
-                .labelsHidden()
+            ) {
+                Label("定位自动同步", systemImage: "location.fill")
+                    .font(.headline)
             }
 
             GlassStatusRow(
@@ -188,31 +195,30 @@ struct LocationTabView: View {
                 systemImage: "clock"
             )
 
-            Text(coordinator.lastCoordinateText)
-                .font(.system(.footnote, design: .monospaced))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 12) {
-                Button {
-                    coordinator.resendLatestLocation()
-                } label: {
-                    Label("补发坐标", systemImage: "arrow.clockwise")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(coordinator.connectionState != .ready)
-
-                Button {
-                    coordinator.reconnectNow()
-                } label: {
-                    Label(
-                        coordinator.isYieldingConnection ? "立即恢复" : "重新连接",
-                        systemImage: "bolt.horizontal"
-                    )
-                    .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("最近坐标")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(coordinator.lastCoordinateText)
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(.primary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("最近坐标 \(coordinator.lastCoordinateText)")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    resendButton
+                    reconnectButton
+                }
+                // 大字号 / 窄屏下改为上下布局，避免按钮文案被截断。
+                VStack(spacing: 12) {
+                    resendButton
+                    reconnectButton
+                }
+            }
+            .controlSize(.large)
 
             if coordinator.isYieldingConnection {
                 Button {
@@ -223,20 +229,26 @@ struct LocationTabView: View {
                         systemImage: "play.circle.fill"
                     )
                     .frame(maxWidth: .infinity)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
             } else if coordinator.syncEnabled {
                 Button {
-                    coordinator.pauseConnectionForTransfer(minutes: 15)
+                    showingYieldConfirmation = true
                 } label: {
                     Label("让出连接 15 分钟（给 Wi-Fi 传图）", systemImage: "wifi")
                         .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .tint(.orange)
+                .controlSize(.large)
             }
 
-            Text("仅当相机已连接、自动同步开启且相机请求 GPS 时，才会启动 CoreLocation。使用 Wi-Fi 同步照片前可一键让出蓝牙，避免相机提示被其他设备占用。")
+            Text("仅当相机已连接、自动同步开启且相机请求 GPS 时，才会启动 CoreLocation。使用外部 Wi-Fi 传图前可一键让出蓝牙，避免相机提示被占用。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -275,7 +287,7 @@ struct LocationTabView: View {
             ) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("相机开 Wi-Fi 时自动让出 15 分钟")
-                    Text("检测到相机启动 Wi-Fi 时自动断开蓝牙，避免其他传图工具提示被占用，15 分钟后后台自动恢复。App 内「相册」建链期间不会触发。")
+                    Text("检测到相机在机身开启 Wi-Fi 时自动断开蓝牙，15 分钟后后台恢复；App 内「相册」连接期间不会触发。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -289,7 +301,7 @@ struct LocationTabView: View {
             ) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("连接后自动校准相机时间")
-                    Text("实验性功能，需在 S9 真机确认 TIME_INFORMATION 字节序。")
+                    Text("蓝牙握手完成后自动将当前时间与时区写入相机。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -313,6 +325,32 @@ struct LocationTabView: View {
         .liquidGlassCard()
     }
 
+    private var resendButton: some View {
+        Button {
+            coordinator.resendLatestLocation()
+        } label: {
+            Label("补发坐标", systemImage: "arrow.clockwise")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.glass)
+        .disabled(coordinator.connectionState != .ready)
+    }
+
+    private var reconnectButton: some View {
+        Button {
+            coordinator.reconnectNow()
+        } label: {
+            Label(
+                coordinator.isYieldingConnection ? "立即恢复" : "重新连接",
+                systemImage: "bolt.horizontal"
+            )
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.glass)
+        // 已连接时重新连接只会打断现有会话，因此禁用。
+        .disabled(coordinator.connectionState == .ready && !coordinator.isYieldingConnection)
+    }
+
     private var permissionBanner: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("需要“始终允许”定位", systemImage: "exclamationmark.triangle.fill")
@@ -323,42 +361,56 @@ struct LocationTabView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
-            HStack {
-                if coordinator.locationAuthorization == .notDetermined {
-                    Button("授予始终定位") {
-                        coordinator.requestAlwaysLocation()
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button("查看步骤") {
-                        showingPairing = true
-                    }
-                    .buttonStyle(.bordered)
-                } else if coordinator.locationAuthorization == .authorizedWhenInUse {
-                    Button("升级为始终允许") {
-                        coordinator.requestAlwaysLocation()
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button("打开系统设置") {
-                        openSystemSettings()
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button("打开系统设置") {
-                        openSystemSettings()
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button("查看步骤") {
-                        showingPairing = true
-                    }
-                    .buttonStyle(.bordered)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    permissionPrimaryButton
+                    permissionSecondaryButton
+                }
+                VStack(spacing: 12) {
+                    permissionPrimaryButton
+                    permissionSecondaryButton
                 }
             }
+            .controlSize(.large)
         }
         .padding()
         .liquidGlassCard()
+    }
+
+    @ViewBuilder
+    private var permissionPrimaryButton: some View {
+        switch coordinator.locationAuthorization {
+        case .notDetermined:
+            Button("授予始终定位") {
+                coordinator.requestAlwaysLocation()
+            }
+            .buttonStyle(.glassProminent)
+        case .authorizedWhenInUse:
+            Button("升级为始终允许") {
+                coordinator.requestAlwaysLocation()
+            }
+            .buttonStyle(.glassProminent)
+        default:
+            Button("打开系统设置") {
+                openSystemSettings()
+            }
+            .buttonStyle(.glassProminent)
+        }
+    }
+
+    @ViewBuilder
+    private var permissionSecondaryButton: some View {
+        if coordinator.locationAuthorization == .authorizedWhenInUse {
+            Button("打开系统设置") {
+                openSystemSettings()
+            }
+            .buttonStyle(.glass)
+        } else {
+            Button("查看步骤") {
+                showingPairing = true
+            }
+            .buttonStyle(.glass)
+        }
     }
 
     private var tipsCard: some View {
@@ -386,13 +438,28 @@ struct LocationTabView: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "xmark.octagon.fill")
                 .foregroundStyle(.red)
+                .padding(.top, 2)
             Text(message)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                withAnimation(.snappy) {
+                    coordinator.clearLastError()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("关闭错误提示")
         }
         .padding()
         .liquidGlassCard()
+        .accessibilityElement(children: .contain)
     }
 
     private func openSystemSettings() {

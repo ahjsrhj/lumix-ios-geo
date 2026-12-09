@@ -1,17 +1,27 @@
 import SwiftUI
+import UIKit
 
-/// iOS 26/27 Liquid Glass 统一视觉令牌。
+/// iOS 26/27 Liquid Glass 统一视觉令牌与组件。
 ///
-/// 最低部署目标为 iOS 26.0+，因此直接使用原生 `.glassEffect(_:in:)` /
-/// `GlassEffectContainer` / `glassEffectID`，不保留任何旧版 `Material` 回退分支。
+/// 设计层级遵循 Apple Liquid Glass HIG：
+/// - 浮层导航、工具栏、胶囊控件与操作按钮采用原生 `.glassEffect(_:in:)` /
+///   `GlassEffectContainer` / `.buttonStyle(.glass)`；
+/// - 滚动内容卡片采用通透材质面板（`liquidGlassCard()`），避免“玻璃叠玻璃”破坏折射与可读性；
+/// - 页面底图采用 `GlassAmbientCanvas` / `NightShootingCanvas`，确保玻璃折射有真实纵深与光影。
 enum LiquidGlass {
     /// 功能卡片 / 分组面板圆角。
-    static let cardCornerRadius: CGFloat = 22
+    static let cardCornerRadius: CGFloat = 24
+    /// 卡片内部次级模块圆角。
+    static let innerCornerRadius: CGFloat = 16
     /// 关联胶囊融合间距。
-    static let capsuleSpacing: CGFloat = 12
+    static let capsuleSpacing: CGFloat = 10
 
     static var cardShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+    }
+
+    static var innerShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: innerCornerRadius, style: .continuous)
     }
 }
 
@@ -22,69 +32,261 @@ extension Glass {
     }
 }
 
+/// 通用环境光影画布：为悬浮玻璃顶栏、底部 Dock 与半透明卡片提供柔和的折射底色。
+struct GlassAmbientCanvas: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if reduceTransparency {
+            Color(.systemGroupedBackground)
+                .ignoresSafeArea()
+        } else {
+            ZStack {
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [
+                            Color(red: 0.05, green: 0.08, blue: 0.11),
+                            Color(red: 0.04, green: 0.06, blue: 0.08),
+                            Color(red: 0.06, green: 0.09, blue: 0.10)
+                        ]
+                        : [
+                            Color(red: 0.93, green: 0.96, blue: 0.97),
+                            Color(red: 0.96, green: 0.97, blue: 0.98),
+                            Color(red: 0.93, green: 0.97, blue: 0.95)
+                        ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+
+                RadialGradient(
+                    colors: [
+                        Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.14),
+                        .clear
+                    ],
+                    center: .topLeading,
+                    startRadius: 20,
+                    endRadius: 360
+                )
+
+                RadialGradient(
+                    colors: [
+                        Color.blue.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                        .clear
+                    ],
+                    center: .bottomTrailing,
+                    startRadius: 20,
+                    endRadius: 380
+                )
+            }
+            .ignoresSafeArea()
+        }
+    }
+}
+
+/// 夜间 / 暗光拍摄画布：供「控制」页使用，避免浅色模式下屏幕强眩光干扰实拍。
+struct NightShootingCanvas: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if reduceTransparency {
+            Color(red: 0.07, green: 0.08, blue: 0.09)
+                .ignoresSafeArea()
+        } else {
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.05, green: 0.06, blue: 0.08),
+                        Color(red: 0.03, green: 0.04, blue: 0.05),
+                        Color(red: 0.06, green: 0.07, blue: 0.09)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                RadialGradient(
+                    colors: [
+                        Color.accentColor.opacity(0.14),
+                        .clear
+                    ],
+                    center: .top,
+                    startRadius: 10,
+                    endRadius: 340
+                )
+
+                RadialGradient(
+                    colors: [
+                        Color.orange.opacity(0.08),
+                        .clear
+                    ],
+                    center: .center,
+                    startRadius: 10,
+                    endRadius: 260
+                )
+            }
+            .ignoresSafeArea()
+        }
+    }
+}
+
+/// 滚动内容区卡片：采用通透材质 + 极细高光描边，避免与内部按钮/胶囊产生“玻璃叠玻璃”。
 private struct LiquidGlassCardModifier: ViewModifier {
     @Environment(\.appearsActive) private var appearsActive
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content
-            .glassEffect(.regular, in: LiquidGlass.cardShape)
-            .opacity(appearsActive ? 1 : 0.72)
+            .background {
+                if reduceTransparency {
+                    LiquidGlass.cardShape
+                        .fill(Color(.secondarySystemGroupedBackground))
+                } else {
+                    LiquidGlass.cardShape
+                        .fill(.regularMaterial)
+                }
+            }
+            .overlay {
+                LiquidGlass.cardShape
+                    .strokeBorder(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.14)
+                            : Color.white.opacity(0.65),
+                        lineWidth: 0.75
+                    )
+            }
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06),
+                radius: 14,
+                y: 6
+            )
+            .opacity(appearsActive ? 1 : 0.78)
     }
 }
 
 private struct LiquidGlassCapsuleModifier: ViewModifier {
     @Environment(\.appearsActive) private var appearsActive
     let tint: Color?
+    let interactive: Bool
 
     func body(content: Content) -> some View {
-        let glass: Glass = tint.map { .status($0) } ?? .regular
+        let base: Glass = tint.map { .status($0) } ?? .regular
+        let glass: Glass = interactive ? base.interactive() : base
         content
             .glassEffect(glass, in: .capsule)
             .opacity(appearsActive ? 1 : 0.72)
     }
 }
 
+private struct LiquidGlassCircleModifier: ViewModifier {
+    @Environment(\.appearsActive) private var appearsActive
+    let tint: Color?
+    let interactive: Bool
+    let clear: Bool
+
+    func body(content: Content) -> some View {
+        let base: Glass = clear
+            ? (tint.map { .clear.tint($0) } ?? .clear)
+            : (tint.map { .status($0) } ?? .regular)
+        let glass: Glass = interactive ? base.interactive() : base
+        content
+            .glassEffect(glass, in: .circle)
+            .opacity(appearsActive ? 1 : 0.72)
+    }
+}
+
 private struct LiquidGlassClearCapsuleModifier: ViewModifier {
+    @Environment(\.appearsActive) private var appearsActive
+    let tint: Color?
     let interactive: Bool
 
     func body(content: Content) -> some View {
-        content.glassEffect(
-            interactive ? .clear.interactive() : .clear,
-            in: .capsule
-        )
+        let base: Glass = tint.map { .clear.tint($0) } ?? .clear
+        let glass: Glass = interactive ? base.interactive() : base
+        content
+            .glassEffect(glass, in: .capsule)
+            .opacity(appearsActive ? 1 : 0.72)
     }
 }
 
 private struct LiquidGlassClearCardModifier: ViewModifier {
+    @Environment(\.appearsActive) private var appearsActive
     let interactive: Bool
 
     func body(content: Content) -> some View {
-        content.glassEffect(
-            interactive ? .clear.interactive() : .clear,
-            in: LiquidGlass.cardShape
-        )
+        content
+            .glassEffect(
+                interactive ? .clear.interactive() : .clear,
+                in: LiquidGlass.cardShape
+            )
+            .opacity(appearsActive ? 1 : 0.72)
+    }
+}
+
+/// 在指定值变为非空时向 VoiceOver 主动播报（替代不存在的 SwiftUI `accessibilityLiveRegion`）。
+private struct AccessibilityAnnouncementModifier<Value: Equatable>: ViewModifier {
+    let value: Value?
+    let message: (Value) -> String
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                if let value {
+                    UIAccessibility.post(notification: .announcement, argument: message(value))
+                }
+            }
+            .onChange(of: value) { _, newValue in
+                if let newValue {
+                    UIAccessibility.post(notification: .announcement, argument: message(newValue))
+                }
+            }
     }
 }
 
 extension View {
-    /// 标准功能卡片玻璃面板。
+    /// 标准功能卡片面板（通透材质 + 玻璃质感高光描边）。
     func liquidGlassCard() -> some View {
         modifier(LiquidGlassCardModifier())
     }
 
     /// 状态着色玻璃胶囊。
-    func liquidGlassCapsule(tint: Color? = nil) -> some View {
-        modifier(LiquidGlassCapsuleModifier(tint: tint))
+    ///
+    /// - Parameter interactive: 作为可点击控件使用时必须为 `true`（禁用时传 `false`）。
+    func liquidGlassCapsule(
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(LiquidGlassCapsuleModifier(tint: tint, interactive: interactive))
+    }
+
+    /// 圆形玻璃控件（用于悬浮图标钮、快门主控等）。
+    func liquidGlassCircle(
+        tint: Color? = nil,
+        clear: Bool = false,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(LiquidGlassCircleModifier(tint: tint, interactive: interactive, clear: clear))
     }
 
     /// 媒体 / 暗光场景的高通透悬浮胶囊。
-    func liquidGlassClearCapsule(interactive: Bool = false) -> some View {
-        modifier(LiquidGlassClearCapsuleModifier(interactive: interactive))
+    func liquidGlassClearCapsule(
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(LiquidGlassClearCapsuleModifier(tint: tint, interactive: interactive))
     }
 
     /// 媒体 / 暗光场景的高通透悬浮卡片。
     func liquidGlassClearCard(interactive: Bool = false) -> some View {
         modifier(LiquidGlassClearCardModifier(interactive: interactive))
+    }
+
+    /// 在值变为非空时触发 VoiceOver 朗读通知。
+    func announceOnChange<Value: Equatable>(
+        of value: Value?,
+        message: @escaping (Value) -> String
+    ) -> some View {
+        modifier(AccessibilityAnnouncementModifier(value: value, message: message))
     }
 }
 
@@ -153,5 +355,37 @@ struct GlassStatusRow: View {
                 .foregroundStyle(.primary)
         }
         .font(.subheadline)
+    }
+}
+
+/// 玻璃可交互筛选胶囊（用于相册筛选与诊断日志筛选条）。
+struct GlassFilterChip: View {
+    let title: String
+    var systemImage: String?
+    let isSelected: Bool
+    var tint: Color = .accentColor
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if let systemImage {
+                    Label(title, systemImage: systemImage)
+                } else {
+                    Text(title)
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 36)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .liquidGlassCapsule(
+            tint: isSelected ? tint : nil,
+            interactive: true
+        )
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 }

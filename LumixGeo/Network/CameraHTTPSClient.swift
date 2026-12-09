@@ -122,24 +122,23 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
 
     // MARK: - 相册接口
 
+    /// 切换当前卡槽。
+    ///
+    /// LUMIX Lab 3.1.0 实测（`CameraGalleryActivity.C0` + `L5.g`）：该端点是**切卡**接口，
+    /// body 必须携带 `CurrentSd`，空 body 会被相机以 `ResponseCode=400 err_param` 拒绝；
+    /// 成功判定为 `ResponseCode == 200 && Data.Result == 0`。
     func setCurrentSD(_ slot: String) async throws {
-        let response: CameraEmptyResponse = try await post(
+        let response: CameraCurrentSDResponse = try await post(
             path: "media/gallery/current-sd",
             body: CameraCurrentSDRequest(currentSD: slot)
         )
         try validate(header: response.header)
-    }
-
-    /// 读取当前卡槽状态。
-    ///
-    /// 相机响应体只含 `Result: int`（LUMIX Lab `GalleryCurrentSdResponseBean$DataBean`），
-    /// 不回传卡槽名，因此这里返回 `Bool`（`Result == 1` 视为已就绪），卡槽名由调用方自行记录。
-    func fetchCurrentSDReady() async throws -> Bool {
-        let response: CameraCurrentSDResponse = try await postEmpty(
-            path: "media/gallery/current-sd"
-        )
-        try validate(header: response.header)
-        return response.data?.result == 1
+        guard response.data?.result == 0 else {
+            throw CameraHTTPError.cameraRejected(
+                code: response.header?.responseCode,
+                messages: ["相机未确认切换到 \(slot)（Result=\(response.data?.result.map(String.init) ?? "缺失")）"]
+            )
+        }
     }
 
     func fetchCount(
@@ -275,12 +274,19 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
 
         var written = 0
         while written < expectedSize {
+            try Task.checkCancellation()
             let end = min(written + chunkSize - 1, expectedSize - 1)
-            let chunk = try await postBinary(
-                path: "media/image",
-                body: body,
-                range: written...end
-            )
+            let chunk: Data
+            do {
+                chunk = try await postBinary(
+                    path: "media/image",
+                    body: body,
+                    range: written...end
+                )
+            } catch CameraHTTPError.httpStatus(416) where written > 0 {
+                // 实际文件小于预期（例如复合格式拆出 JPEG），已读完时把 416 视为 EOF。
+                break
+            }
             guard !chunk.isEmpty else {
                 break
             }
