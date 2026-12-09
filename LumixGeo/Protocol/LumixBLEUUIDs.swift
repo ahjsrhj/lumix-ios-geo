@@ -1,4 +1,5 @@
 import CoreBluetooth
+import UIKit
 
 enum LumixBLEUUIDs {
     /// BLE 广播过滤服务 UUID（见 LUMIX Lab H5/j.java:342），用于扫描与后台广播过滤匹配。
@@ -164,4 +165,15 @@ enum LumixBLEConstants {
     static let panasonicCompanyIdentifier: UInt16 = 0x003A
     static let appInfoVersion = "3.1.0"
     static let appInfoText = "LUMIX LUT Creators APP \(appInfoVersion)"
+
+    /// 相机侧登记的 App 身份名（`FRIENDLY_NAME` 特征与 `/auth` 的 `FriendlyName` 必须同值）。
+    ///
+    /// LUMIX Lab 3.1.0 用 `android.os.Build.MODEL`（`util/M.java:82`），
+    /// 相机在 BLE 握手时把它写进 `FRIENDLY_NAME`，`/auth` 再回传同一个值做一致性校验。
+    /// 两者不一致时相机会以 `err_critical` 拒绝鉴权。
+    @MainActor
+    static let clientFriendlyName: String = {
+        let model = UIDevice.current.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.isEmpty ? "Lumix Geo" : model
+    }()
 }

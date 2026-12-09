@@ -60,12 +60,19 @@ final class CameraWiFiManager: ObservableObject {
     /// `ACTION_MODE = 0x01`：拉起相机 Wi-Fi AP。
     private let actionModeEnableWiFi: UInt8 = 0x01
     private let apStateEnabled: UInt8 = 0x01
+    /// `ACTION_MODE_RESULT = 0x01`：相机已接受动作模式并开始拉起 Wi-Fi。
+    ///
+    /// LUMIX Lab 3.1.0 只在收到该值后才推进到「连热点 + `/auth`」
+    /// （`z5/C3955p2.java`：`actionModeResult == 1` 才 `O()`）。
+    /// 相机尚未进入动作模式时 `/auth` 会被以 `err_critical` 拒绝。
+    private let actionModeAccepted: UInt8 = 0x01
     private let apStateWaitTimeout: TimeInterval = 8
     private let gatewayProbeTimeout: TimeInterval = 6
     private let gatewayProbeAttempts = 6
 
     private var apStateWaitTask: Task<Void, Never>?
     private var didObserveAPEnabled = false
+    private var didObserveActionModeAccepted = false
     private var linkCheckTask: Task<Void, Never>?
     /// 系统网络可达性监听：对应 LUMIX Lab 的 `ConnectivityManager.NetworkCallback`。
     ///
@@ -374,6 +381,7 @@ final class CameraWiFiManager: ObservableObject {
     private func requestCameraAP() {
         state = .requestingAP
         didObserveAPEnabled = false
+        didObserveActionModeAccepted = false
         let actionModeProperties = sessionManager.bleManager.describeProperties(
             for: LumixBLEUUIDs.actionMode
         ) ?? "未知"
@@ -414,6 +422,15 @@ final class CameraWiFiManager: ObservableObject {
             }
             guard !Task.isCancelled else {
                 return
+            }
+            // 对齐 LUMIX Lab `z5/C3955p2.java`：只有相机回 `ACTION_MODE_RESULT = 1`
+            // 才说明它已接受动作模式并开始拉起 AP，此时连热点 + `/auth` 才不会被拒。
+            if !self.didObserveActionModeAccepted {
+                self.eventLog.log(
+                    "未收到 ACTION_MODE_RESULT=0x01，继续连接（相机可能未推送该通知）。",
+                    level: .warning,
+                    category: "Wi-Fi"
+                )
             }
             guard self.didObserveAPEnabled ||
                     self.sessionManager.apState == self.apStateEnabled else {
@@ -493,11 +510,6 @@ final class CameraWiFiManager: ObservableObject {
 
         state = .authenticating
         do {
-            // LUMIX Lab 用 `android.os.Build.MODEL`（机型）而非用户自定义设备名：
-            // 设备名可能含 emoji / 特殊字符，相机端按 UTF-8 定长字段解析时更容易出问题。
-            let deviceName = await MainActor.run {
-                UIDevice.current.model
-            }
             _ = try await httpClient.authenticate(
                 appInfo: LumixBLEConstants.appInfoText,
                 // 相机要求 32 位无连字符 UUID。LUMIX Lab 3.1.0 `C1559v.C0()` 明确做了
@@ -507,7 +519,9 @@ final class CameraWiFiManager: ObservableObject {
                     of: "-",
                     with: ""
                 ),
-                friendlyName: deviceName.isEmpty ? "Lumix Geo" : deviceName
+                // 必须与 BLE 握手写入 `FRIENDLY_NAME` 特征的值完全一致：
+                // 相机先在 BLE 侧登记身份，`/auth` 再回传同值做一致性校验。
+                friendlyName: LumixBLEConstants.clientFriendlyName
             )
             lastError = nil
             requiresManualJoin = false
@@ -635,6 +649,15 @@ extension CameraWiFiManager: LumixBLEEventObserver {
     func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8) {
         if state == apStateEnabled {
             didObserveAPEnabled = true
+        }
+    }
+
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveActionModeResult result: UInt8
+    ) {
+        if result == actionModeAccepted {
+            didObserveActionModeAccepted = true
         }
     }
 

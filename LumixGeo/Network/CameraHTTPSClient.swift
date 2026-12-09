@@ -200,7 +200,23 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
             body: request,
             requiresAuth: false
         )
-        try validate(header: response.header)
+        // `err_critical` 的拒绝原因无法从错误码表推出（Lab 的码表只有 0–28），
+        // 因此失败时保留相机返回的原始 `Header`，交给调用方写进诊断日志。
+        do {
+            try validate(header: response.header)
+        } catch {
+            throw CameraHTTPError.cameraRejected(
+                code: response.header?.responseCode,
+                messages: [
+                    response.header?.messages
+                        ?? "无 Messages",
+                    "AppInfo=\(appInfo)",
+                    "Uuid=\(uuid)（\(uuid.count) 位）",
+                    "FriendlyName=\(friendlyName)",
+                    "AuthToken=\(response.data?.authToken?.isEmpty == false ? "非空" : "空")"
+                ]
+            )
+        }
         guard let token = response.data?.authToken, !token.isEmpty else {
             throw CameraHTTPError.malformedResponse
         }

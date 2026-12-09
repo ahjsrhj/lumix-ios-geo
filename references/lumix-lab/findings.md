@@ -192,3 +192,50 @@ Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBu
 | 2026-12-09 | 超时 / 5xx 视为断链 | 超时与 5xx 只算 busy，链路与鉴权均正常 | 真机日志 22:39：缩略图超时触发误判，整段相册会话被清空 |
 | 2026-12-09 | 鉴权 UUID 直接传 `UUID.uuidString` | 必须为 32 位无连字符格式 | `C1559v.C0()`（见 2.3）；带连字符会被相机以 `err_critical` 拒绝 |
 | 2026-12-09 | `FriendlyName` 用 `UIDevice.current.name` | 改用 `UIDevice.current.model`（对齐 `Build.MODEL`） | `util/M.java:82`；设备名可能含 emoji 等特殊字符 |
+
+---
+
+## 6. `/auth` 被 `err_critical` 拒绝的根因（2026-12-09 追查）
+
+**现象**：beta.8 / beta.9 真机两次在 `/auth` 收到 `ResponseCode=400` + `Messages=err_critical`，
+而 beta.7 同一台 DC-S9 成功两次。
+
+**【静态】关键结论**：
+
+1. **`err_critical` 对应错误码 `1`，不是 `400`**。Lab 的两张错误码表
+   （`K5/C0661x0.java`、`K5/C0638l0.java`）只有 `0`–`28`，`1` = `異常終了 / err_critical`。
+   相机返回的 `400` 不在码表内，说明这是相机对**该次请求**的特定拒绝，不能用码表反推原因。
+2. **身份在 BLE 握手阶段就已登记**，`/auth` 只是同值回传：
+   - `z5/RunnableC3983s1.java` → 握手链 `S1`（读 `INITIAL_INFORM`）→ `C3835d2`（写 `APP_UUID`）
+     → `C3825c2`（写 `APP_INFO`）→ `C3845e2`（写 `FRIENDLY_NAME`）→ `C4033x1`；
+   - 三者写入的值与 `/auth` body 完全同源：`APP_UUID` = `DATA_STORE_UUID`（`C1559v.C0()`，
+     32 位无连字符）、`APP_INFO` = `"LUMIX LUT Creators APP " + versionName`、
+     `FRIENDLY_NAME` = `Build.MODEL`（`util/M.java:82`）。
+   - **因此 BLE 写入的身份与 `/auth` 回传的身份必须逐字节一致**。
+3. **Lab 只在 `ACTION_MODE_RESULT == 1` 时才推进到「连热点 + `/auth`」**：
+   - `z5/C3955p2.java`：`actionModeResult != 1` 直接 `return`，`== 1` 才置 `f17569b0 = true` 并 `O()`；
+   - `decompiled-legacy/H5/d.java:94-101`：`ACTION_MODE_RESULT`（`6c875728-…`）的 `value[0]`
+     存入 `r`（LiveData），`CameraWifiConnectFragment` 观察它决定是否继续。
+   - `ACTION_MODE_RESULT` 与 `AP_STATE` 是**两个独立特征**，不能互相替代。
+
+**【实测】真机日志对比（2026-12-09）**：
+
+| 场景 | 是否出现 `相机动作模式结果：00` | `/auth` |
+| --- | --- | --- |
+| beta.7 20:41 | 有 | 成功 |
+| beta.7 22:39 | 有 | 成功 |
+| beta.8 23:17 | **无** | `err_critical` |
+| beta.9 23:30 | **无** | `err_critical` |
+
+**本次修复**：
+
+- `LumixBLEConstants.clientFriendlyName` 成为身份名的**唯一来源**，
+  BLE 握手写 `FRIENDLY_NAME` 与 `/auth` 的 `FriendlyName` 共用同一值
+  （此前握手写 `UIDevice.current.name`、鉴权发 `UIDevice.current.model`，两者不一致）；
+- BLE 层转发 `ACTION_MODE_RESULT` 通知（`didReceiveActionModeResult`），
+  相册流程记录是否收到 `== 1`，缺失时写警告日志；
+- `/auth` 被拒时把 `AppInfo` / `Uuid` / `FriendlyName` / `AuthToken` 空值一并写进诊断日志，
+  下次可直接定位，无需再靠猜。
+
+**遗留待验证**：修复后若仍报 `err_critical`，需用新日志确认
+`Uuid` 位数、`FriendlyName` 与握手值是否一致，以及相机是否回 `ACTION_MODE_RESULT = 1`。

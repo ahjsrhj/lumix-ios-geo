@@ -129,6 +129,10 @@ protocol LumixBLEManagerDelegate: AnyObject {
     func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8)
     func bleManager(
         _ manager: LumixBLEManager,
+        didReceiveActionModeResult result: UInt8
+    )
+    func bleManager(
+        _ manager: LumixBLEManager,
         didReceiveShutterActionResult result: UInt8
     )
     func bleManager(
@@ -143,6 +147,13 @@ protocol LumixBLEManagerDelegate: AnyObject {
     func bleManager(_ manager: LumixBLEManager, didLog message: String)
 }
 
+extension LumixBLEManagerDelegate {
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveActionModeResult result: UInt8
+    ) {}
+}
+
 /// 面向控制页 / 相册页的次级事件订阅（与主 `delegate` 并存，互不影响定位协调器）。
 @MainActor
 protocol LumixBLEEventObserver: AnyObject {
@@ -152,6 +163,10 @@ protocol LumixBLEEventObserver: AnyObject {
     )
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager)
     func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8)
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveActionModeResult result: UInt8
+    )
     func bleManager(
         _ manager: LumixBLEManager,
         didReceiveShutterActionResult result: UInt8
@@ -173,6 +188,10 @@ extension LumixBLEEventObserver {
     ) {}
     func bleManagerDidCompleteHandshake(_ manager: LumixBLEManager) {}
     func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveActionModeResult result: UInt8
+    ) {}
     func bleManager(
         _ manager: LumixBLEManager,
         didReceiveShutterActionResult result: UInt8
@@ -1304,10 +1323,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
         let friendlyNameData: Data
         do {
             appUUIDData = try LumixHandshakeCodec.encodeAppUUID(clientUUID, key: key)
-            let deviceName = UIDevice.current.name
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             friendlyNameData = try LumixHandshakeCodec.encodeFriendlyName(
-                deviceName.isEmpty ? "Lumix Geo" : deviceName,
+                LumixBLEConstants.clientFriendlyName,
                 key: key
             )
         } catch {
@@ -1475,6 +1492,8 @@ final class LumixBLEManager: NSObject, ObservableObject {
 
         case LumixBLEUUIDs.actionModeResult:
             log("相机动作模式结果：\(value.lumixHexString)")
+            delegate?.bleManager(self, didReceiveActionModeResult: firstByte)
+            notifyObservers { $0.bleManager(self, didReceiveActionModeResult: firstByte) }
 
         case LumixBLEUUIDs.apState:
             log("收到相机状态通知 AP_STATE：\(value.lumixHexString)")
