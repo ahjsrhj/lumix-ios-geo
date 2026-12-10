@@ -18,6 +18,10 @@ struct ImportedAsset: Codable, Equatable, Identifiable {
     /// 拍摄参数 / 评分等可选展示信息。
     var rating: Int?
     var captureDate: String?
+    /// 来自相机列表元数据的 EXIF Orientation（当原文件或缩略图缺少旋转标签时兜底）。
+    var orientation: Int?
+    /// 正立显示宽高比（`width / height`），供瀑布流直接排版，避免滚动重排抖动。
+    var aspectRatio: Double?
 
     var cameraMediaType: CameraMediaType? {
         CameraMediaType(rawValue: mediaType)
@@ -28,6 +32,8 @@ struct ImportedAsset: Codable, Equatable, Identifiable {
 @MainActor
 final class ImportedAssetStore: ObservableObject {
     @Published private(set) var assets: [ImportedAsset] = []
+    /// 本地旧条目缺少 `aspectRatio` 字段时，解码缩略图后回填运行时比例。
+    @Published private(set) var measuredAspectRatios: [UUID: CGFloat] = [:]
 
     private let fileManager = FileManager.default
     private let storageKey = "lumixgeo.importedAssets"
@@ -66,8 +72,18 @@ final class ImportedAssetStore: ObservableObject {
         fileName: String,
         fileSize: Int,
         rating: Int? = nil,
-        captureDate: String? = nil
+        captureDate: String? = nil,
+        orientation: Int? = nil,
+        aspectRatio: Double? = nil
     ) -> ImportedAsset {
+        let localURL = directory.appendingPathComponent(fileName)
+        let resolvedAspectRatio =
+            aspectRatio
+            ?? Self.measureImageAspectRatio(
+                url: localURL,
+                fallbackEXIFOrientation: orientation
+            )
+
         if let index = assets.firstIndex(where: {
             $0.imageID == imageID && $0.mediaType == mediaType.rawValue
         }) {
@@ -81,9 +97,14 @@ final class ImportedAssetStore: ObservableObject {
                 importedAt: updated.importedAt,
                 savedToPhotoLibrary: updated.savedToPhotoLibrary,
                 rating: rating ?? updated.rating,
-                captureDate: captureDate ?? updated.captureDate
+                captureDate: captureDate ?? updated.captureDate,
+                orientation: orientation ?? updated.orientation,
+                aspectRatio: resolvedAspectRatio ?? updated.aspectRatio
             )
             assets[index] = updated
+            if let resolvedAspectRatio {
+                measuredAspectRatios[updated.id] = CGFloat(resolvedAspectRatio)
+            }
             persist()
             return updated
         }
@@ -97,9 +118,14 @@ final class ImportedAssetStore: ObservableObject {
             importedAt: Date(),
             savedToPhotoLibrary: false,
             rating: rating,
-            captureDate: captureDate
+            captureDate: captureDate,
+            orientation: orientation,
+            aspectRatio: resolvedAspectRatio
         )
         assets.insert(asset, at: 0)
+        if let resolvedAspectRatio {
+            measuredAspectRatios[asset.id] = CGFloat(resolvedAspectRatio)
+        }
         persist()
         return asset
     }
@@ -116,6 +142,7 @@ final class ImportedAssetStore: ObservableObject {
         let url = fileURL(for: asset)
         try? fileManager.removeItem(at: url)
         thumbnailCache.removeObject(forKey: thumbnailCacheKey(for: asset, maxPixel: 480))
+        measuredAspectRatios.removeValue(forKey: asset.id)
         assets.removeAll { $0.id == asset.id }
         persist()
     }
@@ -125,6 +152,7 @@ final class ImportedAssetStore: ObservableObject {
             try? fileManager.removeItem(at: fileURL(for: asset))
         }
         thumbnailCache.removeAllObjects()
+        measuredAspectRatios.removeAll()
         assets.removeAll()
         persist()
     }
@@ -244,6 +272,21 @@ final class ImportedAssetStore: ObservableObject {
         thumbnailCache.object(forKey: thumbnailCacheKey(for: asset, maxPixel: maxPixel))
     }
 
+    /// 获取已知或实测的正立宽高比（供瀑布流按顺序分栏）。
+    func resolvedAspectRatio(for asset: ImportedAsset) -> CGFloat? {
+        if let stored = asset.aspectRatio, stored > 0 {
+            return CGFloat(stored)
+        }
+        if let measured = measuredAspectRatios[asset.id], measured > 0 {
+            return measured
+        }
+        if let cached = cachedThumbnail(for: asset, maxPixel: 480),
+           cached.size.height > 0 {
+            return cached.size.width / cached.size.height
+        }
+        return nil
+    }
+
     /// 异步生成并缓存网格缩略图（支持图片降采样与视频首帧截取）。
     func thumbnailImage(
         for asset: ImportedAsset,
@@ -251,17 +294,23 @@ final class ImportedAssetStore: ObservableObject {
     ) async -> UIImage? {
         let cacheKey = thumbnailCacheKey(for: asset, maxPixel: maxPixel)
         if let cached = thumbnailCache.object(forKey: cacheKey) {
+            recordMeasuredRatio(cached, for: asset)
             return cached
         }
 
         let url = fileURL(for: asset)
         let isVideo = asset.cameraMediaType?.isVideo == true
+        let fallbackOrientation = asset.orientation
         let result: UIImage?
         if isVideo {
             result = await Self.generateVideoThumbnail(url: url, maxPixel: maxPixel)
         } else {
             result = await Task.detached(priority: .userInitiated) {
-                Self.downsample(url: url, maxPixel: maxPixel)
+                Self.downsample(
+                    url: url,
+                    maxPixel: maxPixel,
+                    fallbackEXIFOrientation: fallbackOrientation
+                )
             }.value
         }
 
@@ -269,7 +318,18 @@ final class ImportedAssetStore: ObservableObject {
             return nil
         }
         thumbnailCache.setObject(result, forKey: cacheKey)
+        recordMeasuredRatio(result, for: asset)
         return result
+    }
+
+    private func recordMeasuredRatio(_ image: UIImage, for asset: ImportedAsset) {
+        guard image.size.width > 0, image.size.height > 0 else {
+            return
+        }
+        let ratio = image.size.width / image.size.height
+        if measuredAspectRatios[asset.id] != ratio {
+            measuredAspectRatios[asset.id] = ratio
+        }
     }
 
     private func thumbnailCacheKey(
@@ -294,25 +354,96 @@ final class ImportedAssetStore: ObservableObject {
         return UIImage(cgImage: cgImage)
     }
 
-    /// 在任意线程对磁盘上的图片做降采样（ImageIO 内部已避免全量解码）。
-    nonisolated static func downsample(url: URL, maxPixel: Int) -> UIImage? {
+    /// 在任意线程对磁盘上的图片做降采样（ImageIO 内部已避免全量解码），并在缺省 EXIF 时按元数据方向摆正。
+    nonisolated static func downsample(
+        url: URL,
+        maxPixel: Int,
+        fallbackEXIFOrientation: Int? = nil
+    ) -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             return nil
         }
+        return downsample(
+            source: source,
+            maxPixel: maxPixel,
+            fallbackEXIFOrientation: fallbackEXIFOrientation
+        )
+    }
+
+    /// 对任意 `CGImageSource`（内存缩略图流或本地文件）统一做降采样与旋转纠正：
+    /// 相机 `media/gallery/thumbnail` JPEG 流通常不带 EXIF Orientation（或固定为 1），
+    /// 必须回退应用列表元数据 `Orientation`（与 LUMIX Lab `L5/j.java`、`C1559v.s1` 一致），否则竖拍会显示为横图。
+    nonisolated static func downsample(
+        source: CGImageSource,
+        maxPixel: Int,
+        fallbackEXIFOrientation: Int? = nil
+    ) -> UIImage? {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let embeddedOrientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
             source,
             0,
             options as CFDictionary
         ) else {
             return nil
         }
-        return UIImage(cgImage: image)
+        // ImageIO 已按内嵌 Orientation（2~8）自动转正时不再重复旋转；仅在内嵌缺失或为 1 时使用兜底方向。
+        if (embeddedOrientation == nil || embeddedOrientation == 1),
+           let fallbackEXIFOrientation,
+           let uiOrientation = uiImageOrientation(fromEXIF: fallbackEXIFOrientation) {
+            return UIImage(cgImage: cgImage, scale: 1, orientation: uiOrientation)
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    nonisolated static func uiImageOrientation(fromEXIF exif: Int) -> UIImage.Orientation? {
+        switch exif {
+        case 2:
+            return .upMirrored
+        case 3:
+            return .down
+        case 4:
+            return .downMirrored
+        case 5:
+            return .leftMirrored
+        case 6:
+            return .right
+        case 7:
+            return .rightMirrored
+        case 8:
+            return .left
+        default:
+            return nil
+        }
+    }
+
+    /// 从图片文件头快速读取正立宽高比（不解码像素）。
+    nonisolated static func measureImageAspectRatio(
+        url: URL,
+        fallbackEXIFOrientation: Int?
+    ) -> Double? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              var width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              var height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              width > 0,
+              height > 0 else {
+            return nil
+        }
+        let embeddedOrientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+        let effectiveOrientation = (embeddedOrientation != nil && embeddedOrientation != 1)
+            ? embeddedOrientation
+            : fallbackEXIFOrientation
+        if let effectiveOrientation, (5...8).contains(effectiveOrientation) {
+            swap(&width, &height)
+        }
+        return width / height
     }
 
     private func load() {

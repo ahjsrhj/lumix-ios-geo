@@ -69,35 +69,42 @@ struct BurstGroupView: View {
                             .padding(.horizontal)
                             .padding(.vertical, 24)
                         } else {
-                            LazyVGrid(columns: columns, spacing: 2) {
-                                ForEach(frames, id: \.selectionKey) { frame in
-                                    AlbumGridCell(
-                                        item: frame,
-                                        isSelected: selection.contains(frame.selectionKey),
-                                        isSelecting: true,
-                                        // 连拍组内的帧必须携带 BurstId，否则相机会卡到超时。
-                                        isBurstFrame: true
-                                    )
-                                    .onTapGesture {
-                                        toggleSelection(frame)
+                            WaterfallGrid(
+                                frames,
+                                columnCount: 3,
+                                spacing: 2,
+                                id: \.selectionKey,
+                                aspectRatio: { frame in
+                                    coordinator.albumService.resolvedAspectRatio(for: frame) ?? 1.0
+                                }
+                            ) { frame, _, aspectRatio in
+                                AlbumGridCell(
+                                    item: frame,
+                                    isSelected: selection.contains(frame.selectionKey),
+                                    isSelecting: true,
+                                    // 连拍组内的帧必须携带 BurstId，否则相机会卡到超时。
+                                    isBurstFrame: true,
+                                    aspectRatio: aspectRatio
+                                )
+                                .onTapGesture {
+                                    toggleSelection(frame)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        previewFrame = frame
+                                    } label: {
+                                        Label("查看大图", systemImage: "arrow.up.left.and.arrow.down.right")
                                     }
-                                    .contextMenu {
-                                        Button {
-                                            previewFrame = frame
-                                        } label: {
-                                            Label("查看大图", systemImage: "arrow.up.left.and.arrow.down.right")
-                                        }
 
-                                        Button {
-                                            toggleSelection(frame)
-                                        } label: {
-                                            Label(
-                                                selection.contains(frame.selectionKey) ? "取消选中" : "选中此帧",
-                                                systemImage: selection.contains(frame.selectionKey)
-                                                    ? "xmark.circle"
-                                                    : "checkmark.circle"
-                                            )
-                                        }
+                                    Button {
+                                        toggleSelection(frame)
+                                    } label: {
+                                        Label(
+                                            selection.contains(frame.selectionKey) ? "取消选中" : "选中此帧",
+                                            systemImage: selection.contains(frame.selectionKey)
+                                                ? "xmark.circle"
+                                                : "checkmark.circle"
+                                        )
                                     }
                                 }
                             }
@@ -108,6 +115,7 @@ struct BurstGroupView: View {
 
                 if !frames.isEmpty {
                     floatingActionBar
+                        .zIndex(10)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -215,6 +223,7 @@ struct BurstGroupView: View {
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(
@@ -231,6 +240,7 @@ struct BurstGroupView: View {
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(
@@ -249,6 +259,7 @@ struct BurstGroupView: View {
                 .padding(.bottom, 10)
             }
         }
+        .blocksBackgroundTaps()
     }
 
     private func toggleSelection(_ frame: CameraGalleryItem) {

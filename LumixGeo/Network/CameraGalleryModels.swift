@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// 相机媒体类型（对齐 `h6/InterfaceC2329a.java` 与 `LlcService.java`）。
@@ -86,6 +87,8 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
     let burstID: String?
     let thumbnailCategory: Int?
     let orientation: Int?
+    /// LUMIX Lab 协议对应 `Resolution`（如 `"6000x4000"`），用于瀑布流预估正立宽高比。
+    let resolution: String?
 
     var id: String { imageID }
 
@@ -95,6 +98,34 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
             return imageID
         }
         return "\(imageID)#\(burstID)"
+    }
+
+    /// 结合 `Resolution` 与 `Orientation` 计算的正立宽高比（`width / height`）。
+    var metadataAspectRatio: CGFloat? {
+        Self.aspectRatio(fromResolution: resolution, orientation: orientation)
+    }
+
+    static func aspectRatio(
+        fromResolution resolution: String?,
+        orientation: Int?
+    ) -> CGFloat? {
+        guard let resolution else {
+            return nil
+        }
+        let parts = resolution
+            .lowercased()
+            .split(separator: "x")
+            .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard parts.count == 2, parts[0] > 0, parts[1] > 0 else {
+            return nil
+        }
+        var width = parts[0]
+        var height = parts[1]
+        // EXIF Orientation 5~8 代表顺/逆时针旋转 90°，正立显示时宽高互换。
+        if let orientation, (5...8).contains(orientation) {
+            swap(&width, &height)
+        }
+        return CGFloat(width / height)
     }
 
     var mediaType: CameraMediaType? {
@@ -120,7 +151,8 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         burstID: String?,
         thumbnailCategory: Int?,
         rawSize: Int? = nil,
-        orientation: Int? = nil
+        orientation: Int? = nil,
+        resolution: String? = nil
     ) {
         self.imageID = imageID
         self.fileName = fileName
@@ -134,6 +166,7 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         self.burstID = burstID
         self.thumbnailCategory = thumbnailCategory
         self.orientation = orientation
+        self.resolution = resolution
     }
 
     enum CodingKeys: String, CodingKey {
@@ -151,6 +184,7 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         case burstID = "BurstId"
         case thumbnailCategory = "ThumbnailCategory"
         case orientation = "Orientation"
+        case resolution = "Resolution"
     }
 
     init(from decoder: Decoder) throws {
@@ -171,6 +205,7 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         burstID = try container.decodeIfPresent(String.self, forKey: .burstID)
         thumbnailCategory = try container.decodeIfPresent(Int.self, forKey: .thumbnailCategory)
         orientation = try container.decodeIfPresent(Int.self, forKey: .orientation)
+        resolution = try container.decodeIfPresent(String.self, forKey: .resolution)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -187,6 +222,7 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         try container.encodeIfPresent(burstID, forKey: .burstID)
         try container.encodeIfPresent(thumbnailCategory, forKey: .thumbnailCategory)
         try container.encodeIfPresent(orientation, forKey: .orientation)
+        try container.encodeIfPresent(resolution, forKey: .resolution)
     }
 
     /// 按目标下载请求计算预期字节数（对齐 LUMIX Lab `ImageRequestBean.getUnNullSize`）：
@@ -201,6 +237,56 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
             return rawSize ?? (mediaType == .raw ? fileSize : nil)
         }
         return fileSize
+    }
+}
+
+/// 真瀑布流列分配结果条目（纯逻辑位于 Models 层，方便 App 与单元测试共用）。
+struct WaterfallColumnItem<Element, ID: Hashable>: Identifiable {
+    let id: ID
+    let index: Int
+    let element: Element
+    let aspectRatio: CGFloat
+}
+
+/// 真瀑布流分配器：按顺序逐项投入当前累计归一化高度最短的一列（等高时取最左列）。
+enum WaterfallDistribution {
+    static func distribute<Data: RandomAccessCollection, ID: Hashable>(
+        _ items: Data,
+        columnCount: Int,
+        spacing: CGFloat,
+        id: KeyPath<Data.Element, ID>,
+        aspectRatio: (Data.Element) -> CGFloat
+    ) -> [[WaterfallColumnItem<Data.Element, ID>]] {
+        let count = max(1, columnCount)
+        var columns = Array(repeating: [WaterfallColumnItem<Data.Element, ID>](), count: count)
+        var heights = Array(repeating: CGFloat(0), count: count)
+        let normalizedSpacing = spacing / 120
+
+        for (index, element) in items.enumerated() {
+            let clampedRatio = clampedAspectRatio(aspectRatio(element))
+            let normalizedHeight = 1.0 / clampedRatio
+            var shortestColumn = 0
+            for candidate in 1..<count where heights[candidate] < heights[shortestColumn] {
+                shortestColumn = candidate
+            }
+            columns[shortestColumn].append(
+                WaterfallColumnItem(
+                    id: element[keyPath: id],
+                    index: index,
+                    element: element,
+                    aspectRatio: clampedRatio
+                )
+            )
+            heights[shortestColumn] += normalizedHeight + normalizedSpacing
+        }
+        return columns
+    }
+
+    static func clampedAspectRatio(_ raw: CGFloat) -> CGFloat {
+        guard raw.isFinite, raw > 0 else {
+            return 1.0
+        }
+        return min(max(raw, 0.35), 2.8)
     }
 }
 

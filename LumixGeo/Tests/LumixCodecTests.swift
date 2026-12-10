@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 
 final class LumixCodecTests: XCTestCase {
@@ -787,24 +788,47 @@ final class LumixCodecTests: XCTestCase {
         XCTAssertEqual(frames[1].rawSize, 30_800_000)
     }
 
-    func testThumbnailRequestGatePauseAndCancellation() async {
-        let gate = ThumbnailRequestGate(maxConcurrent: 1)
-        await gate.beginPause()
+    func testResolutionAndOrientationProduceUprightAspectRatio() {
+        let landscapeRatio = CameraGalleryItem.aspectRatio(fromResolution: "6000x4000", orientation: 1)
+        XCTAssertNotNil(landscapeRatio)
+        XCTAssertEqual(landscapeRatio ?? 0, 1.5, accuracy: 0.001)
 
-        let waitingTask = Task { await gate.acquire() }
-        try? await Task.sleep(nanoseconds: 30_000_000)
-        waitingTask.cancel()
-        let cancelledToken = await waitingTask.value
-        XCTAssertNil(cancelledToken)
+        // Orientation=6（顺时针 90°）应把传感器横向分辨率转为竖屏宽高比（4000 / 6000）。
+        let portraitRatio = CameraGalleryItem.aspectRatio(fromResolution: "6000x4000", orientation: 6)
+        XCTAssertNotNil(portraitRatio)
+        XCTAssertEqual(portraitRatio ?? 0, 2.0 / 3.0, accuracy: 0.001)
 
-        let resumedTask = Task { await gate.acquire() }
-        try? await Task.sleep(nanoseconds: 20_000_000)
-        await gate.endPause()
-        let acquiredToken = await resumedTask.value
-        XCTAssertNotNil(acquiredToken)
-        if let acquiredToken {
-            await gate.release(acquiredToken)
+        // Orientation=8（顺时针 270°）与 3（180°）同样符合 EXIF 规范。
+        let ccwPortraitRatio = CameraGalleryItem.aspectRatio(fromResolution: "6000x4000", orientation: 8)
+        XCTAssertEqual(ccwPortraitRatio ?? 0, 2.0 / 3.0, accuracy: 0.001)
+        let rotated180Ratio = CameraGalleryItem.aspectRatio(fromResolution: "6000x4000", orientation: 3)
+        XCTAssertEqual(rotated180Ratio ?? 0, 1.5, accuracy: 0.001)
+    }
+
+    func testWaterfallDistributionPlacesItemsInShortestColumn() {
+        struct MockTile: Identifiable {
+            let id: Int
+            let ratio: CGFloat
         }
+
+        // 第 0 项为高竖图，第 1/2 项为矮横图；第 3 项应按顺序补到最短的第 1 列，第 4 项补到第 2 列。
+        let tiles = [
+            MockTile(id: 0, ratio: 0.5),
+            MockTile(id: 1, ratio: 2.0),
+            MockTile(id: 2, ratio: 2.0),
+            MockTile(id: 3, ratio: 0.5),
+            MockTile(id: 4, ratio: 1.0)
+        ]
+        let columns = WaterfallDistribution.distribute(
+            tiles,
+            columnCount: 3,
+            spacing: 2,
+            id: \.id,
+            aspectRatio: { $0.ratio }
+        )
+        XCTAssertEqual(columns[0].map(\.id), [0])
+        XCTAssertEqual(columns[1].map(\.id), [1, 3])
+        XCTAssertEqual(columns[2].map(\.id), [2, 4])
     }
 }
 

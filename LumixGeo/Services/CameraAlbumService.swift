@@ -69,6 +69,8 @@ final class CameraAlbumService: ObservableObject {
     @Published private(set) var shareStatusText: String?
     /// 待展示的 App 内 toast（下载 / 分享 / 错误），由视图层消费后自动消失。
     @Published var toast: ToastMessage?
+    /// 实测缩略图正立宽高比（`width / height`，按 `selectionKey` 索引），用于瀑布流自适应高度。
+    @Published private(set) var thumbnailAspectRatios: [String: CGFloat] = [:]
 
     private let pageSize: Int
     private var nextStartIndex: Int?
@@ -413,6 +415,21 @@ final class CameraAlbumService: ObservableObject {
         cache(for: category).object(forKey: thumbnailCacheKey(for: item, category: category))
     }
 
+    /// 返回条目最准确的已知正立宽高比（优先级：实测缩略图 > 已缓存缩略图 > 元数据 Resolution+Orientation）。
+    func resolvedAspectRatio(for item: CameraGalleryItem) -> CGFloat? {
+        if let measured = thumbnailAspectRatios[item.selectionKey], measured > 0 {
+            return measured
+        }
+        if let cached = cachedThumbnailImage(for: item, category: 1),
+           let ratio = Self.aspectRatio(for: cached) {
+            return ratio
+        }
+        if let metaRatio = item.metadataAspectRatio, metaRatio > 0 {
+            return metaRatio
+        }
+        return nil
+    }
+
     /// 异步拉取、离线程预解码并缓存缩略图（`category == 1` 为列表缩略图，`category == 0` 为高清预览缩略图）。
     ///
     /// - Parameter isBurstFrame: 该条目是否来自连拍组展开后的帧。
@@ -426,6 +443,7 @@ final class CameraAlbumService: ObservableObject {
         let key = thumbnailCacheKey(for: item, category: category)
         let targetCache = cache(for: category)
         if let cached = targetCache.object(forKey: key) {
+            recordThumbnailAspectRatio(cached, for: item)
             return cached
         }
         guard !Task.isCancelled else {
@@ -463,14 +481,20 @@ final class CameraAlbumService: ObservableObject {
         }
 
         let maxPixel = category == 1 ? 480 : 2048
+        let fallbackOrientation = item.orientation
         let decoded = await Task.detached(priority: .userInitiated) {
-            Self.decodeImage(data: data, maxPixel: maxPixel)
+            Self.decodeImage(
+                data: data,
+                maxPixel: maxPixel,
+                fallbackEXIFOrientation: fallbackOrientation
+            )
         }.value
 
         guard !Task.isCancelled, let decoded else {
             return nil
         }
         targetCache.setObject(decoded, forKey: key, cost: Self.cacheCost(for: decoded))
+        recordThumbnailAspectRatio(decoded, for: item)
         return decoded
     }
 
@@ -531,8 +555,13 @@ final class CameraAlbumService: ObservableObject {
                 return nil
             }
 
+            let itemOrientation = item.orientation
             let decoded = await Task.detached(priority: .userInitiated) {
-                ImportedAssetStore.downsample(url: tempURL, maxPixel: 2560)
+                ImportedAssetStore.downsample(
+                    url: tempURL,
+                    maxPixel: 2560,
+                    fallbackEXIFOrientation: itemOrientation
+                )
                     ?? UIImage(contentsOfFile: tempURL.path)?.preparingForDisplay()
             }.value
 
@@ -586,6 +615,7 @@ final class CameraAlbumService: ObservableObject {
         shareStatusText = nil
         pendingThumbnailCount = 0
         isLoadingThumbnails = false
+        thumbnailAspectRatios.removeAll()
         Task { [thumbnailGate] in
             await thumbnailGate.reset()
         }
@@ -775,7 +805,9 @@ final class CameraAlbumService: ObservableObject {
                 fileName: fileName,
                 fileSize: written,
                 rating: item?.rating,
-                captureDate: item?.date
+                captureDate: item?.date,
+                orientation: item?.orientation,
+                aspectRatio: item?.metadataAspectRatio.map { Double($0) }
             )
             eventLog.log(
                 "已下载 \(request.type.displayName) \(fileName)（\(written) 字节）。",
@@ -1064,26 +1096,45 @@ final class CameraAlbumService: ObservableObject {
         return candidate
     }
 
+    private func recordThumbnailAspectRatio(_ image: UIImage, for item: CameraGalleryItem) {
+        guard let ratio = Self.aspectRatio(for: image) else {
+            return
+        }
+        if thumbnailAspectRatios[item.selectionKey] != ratio {
+            thumbnailAspectRatios[item.selectionKey] = ratio
+        }
+    }
+
+    private nonisolated static func aspectRatio(for image: UIImage) -> CGFloat? {
+        guard image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        return image.size.width / image.size.height
+    }
+
     private nonisolated static func decodeImage(
         data: Data,
-        maxPixel: Int
+        maxPixel: Int,
+        fallbackEXIFOrientation: Int? = nil
     ) -> UIImage? {
-        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(
-                source,
-                0,
-                options as CFDictionary
-            ) {
-                return UIImage(cgImage: cgImage)
-            }
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let image = ImportedAssetStore.downsample(
+               source: source,
+               maxPixel: maxPixel,
+               fallbackEXIFOrientation: fallbackEXIFOrientation
+           ) {
+            return image
         }
-        return UIImage(data: data)?.preparingForDisplay()
+        guard let base = UIImage(data: data) else {
+            return nil
+        }
+        if base.imageOrientation == .up,
+           let fallbackEXIFOrientation,
+           let cgImage = base.cgImage,
+           let uiOrientation = ImportedAssetStore.uiImageOrientation(fromEXIF: fallbackEXIFOrientation) {
+            return UIImage(cgImage: cgImage, scale: base.scale, orientation: uiOrientation)
+        }
+        return base.preparingForDisplay()
     }
 
     /// 新→旧稳定排序：优先按拍摄时间降序；时间相同或缺失时反转相机分页下标顺序（索引越大越新）。

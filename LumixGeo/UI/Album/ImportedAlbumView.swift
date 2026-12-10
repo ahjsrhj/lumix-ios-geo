@@ -22,12 +22,6 @@ struct ImportedAlbumView: View {
     @State private var showingClearConfirmation = false
     @State private var errorMessage: String?
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2)
-    ]
-
     var body: some View {
         VStack(spacing: 14) {
             summaryCard
@@ -42,10 +36,16 @@ struct ImportedAlbumView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 24)
             } else {
-                LazyVGrid(columns: columns, spacing: 2) {
-                    ForEach(coordinator.importedStore.assets) { asset in
-                        importedCell(asset)
+                WaterfallGrid(
+                    coordinator.importedStore.assets,
+                    columnCount: 3,
+                    spacing: 2,
+                    id: \.id,
+                    aspectRatio: { asset in
+                        coordinator.importedStore.resolvedAspectRatio(for: asset) ?? 1.0
                     }
+                ) { asset, _, aspectRatio in
+                    importedCell(asset, aspectRatio: aspectRatio)
                 }
             }
         }
@@ -184,13 +184,14 @@ struct ImportedAlbumView: View {
     }
 
     @ViewBuilder
-    private func importedCell(_ asset: ImportedAsset) -> some View {
+    private func importedCell(_ asset: ImportedAsset, aspectRatio: CGFloat) -> some View {
         let isSelected = selection.contains(asset.id)
         ImportedGridCell(
             asset: asset,
             store: coordinator.importedStore,
             isSelected: isSelected,
-            isSelecting: isSelecting
+            isSelecting: isSelecting,
+            aspectRatio: aspectRatio
         )
         .onTapGesture {
             if isSelecting {
@@ -282,6 +283,7 @@ private struct ImportedGridCell: View {
     let store: ImportedAssetStore
     let isSelected: Bool
     let isSelecting: Bool
+    let aspectRatio: CGFloat
 
     @State private var thumbnail: UIImage?
     @State private var didAttemptLoad = false
@@ -358,7 +360,7 @@ private struct ImportedGridCell: View {
             .padding(5)
             .accessibilityHidden(true)
         }
-        .aspectRatio(1, contentMode: .fit)
+        .aspectRatio(aspectRatio, contentMode: .fit)
         .clipped()
         .overlay {
             if isSelecting && isSelected {
@@ -497,9 +499,14 @@ struct ImportedPreviewView: View {
                 isLoading = false
                 return
             }
+            let orientation = asset.orientation
             let decoded = await Task.detached(priority: .userInitiated) {
-                UIImage(contentsOfFile: url.path)
-                    ?? ImportedAssetStore.downsample(url: url, maxPixel: 2400)
+                ImportedAssetStore.downsample(
+                    url: url,
+                    maxPixel: 2400,
+                    fallbackEXIFOrientation: orientation
+                )
+                    ?? UIImage(contentsOfFile: url.path)
             }.value
             image = decoded
             isLoading = false

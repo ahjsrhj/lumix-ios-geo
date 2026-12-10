@@ -52,9 +52,11 @@ struct CameraAlbumView: View {
 
                 if segment == .cameraCard && isSelecting {
                     floatingSelectionBar
+                        .zIndex(10)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else if segment == .imported && isSelectingImported {
                     floatingImportedSelectionBar
+                        .zIndex(10)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -608,21 +610,28 @@ struct CameraAlbumView: View {
             .padding(.vertical, 24)
         } else {
             let prefetchThresholdIndex = max(0, items.count - 4)
-            LazyVGrid(columns: columns, spacing: 2) {
-                ForEach(Array(items.enumerated()), id: \.element.imageID) { index, item in
-                    AlbumGridCell(
-                        item: item,
-                        isSelected: selection.contains(item.imageID),
-                        isSelecting: isSelecting
-                    )
-                    .onTapGesture {
-                        handleTap(item)
-                    }
-                    .onAppear {
-                        if index >= prefetchThresholdIndex {
-                            Task {
-                                await coordinator.albumService.loadMore()
-                            }
+            WaterfallGrid(
+                items,
+                columnCount: 3,
+                spacing: 2,
+                id: \.imageID,
+                aspectRatio: { item in
+                    coordinator.albumService.resolvedAspectRatio(for: item) ?? 1.0
+                }
+            ) { item, index, aspectRatio in
+                AlbumGridCell(
+                    item: item,
+                    isSelected: selection.contains(item.imageID),
+                    isSelecting: isSelecting,
+                    aspectRatio: aspectRatio
+                )
+                .onTapGesture {
+                    handleTap(item)
+                }
+                .onAppear {
+                    if index >= prefetchThresholdIndex {
+                        Task {
+                            await coordinator.albumService.loadMore()
                         }
                     }
                 }
@@ -730,6 +739,7 @@ struct CameraAlbumView: View {
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
+                        .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(interactive: !isBusy && !items.isEmpty)
@@ -743,6 +753,7 @@ struct CameraAlbumView: View {
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(
@@ -769,6 +780,7 @@ struct CameraAlbumView: View {
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(
@@ -797,6 +809,7 @@ struct CameraAlbumView: View {
             .padding(.horizontal)
             .padding(.bottom, 10)
         }
+        .blocksBackgroundTaps()
     }
 
     // MARK: - 已导入底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 存相册 / 删除）
@@ -821,6 +834,7 @@ struct CameraAlbumView: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 12)
                     .frame(minHeight: 44)
+                    .contentShape(.capsule)
                 }
                 .buttonStyle(.plain)
                 .liquidGlassCapsule(interactive: !isSavingImportedBatch && !assets.isEmpty)
@@ -840,6 +854,7 @@ struct CameraAlbumView: View {
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
+                        .contentShape(.capsule)
                 }
                 .buttonStyle(.plain)
                 .liquidGlassCapsule(
@@ -856,11 +871,13 @@ struct CameraAlbumView: View {
                         ProgressView()
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     } else {
                         Label("存相册 \(importedSelection.count)", systemImage: "photo.badge.arrow.down")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     }
                 }
                 .buttonStyle(.plain)
@@ -892,6 +909,7 @@ struct CameraAlbumView: View {
             .padding(.horizontal)
             .padding(.bottom, 10)
         }
+        .blocksBackgroundTaps()
     }
 
     // MARK: - 辅助
@@ -1006,6 +1024,52 @@ enum AlbumSegment: String, CaseIterable, Identifiable {
     }
 }
 
+/// 真瀑布流布局容器：按顺序逐项填入当前累计高度最短的列，保持等宽、高度随各自图片比例自适应。
+struct WaterfallGrid<Data: RandomAccessCollection, ID: Hashable, Content: View>: View {
+    let items: Data
+    let columnCount: Int
+    let spacing: CGFloat
+    let id: KeyPath<Data.Element, ID>
+    let aspectRatio: (Data.Element) -> CGFloat
+    let content: (Data.Element, Int, CGFloat) -> Content
+
+    init(
+        _ items: Data,
+        columnCount: Int = 3,
+        spacing: CGFloat = 2,
+        id: KeyPath<Data.Element, ID>,
+        aspectRatio: @escaping (Data.Element) -> CGFloat,
+        @ViewBuilder content: @escaping (Data.Element, Int, CGFloat) -> Content
+    ) {
+        self.items = items
+        self.columnCount = max(1, columnCount)
+        self.spacing = spacing
+        self.id = id
+        self.aspectRatio = aspectRatio
+        self.content = content
+    }
+
+    var body: some View {
+        let distributed = WaterfallDistribution.distribute(
+            items,
+            columnCount: columnCount,
+            spacing: spacing,
+            id: id,
+            aspectRatio: aspectRatio
+        )
+        HStack(alignment: .top, spacing: spacing) {
+            ForEach(0..<columnCount, id: \.self) { columnIndex in
+                LazyVStack(spacing: spacing) {
+                    ForEach(distributed[columnIndex]) { entry in
+                        content(entry.element, entry.index, entry.aspectRatio)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+    }
+}
+
 /// 网格单元：优先同步命中预解码缓存（零闪烁），未命中时再懒加载与离线程解码。
 struct AlbumGridCell: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
@@ -1015,6 +1079,8 @@ struct AlbumGridCell: View {
     let isSelecting: Bool
     /// 是否为连拍组展开后的帧：只有连拍帧的缩略图请求才允许携带 `BurstId`。
     var isBurstFrame: Bool = false
+    /// 瀑布流为当前格子分配的宽高比（`width / height`）。
+    var aspectRatio: CGFloat = 1.0
 
     @State private var thumbnail: UIImage?
 
@@ -1072,8 +1138,8 @@ struct AlbumGridCell: View {
             .padding(5)
             .accessibilityHidden(true)
         }
-        // 单元格自身固定为正方形，图片与角标都被约束在方框内。
-        .aspectRatio(1, contentMode: .fit)
+        // 高度跟随图片宽高比自适应（宽度固定均分），图片与角标都被约束在格子内。
+        .aspectRatio(aspectRatio, contentMode: .fit)
         .clipped()
         .overlay {
             if isSelecting && isSelected {
@@ -1082,7 +1148,7 @@ struct AlbumGridCell: View {
             }
         }
         .contentShape(Rectangle())
-        .task(id: item.imageID) {
+        .task(id: item.selectionKey) {
             if let cached = coordinator.albumService.cachedThumbnailImage(for: item, category: 1) {
                 thumbnail = cached
                 return

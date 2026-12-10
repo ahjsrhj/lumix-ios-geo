@@ -42,35 +42,39 @@ struct DiagnosticsView: View {
                     }
                 }
 
-                ToolbarItemGroup(placement: .primaryAction) {
+                ToolbarItem(placement: .primaryAction) {
                     ShareLink(item: logStore.exportText) {
                         Image(systemName: "square.and.arrow.up")
                     }
                     .accessibilityLabel("导出诊断日志")
+                }
 
+                // 拆为独立 ToolbarItem 并把 confirmationDialog 直接挂在删除按钮上，
+                // 让系统弹窗气泡箭头精准指向右上角垃圾桶按钮。
+                ToolbarItem(placement: .primaryAction) {
                     Button(role: .destructive) {
                         showingClearConfirmation = true
                     } label: {
                         Image(systemName: "trash")
                     }
                     .accessibilityLabel("清空日志")
+                    .confirmationDialog(
+                        "清空全部诊断日志？",
+                        isPresented: $showingClearConfirmation,
+                        titleVisibility: .visible
+                    ) {
+                        Button("清空日志", role: .destructive) {
+                            logStore.clear()
+                            refreshEntries()
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("将删除全部 \(logStore.entries.count) 条本地日志，无法恢复。")
+                    }
                 }
             }
             .animation(.snappy, value: selectedCategory)
             .animation(.snappy, value: minimumLevel)
-            .confirmationDialog(
-                "清空全部诊断日志？",
-                isPresented: $showingClearConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("清空日志", role: .destructive) {
-                    logStore.clear()
-                    refreshEntries()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将删除全部 \(logStore.entries.count) 条本地日志，无法恢复。")
-            }
             .onAppear {
                 refreshEntries()
             }

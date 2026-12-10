@@ -288,6 +288,15 @@ extension View {
     ) -> some View {
         modifier(AccessibilityAnnouncementModifier(value: value, message: message))
     }
+
+    /// 拦截底部悬浮操作栏内禁用按钮或按钮间距的点击，防止事件透传到底层相册网格。
+    func blocksBackgroundTaps() -> some View {
+        background {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {}
+        }
+    }
 }
 
 /// 顶部玻璃状态胶囊：展示「已连接 BLE / Wi-Fi 已就绪 / 等待相机 / 已让出」。

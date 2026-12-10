@@ -341,6 +341,13 @@ beta.10 真机日志确认 `AppInfo` / `Uuid`（32 位）/ `FriendlyName=iPhone`
   - 连拍展开以 `pageSize = 50` 从 `StartIndex = 0` 分页请求 `media/burst/info`（由 `BurstCount` 算 `pageCount`，滚动触底继续按页拉取）；
   - `BurstInfoResponseBean.DataBean.DataChild` 包含 `BurstId`、`Date`、`DateWithMs`、`Orientation`、`OriginalFileName`、`RawSize`、`Size`，其中 `Type` 定义在 `DataBean` 层（`BurstInfoResponseBean.java:33-69`）。
 
+### 9.6 缩略图旋转方向与 `Orientation` 字段（2026-12-10）
+
+- **【静态】** `e5/C1782F.java:75,89`、`L5/j.java:58-64`、`com/panasonic/jp/lumixlab/widget/G0.java:57`、`com/panasonic/jp/lumixlab/util/C1559v.java:2814-2829`：
+  - `media/gallery/thumbnail` 返回的 JPEG 缩略图流本身常不含旋转 EXIF Orientation（或为 `1`），竖拍照片若只读取 JPEG 内嵌 EXIF 会显示为横图；
+  - LUMIX Lab 在列表与预览解码缩略图后，显式读取 `media/gallery/info` / `media/burst/info` 响应中的 `Orientation`（`1→0°`、`3→180°`、`6→90°`、`8→270°`）通过 `Matrix.postRotate` 转正。
+  - `GalleryInfoResponseBean.java:87` 同时下发 `Resolution`（如 `"6000x4000"`），结合 `Orientation ∈ 5...8` 交换宽高即可在缩略图到达前预知正立宽高比。
+
 ### 9.3 `RawSize`、`ImageSize` 与 `media/image` 分块下载协议
 
 - **【静态】** `GalleryInfoResponseBean` 与 `ImageRequestBean.java:118-141`：
