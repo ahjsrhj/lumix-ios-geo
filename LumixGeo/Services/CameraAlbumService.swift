@@ -33,11 +33,11 @@ struct PreparedShareBatch: Identifiable, Equatable {
     let fileURLs: [URL]
 }
 
-/// 相册浏览与下载业务层：懒加载分页（首屏 20 张从新到旧）、缩略图离线程解码缓存、
+/// 相册浏览与下载业务层：懒加载分页（默认每页 36 张从新到旧）、缩略图离线程解码缓存、
 /// 预览高清/原图回退、批量下载与临时目录 AirDrop 分享。
 @MainActor
 final class CameraAlbumService: ObservableObject {
-    static let defaultPageSize = 20
+    static let defaultPageSize = 36
     private static let shareDirectoryPrefix = "LumixShare-"
     private static let previewTempPrefix = "LumixPreview-"
     private static let maxClientFilterScanPages = 5
@@ -73,6 +73,8 @@ final class CameraAlbumService: ObservableObject {
     @Published private(set) var thumbnailAspectRatios: [String: CGFloat] = [:]
     /// 已就绪可展示缩略图的条目 `selectionKey` 集合（避免先画占位方块再替换图片）。
     @Published private(set) var readyThumbnailKeys: Set<String> = []
+    /// 已完成缩略图拉取与尺寸解析尝试的条目集合（成功或失败跳过均记入，用于严格界定「当前页加载完毕」）。
+    @Published private(set) var attemptedThumbnailKeys: Set<String> = []
     /// 后台是否仍在按序预取缩略图。
     @Published private(set) var isPrefetchingThumbnails = false
 
@@ -151,6 +153,11 @@ final class CameraAlbumService: ObservableObject {
         items.filter { readyThumbnailKeys.contains($0.selectionKey) }
     }
 
+    /// 当前已拉取到的元数据页是否仍在等待缩略图与尺寸解析完毕（失败的条目会跳过并同样记为已解析）。
+    var isResolvingCurrentPageThumbnails: Bool {
+        items.contains { !attemptedThumbnailKeys.contains($0.selectionKey) }
+    }
+
     var canLoadMore: Bool {
         guard let nextStartIndex else {
             return false
@@ -220,6 +227,7 @@ final class CameraAlbumService: ObservableObject {
             isLoading = true
             items = []
             readyThumbnailKeys.removeAll()
+            attemptedThumbnailKeys.removeAll()
             nextStartIndex = nil
         }
         defer {
@@ -289,10 +297,14 @@ final class CameraAlbumService: ObservableObject {
         await reload()
     }
 
-    /// 上拉增量加载更早的照片（每次按 `pageSize` 精确边界拉取，无重复切片）。
+    /// 上拉增量加载更早的照片（只有当前页所有照片完成缩略图/尺寸解析后才允许触发下一页）。
     func loadMore() async {
-        guard !isLoading, !isRefreshing, !isLoadingMore,
-              let cursor = nextStartIndex, cursor > 0 else {
+        guard !isLoading,
+              !isRefreshing,
+              !isLoadingMore,
+              !isResolvingCurrentPageThumbnails,
+              let cursor = nextStartIndex,
+              cursor > 0 else {
             return
         }
         let generation = loadGeneration
@@ -495,9 +507,18 @@ final class CameraAlbumService: ObservableObject {
                 index += 1
                 if self.readyThumbnailKeys.contains(item.selectionKey),
                    self.cachedThumbnailImage(for: item, category: 1) != nil {
+                    self.attemptedThumbnailKeys.insert(item.selectionKey)
                     continue
                 }
-                if await self.thumbnailImage(for: item, category: 1, isBurstFrame: false) != nil {
+                let decoded = await self.thumbnailImage(for: item, category: 1, isBurstFrame: false)
+                guard !Task.isCancelled,
+                      self.loadGeneration == generation,
+                      !self.isBurstPrefetchActive else {
+                    break
+                }
+                // 无论成功还是失败跳过，都标记该条目已完成本轮解析尝试。
+                self.attemptedThumbnailKeys.insert(item.selectionKey)
+                if decoded != nil {
                     self.readyThumbnailKeys.insert(item.selectionKey)
                     self.wifiManager.markAlbumSessionHealthy()
                 }
@@ -562,6 +583,7 @@ final class CameraAlbumService: ObservableObject {
         for item in list {
             if let cached = cachedThumbnailImage(for: item, category: 1) {
                 readyThumbnailKeys.insert(item.selectionKey)
+                attemptedThumbnailKeys.insert(item.selectionKey)
                 recordThumbnailAspectRatio(cached, for: item)
             }
         }
@@ -763,6 +785,7 @@ final class CameraAlbumService: ObservableObject {
         isLoadingThumbnails = false
         thumbnailAspectRatios.removeAll()
         readyThumbnailKeys.removeAll()
+        attemptedThumbnailKeys.removeAll()
         Task { [thumbnailGate] in
             await thumbnailGate.reset()
         }

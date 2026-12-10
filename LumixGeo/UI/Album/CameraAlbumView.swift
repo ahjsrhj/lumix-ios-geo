@@ -547,8 +547,9 @@ struct CameraAlbumView: View {
             .padding(.horizontal)
             .padding(.vertical, 24)
         } else {
-            let prefetchThresholdIndex = max(0, visibleItems.count - 10)
-            let canTriggerMoreByCount = (items.count - visibleItems.count) <= 10
+            // 提前 15 张（约 5 行）静默触发下一页预加载，且仅当用户真实下滑进入阈值、
+            // 并等上一页每张照片完成缩略图/尺寸解析后才会触发，绝不在顶部空转连载。
+            let prefetchThresholdIndex = max(0, visibleItems.count - 15)
             WaterfallGrid(
                 visibleItems,
                 columnCount: 3,
@@ -569,7 +570,7 @@ struct CameraAlbumView: View {
                 }
                 .onAppear {
                     if coordinator.albumService.canLoadMore,
-                       canTriggerMoreByCount,
+                       !coordinator.albumService.isResolvingCurrentPageThumbnails,
                        index >= prefetchThresholdIndex {
                         Task {
                             await coordinator.albumService.loadMore()
@@ -586,40 +587,11 @@ struct CameraAlbumView: View {
 
     @ViewBuilder
     private var paginationFooter: some View {
-        let loadedCount = coordinator.albumService.items.count
         let visibleCount = coordinator.albumService.visibleItems.count
-        if coordinator.albumService.isLoadingMore {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("正在加载更早照片…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .liquidGlassCapsule()
-        } else if visibleCount < loadedCount && coordinator.albumService.isPrefetchingThumbnails {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("正在加载照片（\(visibleCount)/\(loadedCount)）…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .liquidGlassCapsule()
-        } else if coordinator.albumService.canLoadMore {
-            ProgressView()
-                .controlSize(.small)
-                .padding(.vertical, 8)
-                .onAppear {
-                    Task {
-                        await coordinator.albumService.loadMore()
-                    }
-                }
-        } else if visibleCount > 0 {
+        if !coordinator.albumService.canLoadMore,
+           !coordinator.albumService.isLoadingMore,
+           !coordinator.albumService.isResolvingCurrentPageThumbnails,
+           visibleCount > 0 {
             Text("已加载全部 \(visibleCount) 项")
                 .font(.caption)
                 .foregroundStyle(.secondary)
