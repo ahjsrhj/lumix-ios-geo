@@ -223,52 +223,13 @@ struct CameraAlbumView: View {
         case .manualJoinRequired:
             manualJoinCard
                 .padding(.horizontal)
-        case .linkLost:
-            linkLostCard
-                .padding(.horizontal)
-        case .idle, .failed:
+        case .idle, .failed, .linkLost:
             connectCard
                 .padding(.horizontal)
         default:
             progressCard
                 .padding(.horizontal)
         }
-    }
-
-    /// 相机链路已确认中断：明确告知「相机已断开」并给出重连入口，而不是让界面卡在「加载失败」。
-    private var linkLostCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            GlassCardHeader("相机已断开", systemImage: "wifi.slash")
-
-            Text(
-                coordinator.wifiManager.lastError
-                    ?? "与相机的 Wi-Fi 通信已中断，相册内容已清空。请确认相机 Wi-Fi 热点仍处于开启状态后重新连接。"
-            )
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            Button {
-                coordinator.connectCameraAlbum()
-            } label: {
-                Label("重新连接相机", systemImage: "arrow.clockwise")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glassProminent)
-            .controlSize(.large)
-            .disabled(coordinator.connectionState != .ready)
-
-            Button {
-                coordinator.disconnectCameraAlbum()
-            } label: {
-                Text("关闭相机 Wi-Fi 并恢复定位")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .controlSize(.large)
-        }
-        .padding()
-        .liquidGlassCard()
     }
 
     private var connectCard: some View {
@@ -301,16 +262,21 @@ struct CameraAlbumView: View {
     }
 
     private var progressCard: some View {
-        VStack(spacing: 14) {
+        let statusText =
+            (coordinator.wifiManager.isAutoReconnecting && coordinator.wifiManager.state == .readingCredentials)
+            ? "正在自动重连相机 Wi-Fi…"
+            : coordinator.wifiManager.state.displayName
+
+        return VStack(spacing: 14) {
             VStack(spacing: 14) {
                 ProgressView()
                     .controlSize(.large)
-                Text(coordinator.wifiManager.state.displayName)
+                Text(statusText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(coordinator.wifiManager.state.displayName)
+            .accessibilityLabel(statusText)
 
             Button("取消") {
                 coordinator.disconnectCameraAlbum()
@@ -511,30 +477,6 @@ struct CameraAlbumView: View {
 
     @ViewBuilder
     private var statusBanners: some View {
-        if let lastError = coordinator.albumService.lastError {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                Text(lastError)
-                    .font(.footnote)
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button("重试") {
-                    Task {
-                        if coordinator.albumService.currentSD == nil {
-                            await coordinator.albumService.loadInitialIfNeeded()
-                        } else {
-                            await coordinator.albumService.reload(preservingExisting: true)
-                        }
-                    }
-                }
-                .buttonStyle(.glassProminent)
-                .controlSize(.small)
-            }
-            .padding()
-            .liquidGlassCard()
-        }
-
         if let summary = coordinator.albumService.batchSummary {
             HStack(spacing: 10) {
                 Image(systemName: summary.failed.isEmpty
@@ -594,7 +536,7 @@ struct CameraAlbumView: View {
         let items = coordinator.albumService.items
         let visibleItems = coordinator.albumService.visibleItems
         if coordinator.albumService.isLoading
-            || (visibleItems.isEmpty && !items.isEmpty && coordinator.albumService.isPrefetchingThumbnails) {
+            || (visibleItems.isEmpty && !items.isEmpty) {
             loadingPlaceholder
         } else if items.isEmpty {
             ContentUnavailableView(
@@ -604,24 +546,9 @@ struct CameraAlbumView: View {
             )
             .padding(.horizontal)
             .padding(.vertical, 24)
-        } else if visibleItems.isEmpty {
-            ContentUnavailableView {
-                Label("未能加载缩略图", systemImage: "photo.on.rectangle.angled")
-            } description: {
-                Text("相机缩略图暂时不可用，请重试。")
-            } actions: {
-                Button("重新加载") {
-                    Task {
-                        await coordinator.albumService.reload(preservingExisting: false)
-                    }
-                }
-                .buttonStyle(.glassProminent)
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 24)
         } else {
-            let prefetchThresholdIndex = max(0, visibleItems.count - 4)
-            let canTriggerMoreByCount = visibleItems.count >= max(1, items.count - 4)
+            let prefetchThresholdIndex = max(0, visibleItems.count - 10)
+            let canTriggerMoreByCount = (items.count - visibleItems.count) <= 10
             WaterfallGrid(
                 visibleItems,
                 columnCount: 3,
@@ -641,7 +568,9 @@ struct CameraAlbumView: View {
                     handleTap(item)
                 }
                 .onAppear {
-                    if canTriggerMoreByCount && index >= prefetchThresholdIndex {
+                    if coordinator.albumService.canLoadMore,
+                       canTriggerMoreByCount,
+                       index >= prefetchThresholdIndex {
                         Task {
                             await coordinator.albumService.loadMore()
                         }
@@ -682,16 +611,14 @@ struct CameraAlbumView: View {
             .padding(.vertical, 8)
             .liquidGlassCapsule()
         } else if coordinator.albumService.canLoadMore {
-            Button {
-                Task {
-                    await coordinator.albumService.loadMore()
+            ProgressView()
+                .controlSize(.small)
+                .padding(.vertical, 8)
+                .onAppear {
+                    Task {
+                        await coordinator.albumService.loadMore()
+                    }
                 }
-            } label: {
-                Label("上拉或点击加载更多", systemImage: "arrow.down.circle")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .controlSize(.large)
         } else if visibleCount > 0 {
             Text("已加载全部 \(visibleCount) 项")
                 .font(.caption)

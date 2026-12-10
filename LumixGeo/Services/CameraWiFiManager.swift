@@ -56,6 +56,7 @@ final class CameraWiFiManager: ObservableObject {
     @Published private(set) var gatewayHost: String?
     @Published private(set) var lastError: String?
     @Published private(set) var requiresManualJoin = false
+    @Published private(set) var isAutoReconnecting = false
 
     /// `ACTION_MODE = 0x01`：拉起相机 Wi-Fi AP。
     private let actionModeEnableWiFi: UInt8 = 0x01
@@ -81,6 +82,9 @@ final class CameraWiFiManager: ObservableObject {
     private var didObserveActionModeSucceeded = false
     private var didObserveActionModeFailed = false
     private var linkCheckTask: Task<Void, Never>?
+    private var autoReconnectTask: Task<Void, Never>?
+    /// 单轮异常只自动重连一次，防止无线循环。
+    private var hasAttemptedAutoReconnect = false
     /// 系统网络可达性监听：对应 LUMIX Lab 的 `ConnectivityManager.NetworkCallback`。
     ///
     /// LUMIX Lab 3.1.0 反编译确认它**没有任何 HTTP 轮询看门狗**，断链完全由系统网络事件驱动：
@@ -130,10 +134,18 @@ final class CameraWiFiManager: ObservableObject {
 
     /// 点击「连接相机相册」时调用。
     func connect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        hasAttemptedAutoReconnect = false
+        isAutoReconnecting = false
+        beginConnectFlow(reason: "用户点击连接相机相册")
+    }
+
+    private func beginConnectFlow(reason: String) {
         // 建链流程是单向状态机：已完成或正在进行中时必须直接返回。
         // 否则重复点击 / scenePhase 变化会让 requestCameraAP 与探测网关并发跑两遍
         // （真机日志 2026-12-08 22:29 出现过两次「已探测到相机地址」与两次鉴权）。
-        guard state == .idle || isFailedState else {
+        guard state == .idle || isFailedState || isAutoReconnecting else {
             eventLog.log(
                 "相册建链已在进行中（当前状态：\(state.displayName)），忽略重复连接请求。",
                 level: .debug,
@@ -159,7 +171,7 @@ final class CameraWiFiManager: ObservableObject {
             NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
         }
         gatewayHost = nil
-        sessionManager.beginInAppWiFiWorkflow(reason: "用户点击连接相机相册")
+        sessionManager.beginInAppWiFiWorkflow(reason: reason)
         state = .readingCredentials
 
         if let cached = sessionManager.wifiCredentials {
@@ -212,6 +224,10 @@ final class CameraWiFiManager: ObservableObject {
     /// 断开相册 Wi-Fi 并恢复定位同步。
     func disconnect() {
         let previousState = state
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        hasAttemptedAutoReconnect = false
+        isAutoReconnecting = false
         apStateWaitTask?.cancel()
         apStateWaitTask = nil
         linkCheckTask?.cancel()
@@ -382,25 +398,120 @@ final class CameraWiFiManager: ObservableObject {
         return nil
     }
 
-    /// 相机链路已确认中断：清理会话并回落到「相机已断开」态，界面给出重连入口。
+    /// 相册列表成功加载或恢复后重置自动重连预算。
+    func markAlbumSessionHealthy() {
+        hasAttemptedAutoReconnect = false
+        isAutoReconnecting = false
+    }
+
+    /// 相册加载失败（切卡/列表/分页/缩略图不可用）：
+    /// 优先静默清理并自动尝试重连一次；若已重连过或蓝牙未就绪，则直接回退到初始连接页。
+    func handleAlbumLoadFailure(reason: String) {
+        attemptAutomaticReconnectOrFallback(reason: reason)
+    }
+
+    /// 相机链路已确认中断：优先自动尝试重连一次，失败后再回退到初始「连接相机相册」界面。
     private func handleCameraLinkLost(reason: String) {
+        attemptAutomaticReconnectOrFallback(reason: reason)
+    }
+
+    private func attemptAutomaticReconnectOrFallback(reason: String) {
+        guard state == .ready || isFailedState else {
+            return
+        }
+        guard autoReconnectTask == nil else {
+            return
+        }
+
+        if hasAttemptedAutoReconnect || !sessionManager.isReady {
+            fallbackToInitialConnectScreen(reason: reason)
+            return
+        }
+
+        hasAttemptedAutoReconnect = true
+        isAutoReconnecting = true
+        let previousState = state
+        let hadToken = httpClient.authToken != nil
+        let ssid = credentials?.ssid
+
         stopNetworkMonitoring()
         linkCheckTask?.cancel()
         linkCheckTask = nil
+        apStateWaitTask?.cancel()
+        apStateWaitTask = nil
+        gatewayHost = nil
+        requiresManualJoin = false
+        lastError = nil
+        state = .readingCredentials
+
         eventLog.log(
-            "相机 Wi-Fi 链路已中断（\(reason)），相册回落到断连态并等待用户重连。",
+            "相册异常（\(reason)），自动尝试重连相机 Wi-Fi。",
+            level: .warning,
+            category: "Wi-Fi"
+        )
+
+        autoReconnectTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            if previousState == .ready, hadToken {
+                try? await self.httpClient.sendCommand("wifioff")
+            } else if self.sessionManager.isReady {
+                self.releaseCameraAP(reason: "自动重连前复位相机 Wi-Fi AP")
+            }
+            self.httpClient.reset()
+            if let ssid {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            }
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else {
+                return
+            }
+            self.autoReconnectTask = nil
+            self.beginConnectFlow(reason: "相册加载失败自动重连")
+        }
+    }
+
+    private func fallbackToInitialConnectScreen(reason: String) {
+        let previousState = state
+        let hadToken = httpClient.authToken != nil
+        let ssid = credentials?.ssid
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        apStateWaitTask?.cancel()
+        apStateWaitTask = nil
+        linkCheckTask?.cancel()
+        linkCheckTask = nil
+        stopNetworkMonitoring()
+        hasAttemptedAutoReconnect = false
+        isAutoReconnecting = false
+
+        eventLog.log(
+            "自动重连未恢复（\(reason)），已回退到初始连接界面。",
             level: .error,
             category: "Wi-Fi"
         )
-        httpClient.reset()
-        if let ssid = credentials?.ssid {
-            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-        }
+
         gatewayHost = nil
         requiresManualJoin = false
-        state = .linkLost
-        lastError = "相机连接已中断：\(reason)。请确认相机 Wi-Fi 热点仍在开启状态后点击「重新连接相机」。"
-        sessionManager.endInAppWiFiWorkflow(reason: "相机 Wi-Fi 链路中断")
+        lastError = reason
+        state = .idle
+        sessionManager.endInAppWiFiWorkflow(reason: reason)
+
+        Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            if previousState == .ready, hadToken {
+                try? await self.httpClient.sendCommand("wifioff")
+            } else if self.sessionManager.isReady {
+                self.releaseCameraAP(reason: "回退初始连接界面复位相机 Wi-Fi AP")
+            }
+            self.httpClient.reset()
+            if let ssid {
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+            }
+        }
     }
 
     private func requestCameraAP() {
@@ -559,6 +670,7 @@ final class CameraWiFiManager: ObservableObject {
             }
             lastError = nil
             requiresManualJoin = false
+            isAutoReconnecting = false
             linkCheckTask?.cancel()
             linkCheckTask = nil
             state = .ready
@@ -735,6 +847,9 @@ final class CameraWiFiManager: ObservableObject {
     }
 
     private func fail(_ message: String) {
+        let wasAutoReconnecting = isAutoReconnecting
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
         apStateWaitTask?.cancel()
         apStateWaitTask = nil
         stopNetworkMonitoring()
@@ -746,9 +861,17 @@ final class CameraWiFiManager: ObservableObject {
         }
         gatewayHost = nil
         requiresManualJoin = false
-        lastError = message
-        state = .failed(message)
-        eventLog.log(message, level: .error, category: "Wi-Fi")
+        isAutoReconnecting = false
+        if wasAutoReconnecting {
+            hasAttemptedAutoReconnect = false
+            lastError = "自动重连失败：\(message)"
+            state = .idle
+            eventLog.log("自动重连失败，回退初始连接界面：\(message)", level: .error, category: "Wi-Fi")
+        } else {
+            lastError = message
+            state = .failed(message)
+            eventLog.log(message, level: .error, category: "Wi-Fi")
+        }
         // 必须结束 App 内 Wi-Fi 工作流锁：否则后续 `AP_STATE=0x05` 等状态通知会被一直抑制。
         sessionManager.endInAppWiFiWorkflow(reason: message)
         // 相机侧仍留着 App 内 Wi-Fi 会话时，后续每次 `/auth` 都会被 `err_critical` 拒绝。
@@ -816,7 +939,11 @@ extension CameraWiFiManager: LumixBLEEventObserver {
     ) {
         switch state {
         case .idle, .paused, .bluetoothUnavailable:
-            if self.state != .idle {
+            if self.state != .idle || self.autoReconnectTask != nil {
+                autoReconnectTask?.cancel()
+                autoReconnectTask = nil
+                hasAttemptedAutoReconnect = false
+                isAutoReconnecting = false
                 apStateWaitTask?.cancel()
                 apStateWaitTask = nil
                 linkCheckTask?.cancel()

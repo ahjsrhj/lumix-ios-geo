@@ -82,20 +82,23 @@ struct LocationTabView: View {
     }
 
     private var header: some View {
-        VStack(spacing: 12) {
+        let isSyncing = coordinator.gpsState == .syncing
+
+        return VStack(spacing: 12) {
             ZStack {
                 Image(systemName: "location.viewfinder")
                     .font(.system(size: badgeSize * 0.46, weight: .medium))
-                    .foregroundStyle(
-                        coordinator.gpsState == .syncing
-                            ? Color.accentColor
-                            : Color.primary
-                    )
-                    .symbolEffect(.pulse, isActive: coordinator.gpsState == .syncing)
+                    .foregroundStyle(isSyncing ? Color.accentColor : Color.primary)
+                    .symbolEffect(.pulse, isActive: isSyncing)
                     .frame(width: badgeSize, height: badgeSize)
-                    .liquidGlassCircle(
-                        tint: coordinator.gpsState == .syncing ? .accentColor : nil
-                    )
+                    // 保持玻璃底圆通透，仅用图标主色与外圈微弱描边体现同步中状态，避免整块实心绿盖住图标。
+                    .liquidGlassCircle()
+                    .overlay {
+                        if isSyncing {
+                            Circle()
+                                .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1.5)
+                        }
+                    }
             }
 
             Text("LUMIX 地理信息同步")

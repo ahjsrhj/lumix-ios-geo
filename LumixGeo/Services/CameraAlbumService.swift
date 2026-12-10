@@ -198,8 +198,11 @@ final class CameraAlbumService: ObservableObject {
                 }
             }
         }
-        lastError = "切换存储卡失败：\(lastFailure?.localizedDescription ?? "未知错误")"
-        reportLinkFailureIfNeeded(lastFailure, context: "切换存储卡")
+        let failureReason = "切换存储卡失败：\(lastFailure?.localizedDescription ?? "未知错误")"
+        lastError = failureReason
+        if let lastFailure, !CameraHTTPSClient.isCancellation(lastFailure) {
+            wifiManager.handleAlbumLoadFailure(reason: failureReason)
+        }
     }
 
     /// 刷新最新列表。
@@ -250,7 +253,11 @@ final class CameraAlbumService: ObservableObject {
             syncCachedThumbnailReadiness(for: collected.items)
             nextStartIndex = collected.nextCursor
             lastError = nil
-            startMainThumbnailPrefetch()
+            if collected.count == 0 {
+                wifiManager.markAlbumSessionHealthy()
+            } else {
+                startMainThumbnailPrefetch()
+            }
         } catch {
             guard generation == loadGeneration else {
                 return
@@ -261,7 +268,11 @@ final class CameraAlbumService: ObservableObject {
                 level: .error,
                 category: "相册"
             )
-            reportLinkFailureIfNeeded(error, context: "加载相册列表")
+            if !CameraHTTPSClient.isCancellation(error) {
+                wifiManager.handleAlbumLoadFailure(
+                    reason: "加载相册列表失败：\(error.localizedDescription)"
+                )
+            }
         }
     }
 
@@ -308,13 +319,18 @@ final class CameraAlbumService: ObservableObject {
             syncCachedThumbnailReadiness(for: collected.items)
             nextStartIndex = collected.nextCursor
             lastError = nil
+            wifiManager.markAlbumSessionHealthy()
             startMainThumbnailPrefetch()
         } catch {
             guard generation == loadGeneration else {
                 return
             }
             lastError = error.localizedDescription
-            reportLinkFailureIfNeeded(error, context: "加载更早照片")
+            if !CameraHTTPSClient.isCancellation(error) {
+                wifiManager.handleAlbumLoadFailure(
+                    reason: "加载更早照片失败：\(error.localizedDescription)"
+                )
+            }
         }
     }
 
@@ -483,7 +499,15 @@ final class CameraAlbumService: ObservableObject {
                 }
                 if await self.thumbnailImage(for: item, category: 1, isBurstFrame: false) != nil {
                     self.readyThumbnailKeys.insert(item.selectionKey)
+                    self.wifiManager.markAlbumSessionHealthy()
                 }
+            }
+            if !Task.isCancelled,
+               self.loadGeneration == generation,
+               !self.isBurstPrefetchActive,
+               !self.items.isEmpty,
+               self.visibleItems.isEmpty {
+                self.wifiManager.handleAlbumLoadFailure(reason: "未能加载任何缩略图")
             }
         }
     }
