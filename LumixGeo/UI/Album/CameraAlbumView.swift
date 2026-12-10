@@ -12,7 +12,7 @@ struct CameraAlbumView: View {
     @Binding var showingDiagnostics: Bool
 
     @Namespace private var albumNamespace
-    @Namespace private var photoZoomNamespace
+    @State private var cellFrameStore = PhotoCellFrameStore()
 
     /// 多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
     @State private var selection: [String] = []
@@ -52,11 +52,13 @@ struct CameraAlbumView: View {
             .animation(.snappy, value: isSelecting)
             .animation(.snappy, value: coordinator.wifiManager.state)
             .sensoryFeedback(.selection, trigger: selection.count)
-            // 采用 iOS 原生 `.navigationTransition(.zoom)`，从点击方格原位放大到全屏并支持下拉缩放退场回到当前照片位置。
+            // 使用透明全屏容器 + 关闭系统默认滑入滑出，由 PhotoPreviewView 接管原位弹簧放大与下拉仅缩放照片的动效，
+            // 彻底隔离触摸手势，避免下滑关闭时透传触发底层相册列表下拉刷新或顶部留白。
             .fullScreenCover(isPresented: $isShowingPreview) {
                 PhotoPreviewView(
                     items: coordinator.albumService.visibleItems,
                     currentKey: $currentPreviewKey,
+                    frameStore: cellFrameStore,
                     preferredJPEGSize: preferredJPEGSize,
                     saveToPhotoLibrary: true,
                     preferLightShare: preferLightShare,
@@ -68,10 +70,17 @@ struct CameraAlbumView: View {
                         Task {
                             await coordinator.albumService.loadMore()
                         }
+                    },
+                    onDismissComplete: {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            isShowingPreview = false
+                        }
                     }
                 )
                 .environmentObject(coordinator)
-                .navigationTransition(.zoom(sourceID: currentPreviewKey, in: photoZoomNamespace))
+                .presentationBackground(.clear)
             }
             .sheet(item: $burstItem) { item in
                 BurstGroupView(
@@ -155,9 +164,17 @@ struct CameraAlbumView: View {
                     await coordinator.albumService.reload(preservingExisting: true)
                 }
             }
+            .allowsHitTesting(!isShowingPreview)
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { newFrame in
+                cellFrameStore.viewportFrame = newFrame
+            }
             .onChange(of: currentPreviewKey) { _, newKey in
-                // 在全屏左右切换照片后同步滚到底层对应方格，确保下拉退场缩放动效精准落回当前照片。
-                guard isShowingPreview, !newKey.isEmpty else {
+                // 仅当左右切图滑出当前屏幕可见范围时才同步滚动底层网格，确保退场精准落回目标方格且不干扰首屏位置。
+                guard isShowingPreview,
+                      !newKey.isEmpty,
+                      !cellFrameStore.isVisibleInViewport(newKey) else {
                     return
                 }
                 scrollProxy.scrollTo(newKey, anchor: .center)
@@ -515,7 +532,12 @@ struct CameraAlbumView: View {
                         isSelecting: isSelecting
                     )
                     .id(item.selectionKey)
-                    .matchedTransitionSource(id: item.selectionKey, in: photoZoomNamespace)
+                    .opacity(isShowingPreview && currentPreviewKey == item.selectionKey ? 0 : 1)
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        proxy.frame(in: .global)
+                    } action: { newFrame in
+                        cellFrameStore.update(newFrame, for: item.selectionKey)
+                    }
                     .onTapGesture {
                         handleTap(item)
                     }
@@ -738,7 +760,11 @@ struct CameraAlbumView: View {
             burstItem = item
         } else {
             currentPreviewKey = item.selectionKey
-            isShowingPreview = true
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isShowingPreview = true
+            }
         }
     }
 

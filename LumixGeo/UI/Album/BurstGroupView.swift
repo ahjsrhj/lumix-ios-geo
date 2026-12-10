@@ -12,7 +12,7 @@ struct BurstGroupView: View {
     var preferLightShare: Bool = true
 
     @Namespace private var burstNamespace
-    @Namespace private var burstZoomNamespace
+    @State private var cellFrameStore = PhotoCellFrameStore()
     @State private var frames: [CameraGalleryItem] = []
     /// 多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
     @State private var selection: [String] = []
@@ -87,14 +87,23 @@ struct BurstGroupView: View {
                                             isBurstFrame: true
                                         )
                                         .id(frame.selectionKey)
-                                        .matchedTransitionSource(id: frame.selectionKey, in: burstZoomNamespace)
+                                        .opacity(isShowingPreview && currentPreviewKey == frame.selectionKey ? 0 : 1)
+                                        .onGeometryChange(for: CGRect.self) { proxy in
+                                            proxy.frame(in: .global)
+                                        } action: { newFrame in
+                                            cellFrameStore.update(newFrame, for: frame.selectionKey)
+                                        }
                                         .onTapGesture {
                                             toggleSelection(frame)
                                         }
                                         .contextMenu {
                                             Button {
                                                 currentPreviewKey = frame.selectionKey
-                                                isShowingPreview = true
+                                                var transaction = Transaction()
+                                                transaction.disablesAnimations = true
+                                                withTransaction(transaction) {
+                                                    isShowingPreview = true
+                                                }
                                             } label: {
                                                 Label("查看大图", systemImage: "arrow.up.left.and.arrow.down.right")
                                             }
@@ -116,8 +125,16 @@ struct BurstGroupView: View {
                         }
                         .padding(.bottom, visibleFrames.isEmpty ? 24 : 104)
                     }
+                    .allowsHitTesting(!isShowingPreview)
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        proxy.frame(in: .global)
+                    } action: { newFrame in
+                        cellFrameStore.viewportFrame = newFrame
+                    }
                     .onChange(of: currentPreviewKey) { _, newKey in
-                        guard isShowingPreview, !newKey.isEmpty else {
+                        guard isShowingPreview,
+                              !newKey.isEmpty,
+                              !cellFrameStore.isVisibleInViewport(newKey) else {
                             return
                         }
                         scrollProxy.scrollTo(newKey, anchor: .center)
@@ -160,13 +177,21 @@ struct BurstGroupView: View {
                 PhotoPreviewView(
                     items: visibleFrames,
                     currentKey: $currentPreviewKey,
+                    frameStore: cellFrameStore,
                     preferredJPEGSize: preferredJPEGSize,
                     saveToPhotoLibrary: saveToPhotoLibrary,
                     preferLightShare: preferLightShare,
-                    isBurstFrame: true
+                    isBurstFrame: true,
+                    onDismissComplete: {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            isShowingPreview = false
+                        }
+                    }
                 )
                 .environmentObject(coordinator)
-                .navigationTransition(.zoom(sourceID: currentPreviewKey, in: burstZoomNamespace))
+                .presentationBackground(.clear)
             }
             .cameraShareSheet($shareBatch, albumService: coordinator.albumService)
             .task {
