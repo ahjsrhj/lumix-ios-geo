@@ -32,12 +32,6 @@ struct CameraAlbumView: View {
     @State private var preferLightShare = true
     @State private var showingDisconnectConfirmation = false
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2)
-    ]
-
     private var hasActiveBottomBar: Bool {
         (segment == .cameraCard && isSelecting)
             || (segment == .imported && isSelectingImported)
@@ -500,11 +494,11 @@ struct CameraAlbumView: View {
             }
 
             HStack(spacing: 8) {
-                Text("已加载 \(coordinator.albumService.items.count) / 共 \(coordinator.albumService.totalCount) 项 · 最新优先")
+                Text("已加载 \(coordinator.albumService.visibleItems.count) / 共 \(coordinator.albumService.totalCount) 项 · 最新优先")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if coordinator.albumService.isLoadingThumbnails {
+                if coordinator.albumService.isLoadingThumbnails || coordinator.albumService.isPrefetchingThumbnails {
                     ProgressView()
                         .controlSize(.mini)
                         .accessibilityLabel("正在加载缩略图")
@@ -598,7 +592,9 @@ struct CameraAlbumView: View {
     @ViewBuilder
     private var grid: some View {
         let items = coordinator.albumService.items
-        if coordinator.albumService.isLoading {
+        let visibleItems = coordinator.albumService.visibleItems
+        if coordinator.albumService.isLoading
+            || (visibleItems.isEmpty && !items.isEmpty && coordinator.albumService.isPrefetchingThumbnails) {
             loadingPlaceholder
         } else if items.isEmpty {
             ContentUnavailableView(
@@ -608,10 +604,26 @@ struct CameraAlbumView: View {
             )
             .padding(.horizontal)
             .padding(.vertical, 24)
+        } else if visibleItems.isEmpty {
+            ContentUnavailableView {
+                Label("未能加载缩略图", systemImage: "photo.on.rectangle.angled")
+            } description: {
+                Text("相机缩略图暂时不可用，请重试。")
+            } actions: {
+                Button("重新加载") {
+                    Task {
+                        await coordinator.albumService.reload(preservingExisting: false)
+                    }
+                }
+                .buttonStyle(.glassProminent)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 24)
         } else {
-            let prefetchThresholdIndex = max(0, items.count - 4)
+            let prefetchThresholdIndex = max(0, visibleItems.count - 4)
+            let canTriggerMoreByCount = visibleItems.count >= max(1, items.count - 4)
             WaterfallGrid(
-                items,
+                visibleItems,
                 columnCount: 3,
                 spacing: 2,
                 id: \.imageID,
@@ -629,7 +641,7 @@ struct CameraAlbumView: View {
                     handleTap(item)
                 }
                 .onAppear {
-                    if index >= prefetchThresholdIndex {
+                    if canTriggerMoreByCount && index >= prefetchThresholdIndex {
                         Task {
                             await coordinator.albumService.loadMore()
                         }
@@ -645,11 +657,24 @@ struct CameraAlbumView: View {
 
     @ViewBuilder
     private var paginationFooter: some View {
+        let loadedCount = coordinator.albumService.items.count
+        let visibleCount = coordinator.albumService.visibleItems.count
         if coordinator.albumService.isLoadingMore {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
                 Text("正在加载更早照片…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .liquidGlassCapsule()
+        } else if visibleCount < loadedCount && coordinator.albumService.isPrefetchingThumbnails {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载照片（\(visibleCount)/\(loadedCount)）…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -667,27 +692,34 @@ struct CameraAlbumView: View {
             }
             .buttonStyle(.glass)
             .controlSize(.large)
-        } else if !coordinator.albumService.items.isEmpty {
-            Text("已加载全部 \(coordinator.albumService.items.count) 项")
+        } else if visibleCount > 0 {
+            Text("已加载全部 \(visibleCount) 项")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.vertical, 4)
         }
     }
 
-    /// 首屏加载骨架：避免「照片还没出来时先闪一下空态」。
+    /// 首屏加载提示：不渲染预设方块骨架，等真实缩略图就绪后按各自比例直接入列展示。
     private var loadingPlaceholder: some View {
-        PhotoGridSkeleton(
-            columns: columns,
-            message: "正在加载最新照片…",
-            count: 9
-        )
+        HStack(spacing: 8) {
+            ProgressView()
+            Text("正在加载最新照片…")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .liquidGlassCapsule()
+        .padding(.vertical, 48)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("正在加载最新照片")
     }
 
     // MARK: - 相机卡底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 下载 / 取消）
 
     private var floatingSelectionBar: some View {
-        let items = coordinator.albumService.items
+        let items = coordinator.albumService.visibleItems
         let isAllSelected = !items.isEmpty && selection.count == items.count
         let isDownloading = coordinator.albumService.batchProgress != nil
         let isSharing = coordinator.albumService.shareProgress != nil
@@ -1097,8 +1129,6 @@ struct AlbumGridCell: View {
                         Image(uiImage: displayImage)
                             .resizable()
                             .scaledToFill()
-                    } else {
-                        SkeletonBlock(cornerRadius: 0)
                     }
                 }
                 .clipped()

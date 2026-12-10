@@ -830,6 +830,62 @@ final class LumixCodecTests: XCTestCase {
         XCTAssertEqual(columns[1].map(\.id), [1, 3])
         XCTAssertEqual(columns[2].map(\.id), [2, 4])
     }
+
+    func testTrimLetterboxBarsRemovesSymmetricBlackBarsOnly() throws {
+        let width = 160
+        let height = 120
+        let bytesPerRow = width * 4
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+
+        // 1) 上下各有 10px 纯黑边、中间为亮色内容：应精准裁去黑边为 160x100。
+        var letterboxPixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        for y in 10..<(height - 10) {
+            for x in 0..<width {
+                let offset = y * bytesPerRow + x * 4
+                letterboxPixels[offset] = 180
+                letterboxPixels[offset + 1] = 180
+                letterboxPixels[offset + 2] = 180
+                letterboxPixels[offset + 3] = 255
+            }
+        }
+        let letterboxCtx = try XCTUnwrap(
+            CGContext(
+                data: &letterboxPixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        )
+        let letterboxImage = try XCTUnwrap(letterboxCtx.makeImage())
+        let trimmed = CameraThumbnailCropper.trimLetterboxBars(from: letterboxImage)
+        XCTAssertEqual(trimmed.width, 160)
+        XCTAssertEqual(trimmed.height, 100)
+
+        // 2) 全黑画面（无内侧内容边缘）：不得误裁。
+        var darkPixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        for i in stride(from: 3, to: darkPixels.count, by: 4) {
+            darkPixels[i] = 255
+        }
+        let darkCtx = try XCTUnwrap(
+            CGContext(
+                data: &darkPixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        )
+        let darkImage = try XCTUnwrap(darkCtx.makeImage())
+        let untouched = CameraThumbnailCropper.trimLetterboxBars(from: darkImage)
+        XCTAssertEqual(untouched.width, 160)
+        XCTAssertEqual(untouched.height, 120)
+    }
 }
 
 private extension Data {

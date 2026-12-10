@@ -22,18 +22,16 @@ struct BurstGroupView: View {
     @State private var shareBatch: PreparedShareBatch?
     @State private var shareTask: Task<Void, Never>?
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2)
-    ]
-
     private var isSharing: Bool {
         coordinator.albumService.shareProgress != nil
     }
 
     private var isBusy: Bool {
         isDownloading || isSharing
+    }
+
+    private var visibleFrames: [CameraGalleryItem] {
+        frames.filter { coordinator.albumService.readyThumbnailKeys.contains($0.selectionKey) }
     }
 
     var body: some View {
@@ -43,13 +41,18 @@ struct BurstGroupView: View {
 
                 ScrollView {
                     VStack(spacing: 14) {
-                        if isLoading {
-                            PhotoGridSkeleton(
-                                columns: columns,
-                                message: "正在读取连拍帧…",
-                                count: 9
-                            )
-                        } else if frames.isEmpty {
+                        if isLoading || (visibleFrames.isEmpty && !frames.isEmpty && coordinator.albumService.isPrefetchingThumbnails) {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在读取连拍帧…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule()
+                            .padding(.vertical, 48)
+                        } else if visibleFrames.isEmpty {
                             ContentUnavailableView {
                                 Label("未能读取连拍帧", systemImage: "exclamationmark.triangle")
                             } description: {
@@ -70,7 +73,7 @@ struct BurstGroupView: View {
                             .padding(.vertical, 24)
                         } else {
                             WaterfallGrid(
-                                frames,
+                                visibleFrames,
                                 columnCount: 3,
                                 spacing: 2,
                                 id: \.selectionKey,
@@ -110,17 +113,17 @@ struct BurstGroupView: View {
                             }
                         }
                     }
-                    .padding(.bottom, frames.isEmpty ? 24 : 104)
+                    .padding(.bottom, visibleFrames.isEmpty ? 24 : 104)
                 }
 
-                if !frames.isEmpty {
+                if !visibleFrames.isEmpty {
                     floatingActionBar
                         .zIndex(10)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             // 加载中不显示「0 帧」，避免给出不准确的状态文案。
-            .navigationTitle(isLoading ? "连拍组" : "连拍组（\(frames.count) 帧）")
+            .navigationTitle(isLoading ? "连拍组" : "连拍组（\(visibleFrames.count) 帧）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -133,16 +136,16 @@ struct BurstGroupView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         withAnimation(.snappy) {
-                            if selection.count == frames.count {
+                            if !visibleFrames.isEmpty && selection.count == visibleFrames.count {
                                 selection.removeAll()
                             } else {
-                                selection = frames.map(\.selectionKey)
+                                selection = visibleFrames.map(\.selectionKey)
                             }
                         }
                     } label: {
-                        Text(selection.count == frames.count ? "取消全选" : "全选")
+                        Text(!visibleFrames.isEmpty && selection.count == visibleFrames.count ? "取消全选" : "全选")
                     }
-                    .disabled(frames.isEmpty || isBusy)
+                    .disabled(visibleFrames.isEmpty || isBusy)
                 }
             }
             .fullScreenCover(item: $previewFrame) { frame in
@@ -161,6 +164,7 @@ struct BurstGroupView: View {
             }
             .onDisappear {
                 shareTask?.cancel()
+                coordinator.albumService.stopBurstThumbnailPrefetch()
             }
             .sensoryFeedback(.selection, trigger: selection.count)
             .albumToast(
@@ -290,6 +294,7 @@ struct BurstGroupView: View {
         )
         frames = loaded
         loadFailed = loaded.isEmpty && coordinator.albumService.lastError != nil
+        coordinator.albumService.startBurstThumbnailPrefetch(for: loaded)
         isLoading = false
     }
 

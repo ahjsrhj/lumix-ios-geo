@@ -34,6 +34,9 @@ final class ImportedAssetStore: ObservableObject {
     @Published private(set) var assets: [ImportedAsset] = []
     /// 本地旧条目缺少 `aspectRatio` 字段时，解码缩略图后回填运行时比例。
     @Published private(set) var measuredAspectRatios: [UUID: CGFloat] = [:]
+    /// 已尝试生成过缩略图的条目 ID（避免未解码前在网格先画占位方块）。
+    @Published private(set) var attemptedThumbnailIDs: Set<UUID> = []
+    @Published private(set) var isPreloadingThumbnails = false
 
     private let fileManager = FileManager.default
     private let storageKey = "lumixgeo.importedAssets"
@@ -143,6 +146,7 @@ final class ImportedAssetStore: ObservableObject {
         try? fileManager.removeItem(at: url)
         thumbnailCache.removeObject(forKey: thumbnailCacheKey(for: asset, maxPixel: 480))
         measuredAspectRatios.removeValue(forKey: asset.id)
+        attemptedThumbnailIDs.remove(asset.id)
         assets.removeAll { $0.id == asset.id }
         persist()
     }
@@ -153,6 +157,7 @@ final class ImportedAssetStore: ObservableObject {
         }
         thumbnailCache.removeAllObjects()
         measuredAspectRatios.removeAll()
+        attemptedThumbnailIDs.removeAll()
         assets.removeAll()
         persist()
     }
@@ -287,6 +292,28 @@ final class ImportedAssetStore: ObservableObject {
         return nil
     }
 
+    /// 预热当前已导入文件缩略图，使瀑布流直接渲染真图而不显示占位方块。
+    func preloadGridThumbnails() async {
+        let targets = assets
+        guard !targets.isEmpty else {
+            return
+        }
+        isPreloadingThumbnails = true
+        defer {
+            isPreloadingThumbnails = false
+        }
+        for asset in targets {
+            if Task.isCancelled {
+                break
+            }
+            if cachedThumbnail(for: asset, maxPixel: 480) != nil {
+                attemptedThumbnailIDs.insert(asset.id)
+                continue
+            }
+            _ = await thumbnailImage(for: asset, maxPixel: 480)
+        }
+    }
+
     /// 异步生成并缓存网格缩略图（支持图片降采样与视频首帧截取）。
     func thumbnailImage(
         for asset: ImportedAsset,
@@ -295,6 +322,7 @@ final class ImportedAssetStore: ObservableObject {
         let cacheKey = thumbnailCacheKey(for: asset, maxPixel: maxPixel)
         if let cached = thumbnailCache.object(forKey: cacheKey) {
             recordMeasuredRatio(cached, for: asset)
+            attemptedThumbnailIDs.insert(asset.id)
             return cached
         }
 
@@ -314,7 +342,11 @@ final class ImportedAssetStore: ObservableObject {
             }.value
         }
 
-        guard !Task.isCancelled, let result else {
+        guard !Task.isCancelled else {
+            return nil
+        }
+        attemptedThumbnailIDs.insert(asset.id)
+        guard let result else {
             return nil
         }
         thumbnailCache.setObject(result, forKey: cacheKey)
@@ -376,7 +408,8 @@ final class ImportedAssetStore: ObservableObject {
     nonisolated static func downsample(
         source: CGImageSource,
         maxPixel: Int,
-        fallbackEXIFOrientation: Int? = nil
+        fallbackEXIFOrientation: Int? = nil,
+        trimLetterboxBars: Bool = false
     ) -> UIImage? {
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let embeddedOrientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue
@@ -386,12 +419,15 @@ final class ImportedAssetStore: ObservableObject {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+        guard var cgImage = CGImageSourceCreateThumbnailAtIndex(
             source,
             0,
             options as CFDictionary
         ) else {
             return nil
+        }
+        if trimLetterboxBars {
+            cgImage = CameraThumbnailCropper.trimLetterboxBars(from: cgImage)
         }
         // ImageIO 已按内嵌 Orientation（2~8）自动转正时不再重复旋转；仅在内嵌缺失或为 1 时使用兜底方向。
         if (embeddedOrientation == nil || embeddedOrientation == 1),

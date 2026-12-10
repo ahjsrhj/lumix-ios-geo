@@ -71,6 +71,10 @@ final class CameraAlbumService: ObservableObject {
     @Published var toast: ToastMessage?
     /// 实测缩略图正立宽高比（`width / height`，按 `selectionKey` 索引），用于瀑布流自适应高度。
     @Published private(set) var thumbnailAspectRatios: [String: CGFloat] = [:]
+    /// 已就绪可展示缩略图的条目 `selectionKey` 集合（避免先画占位方块再替换图片）。
+    @Published private(set) var readyThumbnailKeys: Set<String> = []
+    /// 后台是否仍在按序预取缩略图。
+    @Published private(set) var isPrefetchingThumbnails = false
 
     private let pageSize: Int
     private var nextStartIndex: Int?
@@ -84,6 +88,9 @@ final class CameraAlbumService: ObservableObject {
     private let fileManager = FileManager.default
     /// 正在拉取中的缩略图数量。
     private var pendingThumbnailCount = 0
+    private var mainPrefetchTask: Task<Void, Never>?
+    private var burstPrefetchTask: Task<Void, Never>?
+    private var isBurstPrefetchActive = false
     private var cancellables: Set<AnyCancellable> = []
     /// 已上报过的通信中断时间戳：避免同一轮断链被缩略图并发失败重复触发几十次探测。
     private var lastLinkFailureReport: Date?
@@ -137,6 +144,11 @@ final class CameraAlbumService: ObservableObject {
             || batchProgress != nil
             || shareProgress != nil
             || batchSummary != nil
+    }
+
+    /// 仅有已就绪缩略图的条目才参与瀑布流渲染，避免先显示灰方块占位。
+    var visibleItems: [CameraGalleryItem] {
+        items.filter { readyThumbnailKeys.contains($0.selectionKey) }
     }
 
     var canLoadMore: Bool {
@@ -196,12 +208,15 @@ final class CameraAlbumService: ObservableObject {
     func reload(preservingExisting: Bool = false) async {
         loadGeneration &+= 1
         let generation = loadGeneration
+        mainPrefetchTask?.cancel()
+        mainPrefetchTask = nil
 
         if preservingExisting && !items.isEmpty {
             isRefreshing = true
         } else {
             isLoading = true
             items = []
+            readyThumbnailKeys.removeAll()
             nextStartIndex = nil
         }
         defer {
@@ -232,8 +247,10 @@ final class CameraAlbumService: ObservableObject {
             }
             totalCount = collected.count
             items = collected.items
+            syncCachedThumbnailReadiness(for: collected.items)
             nextStartIndex = collected.nextCursor
             lastError = nil
+            startMainThumbnailPrefetch()
         } catch {
             guard generation == loadGeneration else {
                 return
@@ -288,8 +305,10 @@ final class CameraAlbumService: ObservableObject {
                 return
             }
             items.append(contentsOf: collected.items)
+            syncCachedThumbnailReadiness(for: collected.items)
             nextStartIndex = collected.nextCursor
             lastError = nil
+            startMainThumbnailPrefetch()
         } catch {
             guard generation == loadGeneration else {
                 return
@@ -415,8 +434,13 @@ final class CameraAlbumService: ObservableObject {
         cache(for: category).object(forKey: thumbnailCacheKey(for: item, category: category))
     }
 
-    /// 返回条目最准确的已知正立宽高比（优先级：实测缩略图 > 已缓存缩略图 > 元数据 Resolution+Orientation）。
+    /// 返回条目最准确的已知正立宽高比：
+    /// 优先采用列表元数据 `Resolution + Orientation`（相机真实画幅，如 3:2 / 16:9 / 2:3），
+    /// 其次回退到裁去黑边并摆正后的缩略图实测比例（如连拍帧无 `Resolution` 时）。
     func resolvedAspectRatio(for item: CameraGalleryItem) -> CGFloat? {
+        if let metaRatio = item.metadataAspectRatio, metaRatio > 0 {
+            return metaRatio
+        }
         if let measured = thumbnailAspectRatios[item.selectionKey], measured > 0 {
             return measured
         }
@@ -424,10 +448,99 @@ final class CameraAlbumService: ObservableObject {
            let ratio = Self.aspectRatio(for: cached) {
             return ratio
         }
-        if let metaRatio = item.metadataAspectRatio, metaRatio > 0 {
-            return metaRatio
-        }
         return nil
+    }
+
+    /// 优先为主相册按序串行预取缩略图；当连拍组打开时让路。
+    func startMainThumbnailPrefetch() {
+        guard mainPrefetchTask == nil, !isBurstPrefetchActive, !items.isEmpty else {
+            return
+        }
+        let generation = loadGeneration
+        isPrefetchingThumbnails = true
+        mainPrefetchTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                if !Task.isCancelled {
+                    self.mainPrefetchTask = nil
+                    self.isPrefetchingThumbnails = false
+                }
+            }
+            var index = 0
+            while !Task.isCancelled,
+                  self.loadGeneration == generation,
+                  !self.isBurstPrefetchActive {
+                guard index < self.items.count else {
+                    break
+                }
+                let item = self.items[index]
+                index += 1
+                if self.readyThumbnailKeys.contains(item.selectionKey),
+                   self.cachedThumbnailImage(for: item, category: 1) != nil {
+                    continue
+                }
+                if await self.thumbnailImage(for: item, category: 1, isBurstFrame: false) != nil {
+                    self.readyThumbnailKeys.insert(item.selectionKey)
+                }
+            }
+        }
+    }
+
+    /// 连拍页打开时暂停主相册预取并串行预取连拍帧缩略图。
+    func startBurstThumbnailPrefetch(for frames: [CameraGalleryItem]) {
+        isBurstPrefetchActive = true
+        mainPrefetchTask?.cancel()
+        mainPrefetchTask = nil
+        burstPrefetchTask?.cancel()
+        guard !frames.isEmpty else {
+            isPrefetchingThumbnails = false
+            return
+        }
+        syncCachedThumbnailReadiness(for: frames)
+        isPrefetchingThumbnails = true
+        burstPrefetchTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                if !Task.isCancelled {
+                    self.burstPrefetchTask = nil
+                    self.isPrefetchingThumbnails = false
+                }
+            }
+            for frame in frames {
+                if Task.isCancelled {
+                    break
+                }
+                if self.readyThumbnailKeys.contains(frame.selectionKey),
+                   self.cachedThumbnailImage(for: frame, category: 1) != nil {
+                    continue
+                }
+                if await self.thumbnailImage(for: frame, category: 1, isBurstFrame: true) != nil {
+                    self.readyThumbnailKeys.insert(frame.selectionKey)
+                }
+            }
+        }
+    }
+
+    /// 连拍页关闭后停止连拍预取并恢复主相册剩余缩略图预取。
+    func stopBurstThumbnailPrefetch() {
+        burstPrefetchTask?.cancel()
+        burstPrefetchTask = nil
+        isBurstPrefetchActive = false
+        isPrefetchingThumbnails = mainPrefetchTask != nil
+        startMainThumbnailPrefetch()
+    }
+
+    private func syncCachedThumbnailReadiness(for list: [CameraGalleryItem]) {
+        for item in list {
+            if let cached = cachedThumbnailImage(for: item, category: 1) {
+                readyThumbnailKeys.insert(item.selectionKey)
+                recordThumbnailAspectRatio(cached, for: item)
+            }
+        }
     }
 
     /// 异步拉取、离线程预解码并缓存缩略图（`category == 1` 为列表缩略图，`category == 0` 为高清预览缩略图）。
@@ -494,6 +607,9 @@ final class CameraAlbumService: ObservableObject {
             return nil
         }
         targetCache.setObject(decoded, forKey: key, cost: Self.cacheCost(for: decoded))
+        if category == 1 {
+            readyThumbnailKeys.insert(item.selectionKey)
+        }
         recordThumbnailAspectRatio(decoded, for: item)
         return decoded
     }
@@ -598,6 +714,12 @@ final class CameraAlbumService: ObservableObject {
 
     func resetSession() {
         loadGeneration &+= 1
+        mainPrefetchTask?.cancel()
+        mainPrefetchTask = nil
+        burstPrefetchTask?.cancel()
+        burstPrefetchTask = nil
+        isBurstPrefetchActive = false
+        isPrefetchingThumbnails = false
         lastLinkFailureReport = nil
         clearCaches()
         cleanupOrphanedTempDirectories()
@@ -616,6 +738,7 @@ final class CameraAlbumService: ObservableObject {
         pendingThumbnailCount = 0
         isLoadingThumbnails = false
         thumbnailAspectRatios.removeAll()
+        readyThumbnailKeys.removeAll()
         Task { [thumbnailGate] in
             await thumbnailGate.reset()
         }
@@ -1121,7 +1244,8 @@ final class CameraAlbumService: ObservableObject {
            let image = ImportedAssetStore.downsample(
                source: source,
                maxPixel: maxPixel,
-               fallbackEXIFOrientation: fallbackEXIFOrientation
+               fallbackEXIFOrientation: fallbackEXIFOrientation,
+               trimLetterboxBars: true
            ) {
             return image
         }
@@ -1132,7 +1256,8 @@ final class CameraAlbumService: ObservableObject {
            let fallbackEXIFOrientation,
            let cgImage = base.cgImage,
            let uiOrientation = ImportedAssetStore.uiImageOrientation(fromEXIF: fallbackEXIFOrientation) {
-            return UIImage(cgImage: cgImage, scale: base.scale, orientation: uiOrientation)
+            let trimmed = CameraThumbnailCropper.trimLetterboxBars(from: cgImage)
+            return UIImage(cgImage: trimmed, scale: base.scale, orientation: uiOrientation)
         }
         return base.preparingForDisplay()
     }

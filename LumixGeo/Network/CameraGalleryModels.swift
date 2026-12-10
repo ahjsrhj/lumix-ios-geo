@@ -290,6 +290,123 @@ enum WaterfallDistribution {
     }
 }
 
+/// 相机缩略图黑边裁切器：
+/// 松下 `media/gallery/thumbnail` 常固定按 4:3 输出 JPEG，并在 3:2 / 16:9 画幅上下（或竖拍左右）烘焙纯黑填充条；
+/// 仅当对向两侧同时出现均匀近黑条且内侧衔接真实画面时才裁去黑边，避免瀑布流出现上下/左右黑边。
+enum CameraThumbnailCropper {
+    static func trimLetterboxBars(from cgImage: CGImage) -> CGImage {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width >= 24, height >= 24 else {
+            return cgImage
+        }
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: &pixels,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: bitmapInfo
+              ) else {
+            return cgImage
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        func isDarkRow(_ y: Int) -> Bool {
+            let rowStart = y * bytesPerRow
+            var nonDark = 0
+            let maxAllowed = max(1, width / 50)
+            for x in 0..<width {
+                let offset = rowStart + x * bytesPerPixel
+                let peak = max(pixels[offset], pixels[offset + 1], pixels[offset + 2])
+                if peak > 24 {
+                    nonDark += 1
+                    if nonDark > maxAllowed {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        func isDarkColumn(_ x: Int) -> Bool {
+            var nonDark = 0
+            let maxAllowed = max(1, height / 50)
+            for y in 0..<height {
+                let offset = y * bytesPerRow + x * bytesPerPixel
+                let peak = max(pixels[offset], pixels[offset + 1], pixels[offset + 2])
+                if peak > 24 {
+                    nonDark += 1
+                    if nonDark > maxAllowed {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        let minBar = max(2, min(width, height) / 60)
+        let maxVerticalTrim = height * 25 / 100
+        var top = 0
+        while top < maxVerticalTrim && isDarkRow(top) {
+            top += 1
+        }
+        var bottom = 0
+        while bottom < maxVerticalTrim && isDarkRow(height - 1 - bottom) {
+            bottom += 1
+        }
+        let cropTop: Int
+        let cropBottom: Int
+        if top >= minBar, bottom >= minBar,
+           top < maxVerticalTrim, bottom < maxVerticalTrim,
+           (height - top - bottom) >= height / 2 {
+            cropTop = top
+            cropBottom = bottom
+        } else {
+            cropTop = 0
+            cropBottom = 0
+        }
+
+        let maxHorizontalTrim = width * 25 / 100
+        var left = 0
+        while left < maxHorizontalTrim && isDarkColumn(left) {
+            left += 1
+        }
+        var right = 0
+        while right < maxHorizontalTrim && isDarkColumn(width - 1 - right) {
+            right += 1
+        }
+        let cropLeft: Int
+        let cropRight: Int
+        if left >= minBar, right >= minBar,
+           left < maxHorizontalTrim, right < maxHorizontalTrim,
+           (width - left - right) >= width / 2 {
+            cropLeft = left
+            cropRight = right
+        } else {
+            cropLeft = 0
+            cropRight = 0
+        }
+
+        guard cropTop > 0 || cropBottom > 0 || cropLeft > 0 || cropRight > 0 else {
+            return cgImage
+        }
+        let cropRect = CGRect(
+            x: cropLeft,
+            y: cropTop,
+            width: width - cropLeft - cropRight,
+            height: height - cropTop - cropBottom
+        )
+        return cgImage.cropping(to: cropRect) ?? cgImage
+    }
+}
+
 struct CameraGalleryCountRequest: Codable {
     let rating: String?
     let date: String?

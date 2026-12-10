@@ -22,6 +22,13 @@ struct ImportedAlbumView: View {
     @State private var showingClearConfirmation = false
     @State private var errorMessage: String?
 
+    private var visibleAssets: [ImportedAsset] {
+        coordinator.importedStore.assets.filter {
+            coordinator.importedStore.attemptedThumbnailIDs.contains($0.id)
+                || coordinator.importedStore.cachedThumbnail(for: $0, maxPixel: 480) != nil
+        }
+    }
+
     var body: some View {
         VStack(spacing: 14) {
             summaryCard
@@ -35,9 +42,20 @@ struct ImportedAlbumView: View {
                 )
                 .padding(.horizontal)
                 .padding(.vertical, 24)
+            } else if visibleAssets.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在准备缩略图…")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .liquidGlassCapsule()
+                .padding(.vertical, 36)
             } else {
                 WaterfallGrid(
-                    coordinator.importedStore.assets,
+                    visibleAssets,
                     columnCount: 3,
                     spacing: 2,
                     id: \.id,
@@ -48,6 +66,9 @@ struct ImportedAlbumView: View {
                     importedCell(asset, aspectRatio: aspectRatio)
                 }
             }
+        }
+        .task(id: coordinator.importedStore.assets.map(\.id)) {
+            await coordinator.importedStore.preloadGridThumbnails()
         }
         .fullScreenCover(item: $previewItem) { asset in
             ImportedPreviewView(
@@ -299,9 +320,7 @@ private struct ImportedGridCell: View {
                         Image(uiImage: displayImage)
                             .resizable()
                             .scaledToFill()
-                    } else if !didAttemptLoad {
-                        SkeletonBlock(cornerRadius: 0)
-                    } else {
+                    } else if didAttemptLoad {
                         VStack(spacing: 6) {
                             Image(systemName: asset.cameraMediaType?.isVideo == true
                                   ? "film"
