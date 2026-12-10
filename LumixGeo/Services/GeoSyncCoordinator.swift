@@ -1322,39 +1322,6 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
 
     func bleManager(
         _ manager: LumixBLEManager,
-        didReceiveShutterActionResult result: UInt8
-    ) {
-        eventLog.log(
-            "快门武装结果：0x\(String(format: "%02X", result))",
-            level: .debug,
-            category: "控制"
-        )
-    }
-
-    func bleManager(
-        _ manager: LumixBLEManager,
-        didReceiveSDCardRemovedNotification data: Data
-    ) {
-        eventLog.log(
-            "相机推送 SD 卡移除通知：\(data.lumixHexString)",
-            level: .warning,
-            category: "控制"
-        )
-    }
-
-    func bleManager(
-        _ manager: LumixBLEManager,
-        didReceiveCameraOperateNotification data: Data
-    ) {
-        eventLog.log(
-            "相机操作通知：\(data.lumixHexString)",
-            level: .debug,
-            category: "控制"
-        )
-    }
-
-    func bleManager(
-        _ manager: LumixBLEManager,
         didFailWithError error: Error
     ) {
         lastError = error.localizedDescription

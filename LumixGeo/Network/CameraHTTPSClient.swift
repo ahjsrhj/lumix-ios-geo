@@ -71,6 +71,12 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
     static let defaultBaseURLString = "https://192.168.54.1/"
     /// 分块下载阈值（16 MiB）。
     static let chunkedDownloadThreshold = 0x1000000
+    /// `media/image` 分块下载单块上限（4 MiB，减少往返并避免单块过长占满相机连接）。
+    private static let downloadChunkSize = 4 << 20
+    /// 多块下载的块间喘息间隔（300ms，参考 LUMIX Lab 块间 `500ms` 退避策略）。
+    private static let interChunkPauseNanoseconds: UInt64 = 300_000_000
+    /// 流式拷贝缓冲区大小（128 KiB，对齐 LUMIX Lab `LlcService.p` 的 `0x20000` 缓冲）。
+    private static let streamCopyBufferSize = 128 * 1024
 
     private(set) var baseURL: URL
     private(set) var pinnedFingerprint: Data?
@@ -294,10 +300,11 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
 
     func fetchBurstInfo(
         imageID: String,
+        parentMediaType: Int? = nil,
         startIndex: Int,
         limit: Int
     ) async throws -> [CameraGalleryItem] {
-        let response: CameraGalleryResponse = try await post(
+        let response: CameraBurstInfoResponse = try await post(
             path: "media/burst/info",
             body: CameraBurstInfoRequest(
                 imageID: imageID,
@@ -306,7 +313,10 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
             )
         )
         try validate(header: response.header)
-        return response.data?.dataList ?? []
+        return response.resolvedItems(
+            parentImageID: imageID,
+            parentMediaType: parentMediaType
+        )
     }
 
     func fetchThumbnail(
@@ -321,7 +331,12 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                 burstID: burstID
             )
         )
-        return try await postBinary(path: "media/gallery/thumbnail", body: body)
+        // 对齐 LUMIX Lab (`InterfaceC2329a.java:164`)：缩略图请求 Content-Type 为 application/json。
+        return try await postBinary(
+            path: "media/gallery/thumbnail",
+            body: body,
+            contentType: "application/json"
+        )
     }
 
     /// 发送 `wifioff` 等相机指令。
@@ -345,15 +360,19 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                 burstID: request.burstID
             )
         )
-        return try await postBinary(path: "media/image", body: body)
+        return try await postBinary(
+            path: "media/image",
+            body: body,
+            contentType: "application/octet-stream"
+        )
     }
 
-    /// 大文件 Range 分块下载到临时文件，返回实际写入字节数。
+    /// 流式 / Range 分块下载到临时文件，返回实际写入字节数（避免整包滞留内存）。
     ///
     /// - Parameters:
     ///   - request: 下载请求。
     ///   - destination: 临时文件路径（已存在则覆盖）。
-    ///   - expectedSize: 预期总字节数（未知时传 `nil`，将回退为单次完整下载）。
+    ///   - expectedSize: 预期总字节数（未知或压缩图时传 `nil`，直接流式单请求落盘且不带 `Range`）。
     ///   - onProgress: 进度回调（0...1）。
     func downloadImageToFile(
         _ request: CameraDownloadRequest,
@@ -369,20 +388,34 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                 burstID: request.burstID
             )
         )
-
-        guard let expectedSize,
-              expectedSize >= Self.chunkedDownloadThreshold else {
-            let data = try await postBinary(path: "media/image", body: body)
-            try data.write(to: destination, options: .atomic)
-            onProgress(1)
-            return data.count
-        }
-
-        let chunkSize = 1 << 20
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: destination.path) {
             try fileManager.removeItem(at: destination)
         }
+
+        // 对齐 LUMIX Lab (`InterfaceC2329a.java:193`)：`media/image` Content-Type 为 application/octet-stream。
+        guard let expectedSize,
+              expectedSize >= Self.chunkedDownloadThreshold else {
+            let (tempURL, _) = try await performDownloadRequest(
+                path: "media/image",
+                body: body,
+                requiresAuth: true,
+                contentType: "application/octet-stream",
+                accept: "binary/octet-stream"
+            )
+            do {
+                try fileManager.moveItem(at: tempURL, to: destination)
+            } catch {
+                try? fileManager.removeItem(at: tempURL)
+                throw error
+            }
+            let attributes = try? fileManager.attributesOfItem(atPath: destination.path)
+            let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+            onProgress(1)
+            return size
+        }
+
+        let chunkSize = Self.downloadChunkSize
         fileManager.createFile(atPath: destination.path, contents: nil)
         let handle = try FileHandle(forWritingTo: destination)
         defer {
@@ -393,25 +426,35 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         while written < expectedSize {
             try Task.checkCancellation()
             let end = min(written + chunkSize - 1, expectedSize - 1)
-            let chunk: Data
+            let tempURL: URL
             do {
-                chunk = try await postBinary(
+                (tempURL, _) = try await performDownloadRequest(
                     path: "media/image",
                     body: body,
-                    range: written...end
+                    requiresAuth: true,
+                    range: written...end,
+                    contentType: "application/octet-stream",
+                    accept: "binary/octet-stream"
                 )
             } catch CameraHTTPError.httpStatus(416) where written > 0 {
                 // 实际文件小于预期（例如复合格式拆出 JPEG），已读完时把 416 视为 EOF。
                 break
             }
-            guard !chunk.isEmpty else {
+            defer {
+                try? fileManager.removeItem(at: tempURL)
+            }
+
+            let chunkBytes = try Self.appendFile(from: tempURL, to: handle)
+            guard chunkBytes > 0 else {
                 break
             }
-            try handle.write(contentsOf: chunk)
-            written += chunk.count
+            written += chunkBytes
             onProgress(min(1, Double(written) / Double(expectedSize)))
-            if chunk.count < chunkSize {
+            if chunkBytes < chunkSize {
                 break
+            }
+            if written < expectedSize {
+                try await Task.sleep(nanoseconds: Self.interChunkPauseNanoseconds)
             }
         }
         onProgress(1)
@@ -473,24 +516,27 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
     private func postBinary(
         path: String,
         body: Data,
-        range: ClosedRange<Int>? = nil
+        range: ClosedRange<Int>? = nil,
+        contentType: String = "application/octet-stream"
     ) async throws -> Data {
         try await performRequest(
             path: path,
             body: body,
             requiresAuth: true,
             range: range,
-            acceptsBinary: true
+            contentType: contentType,
+            accept: "binary/octet-stream"
         )
     }
 
-    private func performRequest(
+    private func buildURLRequest(
         path: String,
         body: Data,
         requiresAuth: Bool,
-        range: ClosedRange<Int>? = nil,
-        acceptsBinary: Bool = false
-    ) async throws -> Data {
+        range: ClosedRange<Int>?,
+        contentType: String,
+        accept: String
+    ) throws -> URLRequest {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
             throw CameraHTTPError.invalidBaseURL
         }
@@ -502,17 +548,8 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(
-            acceptsBinary ? "binary/octet-stream" : "application/json",
-            forHTTPHeaderField: "Accept"
-        )
-        if acceptsBinary {
-            request.setValue(
-                "application/octet-stream",
-                forHTTPHeaderField: "Content-Type"
-            )
-        }
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
         if let range {
             request.setValue(
                 "bytes=\(range.lowerBound)-\(range.upperBound)",
@@ -528,6 +565,25 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                 forHTTPHeaderField: "Authorization"
             )
         }
+        return request
+    }
+
+    private func performRequest(
+        path: String,
+        body: Data,
+        requiresAuth: Bool,
+        range: ClosedRange<Int>? = nil,
+        contentType: String = "application/json",
+        accept: String = "application/json"
+    ) async throws -> Data {
+        let request = try buildURLRequest(
+            path: path,
+            body: body,
+            requiresAuth: requiresAuth,
+            range: range,
+            contentType: contentType,
+            accept: accept
+        )
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -545,7 +601,8 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
                     body: body,
                     requiresAuth: requiresAuth,
                     range: range,
-                    acceptsBinary: acceptsBinary
+                    contentType: contentType,
+                    accept: accept
                 )
             }
 
@@ -569,6 +626,94 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         } catch {
             throw CameraHTTPError.transport(error)
         }
+    }
+
+    private func performDownloadRequest(
+        path: String,
+        body: Data,
+        requiresAuth: Bool,
+        range: ClosedRange<Int>? = nil,
+        contentType: String = "application/octet-stream",
+        accept: String = "binary/octet-stream"
+    ) async throws -> (URL, HTTPURLResponse) {
+        let request = try buildURLRequest(
+            path: path,
+            body: body,
+            requiresAuth: requiresAuth,
+            range: range,
+            contentType: contentType,
+            accept: accept
+        )
+
+        do {
+            let (tempURL, response) = try await session.download(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                try? FileManager.default.removeItem(at: tempURL)
+                throw CameraHTTPError.malformedResponse
+            }
+
+            if http.statusCode == 401,
+               requiresAuth,
+               !didRetryWithUnquotedAuthorization {
+                try? FileManager.default.removeItem(at: tempURL)
+                didRetryWithUnquotedAuthorization = true
+                return try await performDownloadRequest(
+                    path: path,
+                    body: body,
+                    requiresAuth: requiresAuth,
+                    range: range,
+                    contentType: contentType,
+                    accept: accept
+                )
+            }
+
+            if requiresAuth, http.statusCode == 401 {
+                authToken = nil
+            }
+
+            guard (200...299).contains(http.statusCode) else {
+                let previewData = Self.readPrefix(from: tempURL, maxBytes: 512)
+                try? FileManager.default.removeItem(at: tempURL)
+                eventLogHandler?(
+                    "相机返回 HTTP \(http.statusCode)（\(path)）：\(Self.summarize(previewData))",
+                    "Wi-Fi"
+                )
+                throw CameraHTTPError.httpStatus(http.statusCode)
+            }
+            return (tempURL, http)
+        } catch let error as CameraHTTPError {
+            throw error
+        } catch {
+            throw CameraHTTPError.transport(error)
+        }
+    }
+
+    private static func readPrefix(from url: URL, maxBytes: Int) -> Data {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return Data()
+        }
+        defer {
+            try? handle.close()
+        }
+        return (try? handle.read(upToCount: maxBytes)) ?? Data()
+    }
+
+    private static func appendFile(from sourceURL: URL, to destinationHandle: FileHandle) throws -> Int {
+        let readHandle = try FileHandle(forReadingFrom: sourceURL)
+        defer {
+            try? readHandle.close()
+        }
+        var copied = 0
+        while true {
+            try Task.checkCancellation()
+            let chunk = try readHandle.read(upToCount: streamCopyBufferSize) ?? Data()
+            if chunk.isEmpty {
+                break
+            }
+            try destinationHandle.write(contentsOf: chunk)
+            copied += chunk.count
+        }
+        return copied
     }
 
     private func validate(header: CameraResponseHeader?) throws {

@@ -62,19 +62,24 @@ final class CameraWiFiManager: ObservableObject {
     /// `ACTION_MODE = 0x00`：退出动作模式并收回相机 AP，用于清理残留会话。
     private let actionModeRelease: UInt8 = 0x00
     private let apStateEnabled: UInt8 = 0x01
-    /// `ACTION_MODE_RESULT = 0x01`：相机已接受动作模式并开始拉起 Wi-Fi。
+    /// `ACTION_MODE_RESULT = 0x00`：相机已接受动作模式并开始拉起 Wi-Fi。
+    /// `ACTION_MODE_RESULT = 0x01`：相机拒绝动作模式（LUMIX Lab `z5/C3955p2.java` 弹
+    /// `ACTION_MODE_RESULT_FAILED_DIALOG_FRAGMENT` 并中止连接）。
     ///
-    /// LUMIX Lab 3.1.0 只在收到该值后才推进到「连热点 + `/auth`」
-    /// （`z5/C3955p2.java`：`actionModeResult == 1` 才 `O()`）。
-    /// 相机尚未进入动作模式时 `/auth` 会被以 `err_critical` 拒绝。
-    private let actionModeAccepted: UInt8 = 0x01
+    /// 注意：`AP_STATE = 0x01` 才是推进到「连热点 + `/auth`」的触发信号
+    /// （`CameraWifiConnectFragment.java:539-579`）；`ACTION_MODE_RESULT = 0x00` 仅表示无错。
+    private let actionModeSucceeded: UInt8 = 0x00
+    private let actionModeFailed: UInt8 = 0x01
     private let apStateWaitTimeout: TimeInterval = 8
     private let gatewayProbeTimeout: TimeInterval = 6
     private let gatewayProbeAttempts = 6
+    /// LUMIX Lab `z5/C4024w2.java:99`：首次 `/auth` 返回业务失败（无 `AuthToken`）时等待 5 秒后重试一次。
+    private let authRetryDelayNanoseconds: UInt64 = 5_000_000_000
 
     private var apStateWaitTask: Task<Void, Never>?
     private var didObserveAPEnabled = false
-    private var didObserveActionModeAccepted = false
+    private var didObserveActionModeSucceeded = false
+    private var didObserveActionModeFailed = false
     private var linkCheckTask: Task<Void, Never>?
     /// 系统网络可达性监听：对应 LUMIX Lab 的 `ConnectivityManager.NetworkCallback`。
     ///
@@ -143,11 +148,16 @@ final class CameraWiFiManager: ObservableObject {
 
         lastError = nil
         requiresManualJoin = false
+        apStateWaitTask?.cancel()
+        apStateWaitTask = nil
         linkCheckTask?.cancel()
         linkCheckTask = nil
         stopNetworkMonitoring()
         // 重新建链前必须清掉上一轮的鉴权令牌与在飞请求，否则会带着失效 token 直接失败。
         httpClient.reset()
+        if let ssid = credentials?.ssid {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+        }
         gatewayHost = nil
         sessionManager.beginInAppWiFiWorkflow(reason: "用户点击连接相机相册")
         state = .readingCredentials
@@ -190,7 +200,8 @@ final class CameraWiFiManager: ObservableObject {
         }
         requiresManualJoin = false
         state = .probingGateway
-        Task { [weak self] in
+        apStateWaitTask?.cancel()
+        apStateWaitTask = Task { [weak self] in
             guard let self else {
                 return
             }
@@ -200,6 +211,7 @@ final class CameraWiFiManager: ObservableObject {
 
     /// 断开相册 Wi-Fi 并恢复定位同步。
     func disconnect() {
+        let previousState = state
         apStateWaitTask?.cancel()
         apStateWaitTask = nil
         linkCheckTask?.cancel()
@@ -211,7 +223,7 @@ final class CameraWiFiManager: ObservableObject {
             guard let self else {
                 return
             }
-            if self.state == .ready {
+            if previousState == .ready {
                 do {
                     try await self.httpClient.sendCommand("wifioff")
                     self.eventLog.log("已通知相机关闭 Wi-Fi（wifioff）。", category: "Wi-Fi")
@@ -222,6 +234,8 @@ final class CameraWiFiManager: ObservableObject {
                         category: "Wi-Fi"
                     )
                 }
+            } else if Self.shouldReleaseAPOnDisconnect(from: previousState) {
+                self.releaseCameraAP(reason: "用户取消连接相机 Wi-Fi")
             }
             self.httpClient.reset()
             if let ssid {
@@ -379,6 +393,9 @@ final class CameraWiFiManager: ObservableObject {
             category: "Wi-Fi"
         )
         httpClient.reset()
+        if let ssid = credentials?.ssid {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+        }
         gatewayHost = nil
         requiresManualJoin = false
         state = .linkLost
@@ -389,7 +406,8 @@ final class CameraWiFiManager: ObservableObject {
     private func requestCameraAP() {
         state = .requestingAP
         didObserveAPEnabled = false
-        didObserveActionModeAccepted = false
+        didObserveActionModeSucceeded = false
+        didObserveActionModeFailed = false
         let actionModeProperties = sessionManager.bleManager.describeProperties(
             for: LumixBLEUUIDs.actionMode
         ) ?? "未知"
@@ -404,13 +422,11 @@ final class CameraWiFiManager: ObservableObject {
                 return
             }
             if case .failure(let error) = result {
-                self.sessionManager.endInAppWiFiWorkflow(reason: "写 ACTION_MODE 失败")
                 self.fail("请求相机开启 Wi-Fi 失败：\(error.localizedDescription)")
             }
         }
 
         guard dispatched else {
-            sessionManager.endInAppWiFiWorkflow(reason: "写 ACTION_MODE 失败")
             fail("相机未提供 ACTION_MODE 特征。")
             return
         }
@@ -423,7 +439,9 @@ final class CameraWiFiManager: ObservableObject {
             let startedAt = Date()
             let deadline = Date().addingTimeInterval(self.apStateWaitTimeout)
             while !Task.isCancelled, Date() < deadline {
-                if self.didObserveAPEnabled || self.sessionManager.apState == self.apStateEnabled {
+                if self.didObserveActionModeFailed ||
+                    self.didObserveAPEnabled ||
+                    self.sessionManager.apState == self.apStateEnabled {
                     break
                 }
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -431,18 +449,19 @@ final class CameraWiFiManager: ObservableObject {
             guard !Task.isCancelled else {
                 return
             }
-            // 对齐 LUMIX Lab `z5/C3955p2.java`：只有相机回 `ACTION_MODE_RESULT = 1`
-            // 才说明它已接受动作模式并开始拉起 AP，此时连热点 + `/auth` 才不会被拒。
-            if !self.didObserveActionModeAccepted {
+            if self.didObserveActionModeFailed {
+                self.fail("相机拒绝进入 Wi-Fi 动作模式（ACTION_MODE_RESULT=0x01）。")
+                return
+            }
+            if !self.didObserveActionModeSucceeded {
                 self.eventLog.log(
-                    "未收到 ACTION_MODE_RESULT=0x01，继续连接（相机可能未推送该通知）。",
+                    "未收到 ACTION_MODE_RESULT=0x00，继续连接（相机可能未推送该通知）。",
                     level: .warning,
                     category: "Wi-Fi"
                 )
             }
             guard self.didObserveAPEnabled ||
                     self.sessionManager.apState == self.apStateEnabled else {
-                self.sessionManager.endInAppWiFiWorkflow(reason: "等待 AP_STATE 超时")
                 self.fail(
                     "相机未在 \(Int(self.apStateWaitTimeout)) 秒内开启 Wi-Fi（当前 AP_STATE=\(self.sessionManager.apState.map { String(format: "0x%02X", $0) } ?? "未收到")）。"
                 )
@@ -494,9 +513,15 @@ final class CameraWiFiManager: ObservableObject {
         credentials: LumixWiFiCredentials
     ) async {
         guard let host = await detectGatewayHost() else {
+            guard !Task.isCancelled else {
+                return
+            }
             fail(
                 "未探测到相机地址（已尝试 \(gatewayProbeAttempts) 轮 × 候选 192.168.54.1 与 en0 网关），请确认已连接相机 Wi-Fi。"
             )
+            return
+        }
+        guard !Task.isCancelled else {
             return
         }
         gatewayHost = host
@@ -517,20 +542,21 @@ final class CameraWiFiManager: ObservableObject {
         )
 
         state = .authenticating
+        // 相机要求 32 位无连字符 UUID。LUMIX Lab 3.1.0 `C1559v.C0()` 使用
+        // `UUID.randomUUID().toString().replaceAll("-", "")`（小写十六进制）。
+        let authUUID = sessionManager.clientUUID.uuidString
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
         do {
-            _ = try await httpClient.authenticate(
-                appInfo: LumixBLEConstants.appInfoText,
-                // 相机要求 32 位无连字符 UUID。LUMIX Lab 3.1.0 `C1559v.C0()` 明确做了
-                // `UUID.randomUUID().toString().replaceAll("-", "")`，而 `UUID.uuidString`
-                // 是带连字符的 36 位格式，相机会以 `err_critical`（異常終了）拒绝鉴权。
-                uuid: sessionManager.clientUUID.uuidString.replacingOccurrences(
-                    of: "-",
-                    with: ""
-                ),
+            try await authenticateWithLabRetry(
+                uuid: authUUID,
                 // 必须与 BLE 握手写入 `FRIENDLY_NAME` 特征的值完全一致：
                 // 相机先在 BLE 侧登记身份，`/auth` 再回传同值做一致性校验。
                 friendlyName: LumixBLEConstants.clientFriendlyName
             )
+            guard !Task.isCancelled else {
+                return
+            }
             lastError = nil
             requiresManualJoin = false
             linkCheckTask?.cancel()
@@ -543,7 +569,72 @@ final class CameraWiFiManager: ObservableObject {
                 category: "Wi-Fi"
             )
         } catch {
-            fail("相机鉴权失败：\(error.localizedDescription)")
+            if Task.isCancelled || CameraHTTPSClient.isCancellation(error) {
+                return
+            }
+            if Self.isTransportRoutingFailure(error) {
+                fail("相机鉴权失败：\(error.localizedDescription)（若已开启 VPN 或全局代理，请先关闭后重试）")
+            } else {
+                fail("相机鉴权失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func isTransportRoutingFailure(_ error: Error) -> Bool {
+        if case CameraHTTPError.transport = error {
+            return true
+        }
+        return false
+    }
+
+    /// 首次 `/auth` 被相机拒绝（例如刚拉起热点、相机内部会话尚未就绪或旧会话正在释放）时，
+    /// 对齐 LUMIX Lab `z5/C4024w2.java:92-138` 等待 5 秒后重试一次。
+    private func authenticateWithLabRetry(
+        uuid: String,
+        friendlyName: String
+    ) async throws {
+        do {
+            _ = try await httpClient.authenticate(
+                appInfo: LumixBLEConstants.appInfoText,
+                uuid: uuid,
+                friendlyName: friendlyName
+            )
+        } catch {
+            guard !Task.isCancelled,
+                  !CameraHTTPSClient.isCancellation(error),
+                  Self.shouldRetryAuthentication(after: error) else {
+                throw error
+            }
+            eventLog.log(
+                "首次鉴权被相机拒绝（\(error.localizedDescription)），5 秒后按 LUMIX Lab 策略重试一次。",
+                level: .warning,
+                category: "Wi-Fi"
+            )
+            try await Task.sleep(nanoseconds: authRetryDelayNanoseconds)
+            try Task.checkCancellation()
+            _ = try await httpClient.authenticate(
+                appInfo: LumixBLEConstants.appInfoText,
+                uuid: uuid,
+                friendlyName: friendlyName
+            )
+        }
+    }
+
+    private static func shouldRetryAuthentication(after error: Error) -> Bool {
+        switch error {
+        case CameraHTTPError.cameraRejected, CameraHTTPError.malformedResponse:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func shouldReleaseAPOnDisconnect(from state: CameraWiFiState) -> Bool {
+        switch state {
+        case .requestingAP, .joiningHotspot, .manualJoinRequired, .probingGateway, .authenticating:
+            return true
+        default:
+            return false
         }
     }
 
@@ -644,17 +735,29 @@ final class CameraWiFiManager: ObservableObject {
     }
 
     private func fail(_ message: String) {
+        apStateWaitTask?.cancel()
+        apStateWaitTask = nil
         stopNetworkMonitoring()
         linkCheckTask?.cancel()
         linkCheckTask = nil
+        httpClient.reset()
+        if let ssid = credentials?.ssid {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+        }
+        gatewayHost = nil
+        requiresManualJoin = false
         lastError = message
         state = .failed(message)
         eventLog.log(message, level: .error, category: "Wi-Fi")
+        // 必须结束 App 内 Wi-Fi 工作流锁：否则后续 `AP_STATE=0x05` 等状态通知会被一直抑制。
+        sessionManager.endInAppWiFiWorkflow(reason: message)
         // 相机侧仍留着 App 内 Wi-Fi 会话时，后续每次 `/auth` 都会被 `err_critical` 拒绝。
         // 鉴权本身没成功时发不了 `wifioff`（需要 token），因此改为复位相机 AP：
         // 写 `ACTION_MODE = 0x00` 让相机退出动作模式并收回热点，
         // 与 LUMIX Lab `CameraWifiConnectFragment.G()` 失败时清 authToken + 断开 Wi-Fi 等价。
-        releaseCameraAP(reason: message)
+        if sessionManager.isReady {
+            releaseCameraAP(reason: message)
+        }
     }
 
     /// 复位相机 Wi-Fi AP，清理相机侧残留的会话状态。
@@ -697,8 +800,13 @@ extension CameraWiFiManager: LumixBLEEventObserver {
         _ manager: LumixBLEManager,
         didReceiveActionModeResult result: UInt8
     ) {
-        if result == actionModeAccepted {
-            didObserveActionModeAccepted = true
+        if result == actionModeSucceeded {
+            didObserveActionModeSucceeded = true
+        } else if result == actionModeFailed {
+            didObserveActionModeFailed = true
+            if Self.shouldReleaseAPOnDisconnect(from: state) {
+                fail("相机拒绝进入 Wi-Fi 动作模式（ACTION_MODE_RESULT=0x01）。")
+            }
         }
     }
 

@@ -192,6 +192,8 @@ Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBu
 | 2026-12-09 | 超时 / 5xx 视为断链 | 超时与 5xx 只算 busy，链路与鉴权均正常 | 真机日志 22:39：缩略图超时触发误判，整段相册会话被清空 |
 | 2026-12-09 | 鉴权 UUID 直接传 `UUID.uuidString` | 必须为 32 位无连字符格式 | `C1559v.C0()`（见 2.3）；带连字符会被相机以 `err_critical` 拒绝 |
 | 2026-12-09 | `FriendlyName` 用 `UIDevice.current.name` | 改用 `UIDevice.current.model`（对齐 `Build.MODEL`） | `util/M.java:82`；设备名可能含 emoji 等特殊字符 |
+| 2026-12-10 | `ACTION_MODE_RESULT == 1` 为成功放行门禁 | **`0x01` 为失败弹窗，`0x00` 为无错；实际由 `AP_STATE == 0x01` 触发入网** | `CameraWifiConnectFragment.java:320,539-579`、`z5/C3955p2.java:20-33` |
+| 2026-12-10 | `/auth` 首次被拒即直接失败 | **首次无 `AuthToken` 时等待 5 秒重试一次** | `z5/C4024w2.java:92-138` → `z5/C4014v2.java` |
 
 ---
 
@@ -273,3 +275,96 @@ beta.10 真机日志确认 `AppInfo` / `Uuid`（32 位）/ `FriendlyName=iPhone`
 
 **结论修正**：第 6 节把「身份字段不一致」列为根因是**误判**，
 该改动本身与 Lab 一致（应保留），但不是 `err_critical` 的原因。
+
+---
+
+## 8. `ACTION_MODE_RESULT` 语义反转、`/auth` 5 秒重试与 23:52 日志版本核查（2026-12-10）
+
+### 8.1 推翻第 6 节第 3 条对 `ACTION_MODE_RESULT` 的误读
+
+**原结论错误点**：第 6 节第 3 条将 `z5/C3955p2.java` 中 `actionModeResult == 1` 触发 `O()` 误读为「收到 `1` 才继续连热点 + `/auth`」。
+
+**【静态】实际代码语义**：
+
+- `CameraWifiConnectFragment.java:309-322`：`O()` 弹出的是 **`ACTION_MODE_RESULT_FAILED_DIALOG_FRAGMENT`**（失败对话框），`f17569b0 = true` 是「动作模式失败」标志；
+- `z5/C3955p2.java:20-33`：`actionModeResult != 1` 直接 `return`（不报错）；只有 `== 1` 才置 `f17569b0 = true` 并调 `O()` 中止；
+- `CameraWifiConnectFragment.java:539-579`：真正驱动入网与 `/auth` 的是 `f31594p`（`AP_STATE == 1`），仅在 `!f17569b0`（未收到失败结果）且 `isWifiInfoReadComplete`（`f31588j`）为真时调用 `I()`；
+- `decompiled-legacy/H5/d.java:76-117`：与【实测】beta.7 两次成功日志一致——成功时相机推送 `ACTION_MODE_RESULT = 0x00`（`相机动作模式结果：00`），`0x01` 才是失败。
+
+### 8.2 Lab 在 `/auth` 首次无 `AuthToken` 时会等 5 秒重试一次
+
+**【静态】** `z5/C4024w2.java:92-138` → `z5/C4014v2.java`：
+
+- `RunnableC4034x2` 联网后立即发起第一次 `POST /auth`；
+- 若相机返回 HTTP 200 但响应未含有效 `Data.AuthToken`（例如 `ResponseCode=400, Messages=err_critical`），`C4024w2.c()` 不写入 `f31901q.data`，`onComplete()` 走 `Thread.sleep(5000L)` 后**再发一次 `POST /auth`**（由 `C4014v2` 接管），并非首次拒绝即宣告失败。
+- 我方此前首次收到 `err_critical` 即直接走 `fail()`。
+
+### 8.3 `Uuid` 大小写与 `ACTION_MODE` 特征属性实测补充
+
+- **【静态】** `C1559v.C0()`：`UUID.randomUUID().toString().replaceAll("-", "")` 输出**小写** 32 位十六进制字符串；Swift `UUID.uuidString` 为大写，鉴权请求已同步 `.lowercased()`。
+- **【实测】** DC-S9（FW 2.01）诊断日志 `23:52:46.242` 实测 `ACTION_MODE` 的 CoreBluetooth 特征属性仅为 `W`（仅 `.write`，无 `.writeWithoutResponse`），因此 iOS 侧对 `ACTION_MODE` 只能以 `.withResponse` 写入。第 7 节推断「Android 用 NO_RESPONSE 才能收到 `ACTION_MODE_RESULT`」在 iOS CoreBluetooth 上无法绕过 `.write` 属性限制，需通过后续真机日志继续验证 `beta.11/12` 及本次修复后的 `ACTION_MODE_RESULT` 行为。
+
+### 8.4 `beta.11` 新连接实测复核与 `fail()` 清理遗漏
+
+- **【实测】** 用户补发的 `beta.11 (14)` 完整日志（`2026-12-10 00:47:14–00:47:32`，本地时间）显示：
+  相机**全新建立 BLE 连接**并完成握手后，`ACTION_MODE` 特征属性仅声明 `W`（仅 `.write`），写入 `0x01` 后 `2296ms` 收到 `AP_STATE：01`，仍未收到 `ACTION_MODE_RESULT`；加入热点并探测到 `192.168.54.1` 后，首次 `POST /auth`（`AppInfo=LUMIX LUT Creators APP 3.1.0`、`Uuid` 32 位大写、`FriendlyName=iPhone`）仍被拒为 `ResponseCode=400 err_critical`，随后已正常执行 `ACTION_MODE=0x00` 复位。
+  - 这证实问题**并不限于**「前次会话未关干净」：即使全新连接，首次 `/auth` 在我方未做 5 秒重试与小写 `Uuid` 时仍会触发 `err_critical`。
+- **【静态】** 此外 `fail()` 此前未调用 `sessionManager.endInAppWiFiWorkflow` 也未移除 `NEHotspotConfiguration`，导致失败后工作流锁一直处于进行中并滞留热点配置（例如前一份 `23:52` 历史日志在失败 39 秒后收到 `AP_STATE：05` 仍被抑制自动让出）。
+
+### 8.5 本次修复
+
+- `CameraWiFiManager` 修正 `ACTION_MODE_RESULT` 语义：`0x00` 为成功，`0x01` 为失败并立即中止；
+- `authenticateWithLabRetry` 对齐 `C4024w2.java`，首次业务拒绝后等待 5 秒重试一次 `/auth`；
+- `/auth` 的 `Uuid` 改为小写 32 位以对齐 `C1559v.C0()`；
+- `fail()` 与 `handleCameraLinkLost()` 补齐 `endInAppWiFiWorkflow` 与 `NEHotspotConfigurationManager.removeConfiguration`，`disconnect()` 在建链半途取消时同步复位相机 AP，同时将 `resumeAfterManualJoin` 纳入可取消的任务句柄；
+- `LumixBLEManager` 特征探测摘要补充 `ACTION_MODE_RESULT`，便于下次直接确认其真实属性。
+
+---
+
+## 9. 相册浏览、连拍与原图下载链路完整对齐核查（2026-12-10）
+
+基于对 LUMIX Lab 3.1.0 相册、连拍、原图下载及断链路径的反编译（含对 jadx 跳过方法 `i6/g.call`、`LlcService.f/p`、`BurstActivity.s` 的 `baksmali` 字节码核查），梳理关键协议与调度结论：
+
+### 9.1 缩略图串行队列与翻页/下载互斥（重要）
+
+- **【静态】** `CameraGalleryActivity.java:2353-2373`、`BurstActivity.java:159-175`：
+  - 主相册与连拍页的缩略图均通过 `LinkedHashMap` + `Handler`（`what = 25`）**严格单路串行（每次仅 1 个 `media/gallery/thumbnail` 请求）**；单张回调 `x0()` / `d0()` 结束后才从队列摘除并派发下一张。
+  - 在列表翻页加载（`f16746f1` / `f16706Q0`）或文件传输期间（`f16751k1` / `f16712W0`），`x0()` / `d0()` 直接 `return` **暂停后续缩略图请求**，待加载/下载完成后通过 `M0()` 恢复派发。
+  - **【推断】** 相机嵌入式 HTTPS 服务对并发连接非常敏感，此前真机缩略图偶发超时与我方当前 4 路并发且不与翻页/下载互斥有关。
+
+### 9.2 列表建链阶段重试策略与分页参数
+
+- **【静态】** `CameraGalleryActivity.java:486-495, 2077, 2157, 2180`（`what = 28, 29`）：
+  - `POST media/gallery/current-sd`（`C0`）与 `POST media/gallery/count`（`L0`）在遇到瞬时失败时均**最多重试 5 次、每次间隔 `1000ms`**；
+  - `count` 分页默认 `pageSize = 50`（`L5/h.java:67-80`），从末尾倒序算起 `StartIndex = count - limit`。
+- **【静态】** `BurstActivity.s()`（`baksmali` 核查）与 `BurstActivity.java:121-155`、`J5/f.java`：
+  - 连拍展开以 `pageSize = 50` 从 `StartIndex = 0` 分页请求 `media/burst/info`（由 `BurstCount` 算 `pageCount`，滚动触底继续按页拉取）；
+  - `BurstInfoResponseBean.DataBean.DataChild` 包含 `BurstId`、`Date`、`DateWithMs`、`Orientation`、`OriginalFileName`、`RawSize`、`Size`，其中 `Type` 定义在 `DataBean` 层（`BurstInfoResponseBean.java:33-69`）。
+
+### 9.3 `RawSize`、`ImageSize` 与 `media/image` 分块下载协议
+
+- **【静态】** `GalleryInfoResponseBean` 与 `ImageRequestBean.java:118-141`：
+  - 复合格式（`RAW+JPEG`、`RAW+HEIF`）条目在列表/连拍元数据中同时携带 `Size`（JPEG/HEIF 体积）和 `RawSize`（RAW 体积）；
+  - `ImageRequestBean.getUnNullSize()` 按目标下载类型动态取值：`type == 1`（RAW）取 `rawSize`，其余类型取 `size`。
+- **【静态】** `i6/g` 与 `LlcService.f/p`（`baksmali` 核查 `LlcService.smali:1881-2250, 2433-3350`）以及 `h6/InterfaceC2329a.java:193-196`：
+  - `POST media/image` 声明 `Content-Type: application/octet-stream`、`Accept: binary/octet-stream`（与 `media/gallery/thumbnail` 的 `Content-Type: application/json` 不同），请求体实为 JSON 字符串，包含 `ImageId`、`Type`、`ImageSize`，连拍文件附加 `BurstId`；
+  - **压缩小图分支**：仅当 `Type == 2`（JPEG）且开启压缩开关时传 `ImageSize = 2`，且 **不带 `Range` 请求头** 直接整包下载；其余传 `ImageSize = 1`；
+  - **分块条件与块大小**：Wi-Fi 模式下单块上限为 `0xffffff` 字节（16 MiB - 1，`bytes=<start>-<end>`），仅当目标预期大小 `>= 16 MiB`（`0x1000000`）或属于部分视频分辨率/大视频判断分支时启用 `Range` 分块；每块完成后**流式以 128 KiB 缓冲**写入本地文件（`OutputStream` `"wa"` 追加模式），多块之间固定 `Thread.sleep(500)` 毫秒退避让相机喘息。
+  - **EXIF 方向兜底**：普通（非超过 16 MiB 分块、手选传输 `i15 == 2`）照片下载完成后，若 EXIF 缺方向标签而列表元数据 `Orientation ∈ 2..8`，会补写方向元数据。
+
+### 9.4 `media/transfer/notify`、传输间隔与断链退出（反例核实）
+
+- **【静态】** `LlcService.java:45-60, 560-640`、`z5/E0.java:25,38`、`z5/J0.java:25,38`：
+  - **反例**：`POST media/transfer/notify`（`{"Value":"ok"|"ng"|"skip"|"cancel", "ImageId":...}`）**仅在 `i12 == 2`（相机主动自动传输 `z5/J0`）时发送**；手动相册多选下载（`z5/H0` → `z5/E0`）传入 `i12 == 0`，**不发送** `media/transfer/notify`，也不会在文件之间追加 1000ms/6000ms 的 `i12 == 2` 等待（仅在两次任务间隔不满 `1000ms` 时于 `i6/g` 开头等待 `1000ms`）。
+- **【静态】** `z5/D.java:202-204, 373-390, 469-485`、`Z5/c.java`：
+  - 正常断链时若 BLE 未连接或当前 Wi-Fi 已连接但无 BLE 护航，发送 `POST remote/camcmd`（`{"Command":"wifioff"}`）；若 BLE 在线，`D.java:480` 走相机状态切换 `n0((byte) 3)`。
+  - 此外 `z5/C4024w2.java:38-49` 在联网 `/auth` 前会检测系统是否激活 VPN 传输（`NetworkCapabilities.TRANSPORT_VPN`）并弹窗提醒用户，否则 192.168.54.1 局域网请求易被 VPN 劫持。
+
+### 9.5 `media/gallery/info` 与 `media/burst/info` 响应字段核对
+
+- **【静态】** `GalleryInfoResponseBean.java:19-103`：
+  - `DataList` 中文件名为 `OriginalFileName`，体积为 `Size` 与 `RawSize`；**不存在** `FileName`、`FileSize`、`BurstId`、`ThumbnailCategory` 字段。
+  - 另含 `Orientation`、`DateWithMs`、`Resolution`、`BitRate`、`HiresoMode`、`Synthesis`、`Time` 等元数据字段。
+- **【静态】** `BurstInfoResponseBean.java:22-70`、`com/panasonic/jp/lumixlab/util/E.java:73-100`：
+  - 连拍帧数组位于 `Data.DataList`，其中每个元素包含 `BurstId`、`OriginalFileName`、`Size`、`RawSize`、`Date`、`DateWithMs`、`Orientation`，而 `Type` 位于上层 `Data.Type`；
+  - 连拍元素自身**不声明** `ImageId` 字段，由客户端从父级连拍条目继承 `imageId` 与 `type`（`E.java:81-82`），并以 `BurstId` 唯一区分各帧。

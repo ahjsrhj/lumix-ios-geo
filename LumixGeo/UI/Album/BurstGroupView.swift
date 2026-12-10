@@ -70,10 +70,10 @@ struct BurstGroupView: View {
                             .padding(.vertical, 24)
                         } else {
                             LazyVGrid(columns: columns, spacing: 2) {
-                                ForEach(frames) { frame in
+                                ForEach(frames, id: \.selectionKey) { frame in
                                     AlbumGridCell(
                                         item: frame,
-                                        isSelected: selection.contains(frame.imageID),
+                                        isSelected: selection.contains(frame.selectionKey),
                                         isSelecting: true,
                                         // 连拍组内的帧必须携带 BurstId，否则相机会卡到超时。
                                         isBurstFrame: true
@@ -92,8 +92,8 @@ struct BurstGroupView: View {
                                             toggleSelection(frame)
                                         } label: {
                                             Label(
-                                                selection.contains(frame.imageID) ? "取消选中" : "选中此帧",
-                                                systemImage: selection.contains(frame.imageID)
+                                                selection.contains(frame.selectionKey) ? "取消选中" : "选中此帧",
+                                                systemImage: selection.contains(frame.selectionKey)
                                                     ? "xmark.circle"
                                                     : "checkmark.circle"
                                             )
@@ -128,7 +128,7 @@ struct BurstGroupView: View {
                             if selection.count == frames.count {
                                 selection.removeAll()
                             } else {
-                                selection = frames.map(\.imageID)
+                                selection = frames.map(\.selectionKey)
                             }
                         }
                     } label: {
@@ -252,19 +252,19 @@ struct BurstGroupView: View {
     }
 
     private func toggleSelection(_ frame: CameraGalleryItem) {
-        if let index = selection.firstIndex(of: frame.imageID) {
+        if let index = selection.firstIndex(of: frame.selectionKey) {
             selection.remove(at: index)
         } else {
-            selection.append(frame.imageID)
+            selection.append(frame.selectionKey)
         }
     }
 
     private func orderedSelectedFrames() -> [CameraGalleryItem] {
-        let byID = Dictionary(
-            frames.map { ($0.imageID, $0) },
+        let byKey = Dictionary(
+            frames.map { ($0.selectionKey, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        return selection.compactMap { byID[$0] }
+        return selection.compactMap { byKey[$0] }
     }
 
     private func load() async {
@@ -274,8 +274,8 @@ struct BurstGroupView: View {
             for: item,
             startIndex: 0,
             limit: max(item.burstCount ?? 50, 50),
-            // 连拍组列表自身可能已包含同 ImageId 的条目，避免展开后出现重复 ID。
-            existingIDs: []
+            // 连拍组展开帧可能复用父条目 `ImageId`，按 `selectionKey`（含 `BurstId`）去重。
+            existingKeys: []
         )
         frames = loaded
         loadFailed = loaded.isEmpty && coordinator.albumService.lastError != nil

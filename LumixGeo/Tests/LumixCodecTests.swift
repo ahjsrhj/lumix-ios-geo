@@ -708,6 +708,104 @@ final class LumixCodecTests: XCTestCase {
         XCTAssertEqual(video.shareRequests(preferDisplayableMedia: true).map(\.type), [.mp4])
         XCTAssertNil(video.previewDownloadRequest)
     }
+
+    func testGalleryInfoDecodesOriginalFileNameSizeAndRawSize() throws {
+        let json = """
+        {
+          "Header": { "ResponseCode": 200, "Messages": "" },
+          "Data": {
+            "StartIndex": 0,
+            "Limit": 20,
+            "DataList": [
+              {
+                "ImageId": "IMG_9001",
+                "OriginalFileName": "P1009001.JPG",
+                "Type": 3,
+                "Size": 8450000,
+                "RawSize": 34200000,
+                "Orientation": 6,
+                "Rating": 4,
+                "Date": "20261210101500"
+              }
+            ]
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(CameraGalleryResponse.self, from: Data(json.utf8))
+        let item = try XCTUnwrap(decoded.data?.dataList?.first)
+        XCTAssertEqual(item.fileName, "P1009001.JPG")
+        XCTAssertEqual(item.fileSize, 8_450_000)
+        XCTAssertEqual(item.rawSize, 34_200_000)
+        XCTAssertEqual(item.orientation, 6)
+        XCTAssertEqual(item.selectionKey, "IMG_9001")
+
+        let originalRequests = item.downloadRequests(preferredJPEGSize: .original)
+        XCTAssertEqual(item.expectedDownloadSize(for: originalRequests[0]), 34_200_000)
+        XCTAssertEqual(item.expectedDownloadSize(for: originalRequests[1]), 8_450_000)
+
+        // 压缩小图（ImageSize=2）不返回 expectedSize，确保不带 Range 请求头。
+        let compressedRequests = item.downloadRequests(preferredJPEGSize: .compressed)
+        XCTAssertNil(item.expectedDownloadSize(for: compressedRequests[1]))
+    }
+
+    func testBurstInfoInheritsParentImageIdAndType() throws {
+        let json = """
+        {
+          "Header": { "ResponseCode": 200, "Messages": "" },
+          "Data": {
+            "StartIndex": 0,
+            "Limit": 50,
+            "Type": 3,
+            "DataList": [
+              {
+                "BurstId": "B001",
+                "OriginalFileName": "P1000010.JPG",
+                "Size": 6200000,
+                "RawSize": 31000000,
+                "Orientation": 1,
+                "Date": "20261210102000"
+              },
+              {
+                "BurstId": "B002",
+                "OriginalFileName": "P1000011.JPG",
+                "Size": 6100000,
+                "RawSize": 30800000,
+                "Orientation": 1,
+                "Date": "20261210102001"
+              }
+            ]
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(CameraBurstInfoResponse.self, from: Data(json.utf8))
+        let frames = decoded.resolvedItems(parentImageID: "BURST_100", parentMediaType: CameraMediaType.rawPlusJPEG.rawValue)
+        XCTAssertEqual(frames.count, 2)
+        XCTAssertEqual(frames.map(\.imageID), ["BURST_100", "BURST_100"])
+        XCTAssertEqual(frames.map(\.type), [3, 3])
+        XCTAssertEqual(frames.map(\.selectionKey), ["BURST_100#B001", "BURST_100#B002"])
+        XCTAssertEqual(frames[1].fileName, "P1000011.JPG")
+        XCTAssertEqual(frames[1].rawSize, 30_800_000)
+    }
+
+    func testThumbnailRequestGatePauseAndCancellation() async {
+        let gate = ThumbnailRequestGate(maxConcurrent: 1)
+        await gate.beginPause()
+
+        let waitingTask = Task { await gate.acquire() }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        waitingTask.cancel()
+        let cancelledToken = await waitingTask.value
+        XCTAssertNil(cancelledToken)
+
+        let resumedTask = Task { await gate.acquire() }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        await gate.endPause()
+        let acquiredToken = await resumedTask.value
+        XCTAssertNotNil(acquiredToken)
+        if let acquiredToken {
+            await gate.release(acquiredToken)
+        }
+    }
 }
 
 private extension Data {

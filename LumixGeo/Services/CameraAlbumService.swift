@@ -77,7 +77,8 @@ final class CameraAlbumService: ObservableObject {
     static let fixedSlot = "SD1"
     private let gridImageCache = NSCache<NSString, UIImage>()
     private let previewImageCache = NSCache<NSString, UIImage>()
-    private let thumbnailSemaphore = AsyncSemaphore(value: 4)
+    /// 缩略图请求闸门：严格 1 路串行（对齐 LUMIX Lab `what=25`），并在列表翻页/下载时暂停派发。
+    private let thumbnailGate = ThumbnailRequestGate(maxConcurrent: 1)
     private let fileManager = FileManager.default
     /// 正在拉取中的缩略图数量。
     private var pendingThumbnailCount = 0
@@ -165,7 +166,9 @@ final class CameraAlbumService: ObservableObject {
         var lastFailure: Error?
         while attempt < 5 {
             do {
-                try await httpClient.setCurrentSD(slot)
+                try await withThumbnailsPaused {
+                    try await httpClient.setCurrentSD(slot)
+                }
                 currentSD = slot
                 lastError = nil
                 eventLog.log("已切换相机存储卡为 \(slot)。", category: "相册")
@@ -207,26 +210,25 @@ final class CameraAlbumService: ObservableObject {
         }
 
         do {
-            let count = try await httpClient.fetchCount(rating: filter.ratingQuery)
-            guard generation == loadGeneration else {
+            let collected: (count: Int, items: [CameraGalleryItem], nextCursor: Int)? = try await withThumbnailsPaused {
+                let count = try await fetchCountWithRetry(rating: filter.ratingQuery)
+                guard generation == loadGeneration else {
+                    return nil
+                }
+                guard count > 0 else {
+                    return (0, [], 0)
+                }
+                let result = try await fetchFilteredPages(
+                    startingCursor: count,
+                    existingIDs: [],
+                    generation: generation
+                )
+                return (count, result.items, result.nextCursor)
+            }
+            guard generation == loadGeneration, let collected else {
                 return
             }
-            totalCount = count
-            guard count > 0 else {
-                items = []
-                nextStartIndex = 0
-                lastError = nil
-                return
-            }
-
-            let collected = try await fetchFilteredPages(
-                startingCursor: count,
-                existingIDs: [],
-                generation: generation
-            )
-            guard generation == loadGeneration else {
-                return
-            }
+            totalCount = collected.count
             items = collected.items
             nextStartIndex = collected.nextCursor
             lastError = nil
@@ -273,11 +275,13 @@ final class CameraAlbumService: ObservableObject {
 
         do {
             let existingIDs = Set(items.map(\.imageID))
-            let collected = try await fetchFilteredPages(
-                startingCursor: cursor,
-                existingIDs: existingIDs,
-                generation: generation
-            )
+            let collected = try await withThumbnailsPaused {
+                try await fetchFilteredPages(
+                    startingCursor: cursor,
+                    existingIDs: existingIDs,
+                    generation: generation
+                )
+            }
             guard generation == loadGeneration else {
                 return
             }
@@ -355,18 +359,40 @@ final class CameraAlbumService: ObservableObject {
         for item: CameraGalleryItem,
         startIndex: Int = 0,
         limit: Int = 50,
-        existingIDs: Set<String> = []
+        existingKeys: Set<String> = []
     ) async -> [CameraGalleryItem] {
         do {
-            let frames = try await httpClient.fetchBurstInfo(
-                imageID: item.imageID,
-                startIndex: startIndex,
-                limit: limit
-            )
-            // 连拍组内可能存在同 ImageId 的多帧（相机按连拍序号复用条目），必须按出现顺序去重，
-            // 否则 LazyVGrid 的 ForEach(id:) 会因重复 ID 触发运行时断言并让整页渲染失败。
-            var seen = existingIDs
-            return frames.filter { seen.insert($0.imageID).inserted }
+            let targetCount = max(limit, 1)
+            let pageLimit = 50
+            var cursor = startIndex
+            var seen = existingKeys
+            var result: [CameraGalleryItem] = []
+
+            try await withThumbnailsPaused {
+                while cursor < startIndex + targetCount {
+                    try Task.checkCancellation()
+                    let batchLimit = min(pageLimit, startIndex + targetCount - cursor)
+                    let frames = try await httpClient.fetchBurstInfo(
+                        imageID: item.imageID,
+                        parentMediaType: item.type,
+                        startIndex: cursor,
+                        limit: batchLimit
+                    )
+                    if frames.isEmpty {
+                        break
+                    }
+                    // 连拍帧通常共享同一 `ImageId`，必须按 `selectionKey`（含 `BurstId`）去重，
+                    // 防止整组连拍被误折叠为第 1 帧，同时保证 LazyVGrid ID 唯一。
+                    for frame in frames where seen.insert(frame.selectionKey).inserted {
+                        result.append(frame)
+                    }
+                    cursor += frames.count
+                    if frames.count < batchLimit {
+                        break
+                    }
+                }
+            }
+            return result
         } catch {
             if CameraHTTPSClient.isCancellation(error) {
                 return []
@@ -413,9 +439,7 @@ final class CameraAlbumService: ObservableObject {
             isLoadingThumbnails = pendingThumbnailCount > 0
         }
 
-        await thumbnailSemaphore.acquire()
-        guard !Task.isCancelled else {
-            await thumbnailSemaphore.release()
+        guard let token = await thumbnailGate.acquire() else {
             return nil
         }
 
@@ -427,9 +451,9 @@ final class CameraAlbumService: ObservableObject {
                 category: category,
                 burstID: isBurstFrame ? item.burstID : nil
             )
-            await thumbnailSemaphore.release()
+            await thumbnailGate.release(token)
         } catch {
-            await thumbnailSemaphore.release()
+            await thumbnailGate.release(token)
             reportLinkFailureIfNeeded(error, context: "加载缩略图")
             return nil
         }
@@ -494,12 +518,14 @@ final class CameraAlbumService: ObservableObject {
         }
 
         do {
-            let expectedSize = (item.mediaType == request.type) ? item.fileSize : nil
-            _ = try await httpClient.downloadImageToFile(
-                request,
-                destination: tempURL,
-                expectedSize: expectedSize
-            ) { _ in }
+            let expectedSize = item.expectedDownloadSize(for: request)
+            _ = try await withThumbnailsPaused {
+                try await httpClient.downloadImageToFile(
+                    request,
+                    destination: tempURL,
+                    expectedSize: expectedSize
+                ) { _ in }
+            }
 
             guard !Task.isCancelled else {
                 return nil
@@ -560,6 +586,9 @@ final class CameraAlbumService: ObservableObject {
         shareStatusText = nil
         pendingThumbnailCount = 0
         isLoadingThumbnails = false
+        Task { [thumbnailGate] in
+            await thumbnailGate.reset()
+        }
     }
 
     // MARK: - 临时目录 AirDrop 分享（不写入已导入清单，不进系统相册，用完即删）
@@ -601,75 +630,70 @@ final class CameraAlbumService: ObservableObject {
             shareStatusText = nil
         }
 
-        var downloadedURLs: [URL] = []
-        var failedCount = 0
-        var usedNames: Set<String> = []
-        let totalJobs = Double(jobs.count)
+        return await withThumbnailsPaused {
+            var downloadedURLs: [URL] = []
+            var failedCount = 0
+            var usedNames: Set<String> = []
+            let totalJobs = Double(jobs.count)
 
-        for (index, job) in jobs.enumerated() {
-            if Task.isCancelled {
-                try? fileManager.removeItem(at: shareDir)
-                return nil
-            }
-
-            shareStatusText = "正在准备分享 \(index + 1)/\(jobs.count)…"
-            let fileName = makeUniqueTempFileName(
-                for: job.request,
-                usedNames: &usedNames
-            )
-            let destination = shareDir.appendingPathComponent(fileName)
-            let expectedSize: Int? = {
-                if job.item.mediaType == job.request.type
-                    || job.request.type == .raw
-                    || job.request.type.isVideo {
-                    return job.item.fileSize
-                }
-                return nil
-            }()
-
-            do {
-                _ = try await httpClient.downloadImageToFile(
-                    job.request,
-                    destination: destination,
-                    expectedSize: expectedSize
-                ) { @Sendable [weak self] progress in
-                    Task { @MainActor [weak self] in
-                        self?.shareProgress = min(1, (Double(index) + progress) / totalJobs)
-                    }
-                }
-                downloadedURLs.append(destination)
-            } catch {
-                if CameraHTTPSClient.isCancellation(error) {
+            for (index, job) in jobs.enumerated() {
+                if Task.isCancelled {
                     try? fileManager.removeItem(at: shareDir)
                     return nil
                 }
-                try? fileManager.removeItem(at: destination)
-                failedCount += 1
-                eventLog.log(
-                    "准备分享文件失败（\(fileName)）：\(error.localizedDescription)",
-                    level: .warning,
-                    category: "相册"
+
+                shareStatusText = "正在准备分享 \(index + 1)/\(jobs.count)…"
+                let fileName = makeUniqueTempFileName(
+                    for: job.request,
+                    usedNames: &usedNames
                 )
-                reportLinkFailureIfNeeded(error, context: "准备分享文件")
-            }
-            shareProgress = Double(index + 1) / totalJobs
-        }
+                let destination = shareDir.appendingPathComponent(fileName)
+                let expectedSize = job.item.expectedDownloadSize(for: job.request)
 
-        guard !Task.isCancelled, !downloadedURLs.isEmpty else {
-            try? fileManager.removeItem(at: shareDir)
-            if !Task.isCancelled {
-                postToast(kind: .failure, text: "下载失败，无法准备分享文件")
+                do {
+                    _ = try await httpClient.downloadImageToFile(
+                        job.request,
+                        destination: destination,
+                        expectedSize: expectedSize
+                    ) { @Sendable [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            self?.shareProgress = min(1, (Double(index) + progress) / totalJobs)
+                        }
+                    }
+                    downloadedURLs.append(destination)
+                } catch {
+                    if CameraHTTPSClient.isCancellation(error) {
+                        try? fileManager.removeItem(at: shareDir)
+                        return nil
+                    }
+                    try? fileManager.removeItem(at: destination)
+                    failedCount += 1
+                    eventLog.log(
+                        "准备分享文件失败（\(fileName)）：\(error.localizedDescription)",
+                        level: .warning,
+                        category: "相册"
+                    )
+                    reportLinkFailureIfNeeded(error, context: "准备分享文件")
+                }
+                shareProgress = Double(index + 1) / totalJobs
             }
-            return nil
-        }
 
-        if failedCount > 0 {
-            postToast(
-                kind: .info,
-                text: "已就绪 \(downloadedURLs.count) 个文件（\(failedCount) 个下载失败）"
-            )
+            guard !Task.isCancelled, !downloadedURLs.isEmpty else {
+                try? fileManager.removeItem(at: shareDir)
+                if !Task.isCancelled {
+                    postToast(kind: .failure, text: "下载失败，无法准备分享文件")
+                }
+                return nil
+            }
+
+            if failedCount > 0 {
+                postToast(
+                    kind: .info,
+                    text: "已就绪 \(downloadedURLs.count) 个文件（\(failedCount) 个下载失败）"
+                )
+            }
+            return PreparedShareBatch(directory: shareDir, fileURLs: downloadedURLs)
         }
-        return PreparedShareBatch(directory: shareDir, fileURLs: downloadedURLs)
     }
 
     /// 分享完成或取消后立即删除临时目录，避免占用手机存储空间。
@@ -730,22 +754,17 @@ final class CameraAlbumService: ObservableObject {
         let temporary = importedStore.temporaryURL(fileName: fileName)
 
         do {
-            let expectedSize: Int? = {
-                if item?.mediaType == request.type
-                    || request.type == .raw
-                    || request.type.isVideo {
-                    return item?.fileSize
-                }
-                return nil
-            }()
-            let written = try await httpClient.downloadImageToFile(
-                request,
-                destination: temporary,
-                expectedSize: expectedSize
-            ) { @Sendable [weak self] progress in
-                Task { @MainActor [weak self] in
-                    self?.downloadProgress[requestID] = progress
-                    onProgress?(progress)
+            let expectedSize = item?.expectedDownloadSize(for: request)
+            let written = try await withThumbnailsPaused {
+                try await httpClient.downloadImageToFile(
+                    request,
+                    destination: temporary,
+                    expectedSize: expectedSize
+                ) { @Sendable [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.downloadProgress[requestID] = progress
+                        onProgress?(progress)
+                    }
                 }
             }
 
@@ -916,6 +935,39 @@ final class CameraAlbumService: ObservableObject {
 
     // MARK: - 内部辅助
 
+    private func withThumbnailsPaused<T>(
+        _ operation: () async throws -> T
+    ) async rethrows -> T {
+        await thumbnailGate.beginPause()
+        do {
+            let result = try await operation()
+            await thumbnailGate.endPause()
+            return result
+        } catch {
+            await thumbnailGate.endPause()
+            throw error
+        }
+    }
+
+    /// 相机在刚切换完卡槽时 `count` 偶发返回瞬时忙/超时，对齐 LUMIX Lab `L0` 退避重试策略（最多 5 次）。
+    private func fetchCountWithRetry(rating: String?) async throws -> Int {
+        var attempt = 0
+        while true {
+            do {
+                return try await httpClient.fetchCount(rating: rating)
+            } catch {
+                attempt += 1
+                guard attempt < 5,
+                      !CameraHTTPSClient.isCancellation(error),
+                      !CameraHTTPSClient.isLinkFailure(error),
+                      !Task.isCancelled else {
+                    throw error
+                }
+                try await Task.sleep(nanoseconds: 800_000_000)
+            }
+        }
+    }
+
     /// 缩略图拉取带一次重试。
     ///
     /// 相机嵌入式 HTTPS 服务在并发缩略图请求下偶尔会卡到超时（真机日志 2026-12-09 22:39
@@ -1064,31 +1116,89 @@ struct BatchDownloadSummary: Equatable {
     }
 }
 
-/// 轻量异步信号量：限制并发缩略图请求（3~4 个）避免打崩相机嵌入式 HTTPS 服务。
-actor AsyncSemaphore {
-    private var value: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    init(value: Int) {
-        self.value = value
+/// 缩略图串行与让步闸门：限制并发数并支持在列表翻页、原图下载期间暂停新请求，且等待中的取消会立刻释放。
+actor ThumbnailRequestGate {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<UInt64?, Never>
     }
 
-    func acquire() async {
-        if value > 0 {
-            value -= 1
+    private let maxConcurrent: Int
+    private var activeCount = 0
+    private var pauseCount = 0
+    private var epoch: UInt64 = 0
+    private var waiters: [Waiter] = []
+
+    init(maxConcurrent: Int = 1) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func acquire() async -> UInt64? {
+        if Task.isCancelled {
+            return nil
+        }
+        if pauseCount == 0 && activeCount < maxConcurrent {
+            activeCount += 1
+            return epoch
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                } else if pauseCount == 0 && activeCount < maxConcurrent {
+                    activeCount += 1
+                    continuation.resume(returning: epoch)
+                } else {
+                    waiters.append(Waiter(id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    func release(_ token: UInt64) {
+        guard token == epoch else {
             return
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        activeCount = max(0, activeCount - 1)
+        drainIfReady()
+    }
+
+    func beginPause() {
+        pauseCount += 1
+    }
+
+    func endPause() {
+        pauseCount = max(0, pauseCount - 1)
+        drainIfReady()
+    }
+
+    func reset() {
+        epoch &+= 1
+        activeCount = 0
+        pauseCount = 0
+        let cancelled = waiters
+        waiters.removeAll()
+        for waiter in cancelled {
+            waiter.continuation.resume(returning: nil)
         }
     }
 
-    func release() {
-        if waiters.isEmpty {
-            value += 1
-        } else {
-            let continuation = waiters.removeFirst()
-            continuation.resume()
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(returning: nil)
+    }
+
+    private func drainIfReady() {
+        while pauseCount == 0 && activeCount < maxConcurrent && !waiters.isEmpty {
+            let waiter = waiters.removeFirst()
+            activeCount += 1
+            waiter.continuation.resume(returning: epoch)
         }
     }
 }

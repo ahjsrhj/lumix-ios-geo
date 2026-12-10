@@ -152,6 +152,18 @@ extension LumixBLEManagerDelegate {
         _ manager: LumixBLEManager,
         didReceiveActionModeResult result: UInt8
     ) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveShutterActionResult result: UInt8
+    ) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveSDCardRemovedNotification data: Data
+    ) {}
+    func bleManager(
+        _ manager: LumixBLEManager,
+        didReceiveCameraOperateNotification data: Data
+    ) {}
 }
 
 /// 面向控制页 / 相册页的次级事件订阅（与主 `delegate` 并存，互不影响定位协调器）。
@@ -2052,6 +2064,7 @@ final class LumixBLEManager: NSObject, ObservableObject {
             (LumixBLEUUIDs.cameraOperateNotification, "CAM_OP"),
             (LumixBLEUUIDs.currentSSID, "CURRENT_SSID"),
             (LumixBLEUUIDs.actionMode, "ACTION_MODE"),
+            (LumixBLEUUIDs.actionModeResult, "ACTION_MODE_RESULT"),
             (LumixBLEUUIDs.shutterActionCommand, "SHUTTER_CMD"),
             (LumixBLEUUIDs.shutterActionResult, "SHUTTER_RESULT"),
             (LumixBLEUUIDs.sdCardSlotsInfo, "SD_SLOTS"),

@@ -75,15 +75,27 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
     let imageID: String
     let fileName: String?
     let type: Int?
+    /// LUMIX Lab 协议对应 `Size`（成片 JPEG/HEIF 或视频体积；兼容旧测试 `FileSize`）。
     let fileSize: Int?
+    /// LUMIX Lab 协议对应 `RawSize`（RAW 或复合格式内 RAW 分量体积）。
+    let rawSize: Int?
     let rating: Int?
     let date: String?
     let burstCount: Int?
     let burstType: Int?
     let burstID: String?
     let thumbnailCategory: Int?
+    let orientation: Int?
 
     var id: String { imageID }
+
+    /// 连拍组内多帧可能复用同一 `ImageId`，界面与去重必须结合 `BurstId` 唯一区分。
+    var selectionKey: String {
+        guard let burstID, !burstID.isEmpty else {
+            return imageID
+        }
+        return "\(imageID)#\(burstID)"
+    }
 
     var mediaType: CameraMediaType? {
         guard let type else {
@@ -96,17 +108,99 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         (burstCount ?? 0) > 0 || (burstType ?? 0) != 0
     }
 
+    init(
+        imageID: String,
+        fileName: String?,
+        type: Int?,
+        fileSize: Int?,
+        rating: Int?,
+        date: String?,
+        burstCount: Int?,
+        burstType: Int?,
+        burstID: String?,
+        thumbnailCategory: Int?,
+        rawSize: Int? = nil,
+        orientation: Int? = nil
+    ) {
+        self.imageID = imageID
+        self.fileName = fileName
+        self.type = type
+        self.fileSize = fileSize
+        self.rawSize = rawSize
+        self.rating = rating
+        self.date = date
+        self.burstCount = burstCount
+        self.burstType = burstType
+        self.burstID = burstID
+        self.thumbnailCategory = thumbnailCategory
+        self.orientation = orientation
+    }
+
     enum CodingKeys: String, CodingKey {
         case imageID = "ImageId"
-        case fileName = "FileName"
+        case originalFileName = "OriginalFileName"
+        case legacyFileName = "FileName"
         case type = "Type"
-        case fileSize = "FileSize"
+        case size = "Size"
+        case legacyFileSize = "FileSize"
+        case rawSize = "RawSize"
         case rating = "Rating"
         case date = "Date"
         case burstCount = "BurstCount"
         case burstType = "BurstType"
         case burstID = "BurstId"
         case thumbnailCategory = "ThumbnailCategory"
+        case orientation = "Orientation"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        imageID = try container.decode(String.self, forKey: .imageID)
+        fileName =
+            try container.decodeIfPresent(String.self, forKey: .originalFileName)
+            ?? container.decodeIfPresent(String.self, forKey: .legacyFileName)
+        type = try container.decodeIfPresent(Int.self, forKey: .type)
+        fileSize =
+            try container.decodeIfPresent(Int.self, forKey: .size)
+            ?? container.decodeIfPresent(Int.self, forKey: .legacyFileSize)
+        rawSize = try container.decodeIfPresent(Int.self, forKey: .rawSize)
+        rating = try container.decodeIfPresent(Int.self, forKey: .rating)
+        date = try container.decodeIfPresent(String.self, forKey: .date)
+        burstCount = try container.decodeIfPresent(Int.self, forKey: .burstCount)
+        burstType = try container.decodeIfPresent(Int.self, forKey: .burstType)
+        burstID = try container.decodeIfPresent(String.self, forKey: .burstID)
+        thumbnailCategory = try container.decodeIfPresent(Int.self, forKey: .thumbnailCategory)
+        orientation = try container.decodeIfPresent(Int.self, forKey: .orientation)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(imageID, forKey: .imageID)
+        try container.encodeIfPresent(fileName, forKey: .originalFileName)
+        try container.encodeIfPresent(type, forKey: .type)
+        try container.encodeIfPresent(fileSize, forKey: .size)
+        try container.encodeIfPresent(rawSize, forKey: .rawSize)
+        try container.encodeIfPresent(rating, forKey: .rating)
+        try container.encodeIfPresent(date, forKey: .date)
+        try container.encodeIfPresent(burstCount, forKey: .burstCount)
+        try container.encodeIfPresent(burstType, forKey: .burstType)
+        try container.encodeIfPresent(burstID, forKey: .burstID)
+        try container.encodeIfPresent(thumbnailCategory, forKey: .thumbnailCategory)
+        try container.encodeIfPresent(orientation, forKey: .orientation)
+    }
+
+    /// 按目标下载请求计算预期字节数（对齐 LUMIX Lab `ImageRequestBean.getUnNullSize`）：
+    /// - 压缩小图（`ImageSize=2`）返回 `nil`，不走 `Range` 分块；
+    /// - RAW 取 `RawSize`（仅单 RAW 格式允许回退 `Size`）；
+    /// - 其余类型（JPEG / HEIF / 视频）取 `Size`。
+    func expectedDownloadSize(for request: CameraDownloadRequest) -> Int? {
+        guard request.imageSize == .original else {
+            return nil
+        }
+        if request.type == .raw {
+            return rawSize ?? (mediaType == .raw ? fileSize : nil)
+        }
+        return fileSize
     }
 }
 
@@ -274,6 +368,111 @@ struct CameraGalleryResponse: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case header = "Header"
         case data = "Data"
+    }
+}
+
+/// `media/burst/info` 帧条目（对齐 `BurstInfoResponseBean$DataBean$DataChild`）：
+/// 协议中单帧省略 `ImageId`，且 `Type` 常放在上层 `Data` 节点；帧间靠 `BurstId` 区分。
+struct CameraBurstFrame: Codable, Equatable {
+    let imageID: String?
+    let type: Int?
+    let fileName: String?
+    let fileSize: Int?
+    let rawSize: Int?
+    let rating: Int?
+    let date: String?
+    let burstID: String?
+    let orientation: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case imageID = "ImageId"
+        case type = "Type"
+        case originalFileName = "OriginalFileName"
+        case legacyFileName = "FileName"
+        case size = "Size"
+        case legacyFileSize = "FileSize"
+        case rawSize = "RawSize"
+        case rating = "Rating"
+        case date = "Date"
+        case burstID = "BurstId"
+        case orientation = "Orientation"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        imageID = try container.decodeIfPresent(String.self, forKey: .imageID)
+        type = try container.decodeIfPresent(Int.self, forKey: .type)
+        fileName =
+            try container.decodeIfPresent(String.self, forKey: .originalFileName)
+            ?? container.decodeIfPresent(String.self, forKey: .legacyFileName)
+        fileSize =
+            try container.decodeIfPresent(Int.self, forKey: .size)
+            ?? container.decodeIfPresent(Int.self, forKey: .legacyFileSize)
+        rawSize = try container.decodeIfPresent(Int.self, forKey: .rawSize)
+        rating = try container.decodeIfPresent(Int.self, forKey: .rating)
+        date = try container.decodeIfPresent(String.self, forKey: .date)
+        burstID = try container.decodeIfPresent(String.self, forKey: .burstID)
+        orientation = try container.decodeIfPresent(Int.self, forKey: .orientation)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(imageID, forKey: .imageID)
+        try container.encodeIfPresent(type, forKey: .type)
+        try container.encodeIfPresent(fileName, forKey: .originalFileName)
+        try container.encodeIfPresent(fileSize, forKey: .size)
+        try container.encodeIfPresent(rawSize, forKey: .rawSize)
+        try container.encodeIfPresent(rating, forKey: .rating)
+        try container.encodeIfPresent(date, forKey: .date)
+        try container.encodeIfPresent(burstID, forKey: .burstID)
+        try container.encodeIfPresent(orientation, forKey: .orientation)
+    }
+}
+
+struct CameraBurstData: Codable, Equatable {
+    let type: Int?
+    let startIndex: Int?
+    let limit: Int?
+    let dataList: [CameraBurstFrame]?
+
+    enum CodingKeys: String, CodingKey {
+        case type = "Type"
+        case startIndex = "StartIndex"
+        case limit = "Limit"
+        case dataList = "DataList"
+    }
+}
+
+struct CameraBurstInfoResponse: Codable, Equatable {
+    let header: CameraResponseHeader?
+    let data: CameraBurstData?
+
+    enum CodingKeys: String, CodingKey {
+        case header = "Header"
+        case data = "Data"
+    }
+
+    func resolvedItems(
+        parentImageID: String,
+        parentMediaType: Int?
+    ) -> [CameraGalleryItem] {
+        let groupType = data?.type ?? parentMediaType
+        return (data?.dataList ?? []).map { frame in
+            CameraGalleryItem(
+                imageID: frame.imageID ?? parentImageID,
+                fileName: frame.fileName,
+                type: frame.type ?? groupType,
+                fileSize: frame.fileSize,
+                rating: frame.rating,
+                date: frame.date,
+                burstCount: nil,
+                burstType: nil,
+                burstID: frame.burstID,
+                thumbnailCategory: nil,
+                rawSize: frame.rawSize,
+                orientation: frame.orientation
+            )
+        }
     }
 }
 
