@@ -77,6 +77,8 @@ final class CameraAlbumService: ObservableObject {
     @Published private(set) var attemptedThumbnailKeys: Set<String> = []
     /// 后台是否仍在按序预取缩略图。
     @Published private(set) var isPrefetchingThumbnails = false
+    /// 已解析的照片 EXIF / GPS 元数据缓存（按 `selectionKey` 索引）。
+    @Published private(set) var photoMetadata: [String: CameraPhotoMetadata] = [:]
 
     private let pageSize: Int
     private var nextStartIndex: Int?
@@ -641,13 +643,26 @@ final class CameraAlbumService: ObservableObject {
 
         let maxPixel = category == 1 ? 480 : 2048
         let fallbackOrientation = item.orientation
-        let decoded = await Task.detached(priority: .userInitiated) {
-            Self.decodeImage(
+        let shouldExtractMetadata = category == 0
+        let (decoded, parsedMetadata): (UIImage?, CameraPhotoMetadata?) = await Task.detached(priority: .userInitiated) {
+            let image = Self.decodeImage(
                 data: data,
                 maxPixel: maxPixel,
                 fallbackEXIFOrientation: fallbackOrientation
             )
+            let metadata = shouldExtractMetadata
+                ? CameraPhotoMetadata.parse(
+                    fromImageData: data,
+                    fallbackOrientation: fallbackOrientation,
+                    includeImagePixelDimensions: false
+                )
+                : nil
+            return (image, metadata)
         }.value
+
+        if let parsedMetadata, parsedMetadata.hasDetailedEXIF {
+            storePhotoMetadata(parsedMetadata, for: item)
+        }
 
         guard !Task.isCancelled, let decoded else {
             return nil
@@ -718,14 +733,24 @@ final class CameraAlbumService: ObservableObject {
             }
 
             let itemOrientation = item.orientation
-            let decoded = await Task.detached(priority: .userInitiated) {
-                ImportedAssetStore.downsample(
+            let (decoded, parsedMetadata): (UIImage?, CameraPhotoMetadata?) = await Task.detached(priority: .userInitiated) {
+                let metadata = CameraPhotoMetadata.parse(
+                    fromFileURL: tempURL,
+                    fallbackOrientation: itemOrientation
+                )
+                let image = ImportedAssetStore.downsample(
                     url: tempURL,
                     maxPixel: 2560,
                     fallbackEXIFOrientation: itemOrientation
                 )
                     ?? UIImage(contentsOfFile: tempURL.path)?.preparingForDisplay()
+                return (image, metadata)
             }.value
+
+            if var parsedMetadata {
+                parsedMetadata.didProbeImageHeader = true
+                storePhotoMetadata(parsedMetadata, for: item)
+            }
 
             guard !Task.isCancelled, let decoded else {
                 return nil
@@ -746,6 +771,88 @@ final class CameraAlbumService: ObservableObject {
                 reportLinkFailureIfNeeded(error, context: "加载原图预览")
             }
             return nil
+        }
+    }
+
+    /// 返回立即可用的合并元数据（优先命中 EXIF 缓存，并叠加列表元数据与 BLE 相机型号兜底）。
+    func resolvedPhotoMetadata(
+        for item: CameraGalleryItem,
+        fallbackCameraModel: String?
+    ) -> CameraPhotoMetadata {
+        let base = photoMetadata[item.selectionKey] ?? CameraPhotoMetadata()
+        return base.merged(with: item, fallbackCameraModel: fallbackCameraModel)
+    }
+
+    /// 按需读取照片完整 EXIF / GPS 元数据（仅拉取文件头 128 KiB / RAW 256 KiB，避免下载整张原图）。
+    func loadPhotoMetadata(
+        for item: CameraGalleryItem,
+        fallbackCameraModel: String?
+    ) async -> CameraPhotoMetadata {
+        let existing = photoMetadata[item.selectionKey]
+        if let existing, existing.hasDetailedEXIF || existing.didProbeImageHeader {
+            return existing.merged(with: item, fallbackCameraModel: fallbackCameraModel)
+        }
+        guard let request = item.previewDownloadRequest else {
+            var empty = existing ?? CameraPhotoMetadata()
+            empty.didProbeImageHeader = true
+            storePhotoMetadata(empty, for: item)
+            return empty.merged(with: item, fallbackCameraModel: fallbackCameraModel)
+        }
+
+        let probeBytes = request.type == .raw ? 262_144 : 131_072
+        let orientation = item.orientation
+        var probed = existing ?? CameraPhotoMetadata()
+        var rangeRejected = false
+
+        do {
+            let headerData = try await withThumbnailsPaused {
+                try await httpClient.fetchImageHeader(request, maxBytes: probeBytes)
+            }
+            guard !Task.isCancelled else {
+                return resolvedPhotoMetadata(for: item, fallbackCameraModel: fallbackCameraModel)
+            }
+            let parsed = await Task.detached(priority: .userInitiated) {
+                CameraPhotoMetadata.parse(
+                    fromImageData: headerData,
+                    fallbackOrientation: orientation
+                )
+            }.value
+            if let parsed {
+                probed = probed.merging(parsed)
+            }
+        } catch CameraHTTPError.httpStatus(let code) where code == 400 || code == 416 {
+            // 部分固件可能仅对超大文件放行 Range，对普通 JPEG/HEIF 回退到整图预览以解析 EXIF。
+            rangeRejected = true
+        } catch {
+            if !CameraHTTPSClient.isCancellation(error) {
+                eventLog.log(
+                    "读取照片 EXIF 文件头失败（\(item.fileName ?? item.imageID)）：\(error.localizedDescription)",
+                    level: .debug,
+                    category: "相册"
+                )
+            }
+        }
+
+        if rangeRejected,
+           !probed.hasDetailedEXIF,
+           (request.type == .jpeg || request.type == .heif),
+           !Task.isCancelled {
+            _ = await loadOriginalPreviewImage(for: item)
+            if let refreshed = photoMetadata[item.selectionKey] {
+                probed = probed.merging(refreshed)
+            }
+        }
+
+        probed.didProbeImageHeader = true
+        storePhotoMetadata(probed, for: item)
+        return probed.merged(with: item, fallbackCameraModel: fallbackCameraModel)
+    }
+
+    private func storePhotoMetadata(_ metadata: CameraPhotoMetadata, for item: CameraGalleryItem) {
+        if let current = photoMetadata[item.selectionKey] {
+            photoMetadata[item.selectionKey] = current.merging(metadata)
+        } else {
+            photoMetadata[item.selectionKey] = metadata
         }
     }
 
@@ -786,6 +893,7 @@ final class CameraAlbumService: ObservableObject {
         thumbnailAspectRatios.removeAll()
         readyThumbnailKeys.removeAll()
         attemptedThumbnailKeys.removeAll()
+        photoMetadata.removeAll()
         Task { [thumbnailGate] in
             await thumbnailGate.reset()
         }

@@ -1,3 +1,5 @@
+import CoreLocation
+import MapKit
 import SwiftUI
 import UIKit
 
@@ -32,10 +34,17 @@ final class PhotoCellFrameStore {
     }
 }
 
+/// 预览页单指纵向拖拽意图：在手势开始瞬间锁定，避免中途反向拖动时在「下拉关闭照片」与「上滑打开信息」之间跳变。
+enum PhotoVerticalPanMode {
+    case dismissPhoto
+    case openInfo
+    case closeInfo
+}
+
 /// iOS 相册风格全屏预览：
 /// - 承载于透明 `.fullScreenCover`（关闭系统默认滑入滑出），彻底隔离触摸事件，杜绝下滑手势透传到底层相册列表；
 /// - 点击进入与关闭退场仅对照片本身执行从/回网格方格的弹簧缩放过渡，顶栏与底栏图标文字固定不动，仅做透明度淡入淡出；
-/// - 未放大时由 `UIPanGestureRecognizer` 精确区分横向切图（交给 `TabView(.page)`）与向下拖拽关闭（仅拖动缩放当前照片、背景与顶底栏渐隐）。
+/// - 未放大时支持：左右切换照片、向下拖拽关闭照片、向上拖拽或点底部 Info 图标滑出仿 iOS 相册照片信息与地图面板。
 struct PhotoPreviewView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
 
@@ -74,6 +83,12 @@ struct PhotoPreviewView: View {
     @State private var dragOffset: CGSize = .zero
     @State private var dragScale: CGFloat = 1
 
+    /// 照片信息面板状态：`infoProgress` 在 `0...1` 之间驱动照片上移、底部信息面板滑出与顶栏渐隐。
+    @State private var isShowingInfo = false
+    @State private var infoProgress: CGFloat = 0
+    @State private var isLoadingMetadata = false
+    @State private var metadataTask: Task<Void, Never>?
+
     @State private var pageImages: [String: UIImage] = [:]
     @State private var pageSources: [String: PreviewImageSource] = [:]
     @State private var upgradingKeys: Set<String> = []
@@ -95,15 +110,32 @@ struct PhotoPreviewView: View {
         isDownloading || isPreparingShare
     }
 
-    /// 顶栏与底栏仅随显示开关、进退场与下拉状态做透明度动画，永不随照片位移或缩放。
-    private var hudOpacity: Double {
+    /// 底部栏仅随进退场、显示开关与「下拉关闭照片」做透明度动画，打开 Info 面板时保持常驻悬浮在底部。
+    private var bottomBarOpacity: Double {
+        guard hudVisibleForTransition,
+              phase != .closing,
+              !isDraggingToDismiss else {
+            return 0
+        }
+        return (areControlsVisible || infoProgress > 0.05) ? 1 : 0
+    }
+
+    /// 顶栏在展开 Info 面板时平滑淡出，让上移后的照片画面保持与 iOS 相册一致的纯粹观感。
+    private var topBarOpacity: Double {
         guard hudVisibleForTransition,
               phase != .closing,
               areControlsVisible,
               !isDraggingToDismiss else {
             return 0
         }
-        return 1
+        return Double(max(0, 1 - infoProgress * 2.2))
+    }
+
+    private func infoDrawerHeight(for containerHeight: CGFloat) -> CGFloat {
+        guard containerHeight > 0 else {
+            return 440
+        }
+        return min(max(containerHeight * 0.54, 400), max(300, containerHeight - 240))
     }
 
     var body: some View {
@@ -111,8 +143,10 @@ struct PhotoPreviewView: View {
             GeometryReader { geo in
                 let size = geo.size
                 let origin = geo.frame(in: .global).origin
+                let drawerHeight = infoDrawerHeight(for: size.height)
+                let photoLiftY = -(drawerHeight * 0.5) * infoProgress
 
-                ZStack {
+                ZStack(alignment: .bottom) {
                     Color.black
                         .opacity(backdropOpacity)
 
@@ -124,15 +158,25 @@ struct PhotoPreviewView: View {
                                     item: item,
                                     isBurstFrame: isBurstFrame,
                                     isActive: isActive,
+                                    isInfoPresented: isShowingInfo,
                                     originalRequestToken: originalRequestToken[item.selectionKey] ?? 0,
-                                    dragOffset: isActive ? dragOffset : .zero,
+                                    dragOffset: isActive
+                                        ? CGSize(
+                                            width: dragOffset.width,
+                                            height: dragOffset.height + photoLiftY
+                                        )
+                                        : CGSize(width: 0, height: photoLiftY),
                                     dragScale: isActive ? dragScale : 1,
                                     onSingleTap: {
                                         guard phase == .interactive, !isDraggingToDismiss else {
                                             return
                                         }
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            areControlsVisible.toggle()
+                                        if isShowingInfo || infoProgress > 0.05 {
+                                            setInfoPresented(false)
+                                        } else {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                areControlsVisible.toggle()
+                                            }
                                         }
                                     },
                                     onImageChanged: { image in
@@ -148,13 +192,19 @@ struct PhotoPreviewView: View {
                                             upgradingKeys.remove(item.selectionKey)
                                         }
                                     },
-                                    onDismissPanChanged: { translation in
-                                        handleDismissPanChanged(translation)
+                                    onVerticalPanChanged: { mode, translation in
+                                        handleVerticalPanChanged(
+                                            mode: mode,
+                                            translation: translation,
+                                            drawerHeight: drawerHeight
+                                        )
                                     },
-                                    onDismissPanEnded: { translation, velocity in
-                                        handleDismissPanEnded(
+                                    onVerticalPanEnded: { mode, translation, velocity in
+                                        handleVerticalPanEnded(
+                                            mode: mode,
                                             translation: translation,
                                             velocity: velocity,
+                                            drawerHeight: drawerHeight,
                                             containerSize: size,
                                             containerOrigin: origin
                                         )
@@ -166,6 +216,33 @@ struct PhotoPreviewView: View {
                         .tabViewStyle(.page(indexDisplayMode: .never))
                         .opacity(phase == .interactive ? 1 : 0)
                         .allowsHitTesting(phase == .interactive)
+                    }
+
+                    // 照片信息抽屉：紧贴照片下方从屏幕底部滑出，照片随之平滑上移（参考 iOS 相册）。
+                    if phase == .interactive, infoProgress > 0.001, let item = currentItem {
+                        PhotoInfoPanelView(
+                            item: item,
+                            metadata: coordinator.albumService.resolvedPhotoMetadata(
+                                for: item,
+                                fallbackCameraModel: coordinator.pairedCamera?.model
+                            ),
+                            thumbnail: currentDisplayImage(),
+                            isLoadingMetadata: isLoadingMetadata,
+                            onGrabberDragChanged: { verticalTranslation in
+                                let progress = 1 - min(max(0, verticalTranslation) / drawerHeight, 1)
+                                infoProgress = progress
+                            },
+                            onGrabberDragEnded: { verticalTranslation, predictedEndY in
+                                if verticalTranslation > 72 || predictedEndY > 180 {
+                                    setInfoPresented(false)
+                                } else {
+                                    setInfoPresented(true)
+                                }
+                            }
+                        )
+                        .frame(width: size.width, height: drawerHeight)
+                        .offset(y: (1 - infoProgress) * drawerHeight)
+                        .opacity(min(1, Double(infoProgress) * 1.4))
                     }
 
                     // 进场与退场阶段仅对照片本体做网格方格 <-> 全屏的无缝裁剪与弹簧缩放。
@@ -211,19 +288,29 @@ struct PhotoPreviewView: View {
             if let item = currentItem {
                 VStack {
                     topBar(for: item)
+                        .opacity(topBarOpacity)
+                        .animation(.easeOut(duration: 0.18), value: topBarOpacity)
+                        .allowsHitTesting(topBarOpacity > 0.5)
+
                     Spacer()
+
                     controlBar(for: item)
+                        .opacity(bottomBarOpacity)
+                        .animation(.easeOut(duration: 0.18), value: bottomBarOpacity)
+                        .allowsHitTesting(bottomBarOpacity > 0.5)
                 }
-                .opacity(hudOpacity)
-                .animation(.easeOut(duration: 0.18), value: hudOpacity)
-                .allowsHitTesting(hudOpacity > 0.5)
             }
         }
         .environment(\.colorScheme, .dark)
-        .statusBarHidden(!areControlsVisible && phase == .interactive && !isDraggingToDismiss)
+        .statusBarHidden(
+            !areControlsVisible && !isShowingInfo && phase == .interactive && !isDraggingToDismiss
+        )
         .onChange(of: currentKey) { _, _ in
             if let index = currentIndex, index >= max(0, items.count - 6) {
                 onReachNearEnd?()
+            }
+            if isShowingInfo || infoProgress > 0.1 {
+                triggerMetadataLoadForCurrentItem()
             }
         }
         .onChange(of: items.isEmpty) { _, isEmpty in
@@ -233,6 +320,7 @@ struct PhotoPreviewView: View {
         }
         .onDisappear {
             shareTask?.cancel()
+            metadataTask?.cancel()
         }
         .accessibilityAction(
             named: Text(areControlsVisible ? "隐藏控件栏" : "显示控件栏")
@@ -245,7 +333,44 @@ struct PhotoPreviewView: View {
         .albumToast(coordinator.albumService, topPadding: 64)
     }
 
-    // MARK: - 进场 / 下拉交互 / 退场动效
+    // MARK: - 照片信息面板控制与元数据按需加载
+
+    private func setInfoPresented(_ presented: Bool) {
+        if presented {
+            areControlsVisible = true
+            triggerMetadataLoadForCurrentItem()
+        }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            isShowingInfo = presented
+            infoProgress = presented ? 1 : 0
+        }
+    }
+
+    private func triggerMetadataLoadForCurrentItem() {
+        guard let item = currentItem else {
+            return
+        }
+        let existing = coordinator.albumService.photoMetadata[item.selectionKey]
+        if let existing, existing.hasDetailedEXIF || existing.didProbeImageHeader {
+            isLoadingMetadata = false
+            return
+        }
+        metadataTask?.cancel()
+        isLoadingMetadata = true
+        let fallbackModel = coordinator.pairedCamera?.model
+        let targetKey = item.selectionKey
+        metadataTask = Task {
+            _ = await coordinator.albumService.loadPhotoMetadata(
+                for: item,
+                fallbackCameraModel: fallbackModel
+            )
+            if currentKey == targetKey {
+                isLoadingMetadata = false
+            }
+        }
+    }
+
+    // MARK: - 进场 / 双向手势 / 退场动效
 
     private func currentDisplayImage() -> UIImage? {
         guard let item = currentItem else {
@@ -382,47 +507,80 @@ struct PhotoPreviewView: View {
         }
     }
 
-    private func handleDismissPanChanged(_ translation: CGSize) {
+    private func handleVerticalPanChanged(
+        mode: PhotoVerticalPanMode,
+        translation: CGSize,
+        drawerHeight: CGFloat
+    ) {
         guard phase == .interactive else {
             return
         }
-        if !isDraggingToDismiss {
-            isDraggingToDismiss = true
-        }
-        let vertical = translation.height >= 0
-            ? translation.height
-            : translation.height * 0.25
-        let progress = min(max(0, translation.height) / 300, 1)
+        switch mode {
+        case .dismissPhoto:
+            if !isDraggingToDismiss {
+                isDraggingToDismiss = true
+            }
+            let vertical = translation.height >= 0
+                ? translation.height
+                : translation.height * 0.25
+            let progress = min(max(0, translation.height) / 300, 1)
 
-        dragOffset = CGSize(width: translation.width, height: vertical)
-        dragScale = max(0.55, 1 - 0.42 * progress)
-        backdropOpacity = Double(max(0, 1 - progress * 0.92))
+            dragOffset = CGSize(width: translation.width, height: vertical)
+            dragScale = max(0.55, 1 - 0.42 * progress)
+            backdropOpacity = Double(max(0, 1 - progress * 0.92))
+
+        case .openInfo:
+            let progress = min(max(0, -translation.height) / drawerHeight, 1)
+            if infoProgress <= 0.12 && progress > 0.12 {
+                triggerMetadataLoadForCurrentItem()
+            }
+            infoProgress = progress
+
+        case .closeInfo:
+            let progress = 1 - min(max(0, translation.height) / drawerHeight, 1)
+            infoProgress = progress
+        }
     }
 
-    private func handleDismissPanEnded(
+    private func handleVerticalPanEnded(
+        mode: PhotoVerticalPanMode,
         translation: CGSize,
         velocity: CGPoint,
+        drawerHeight: CGFloat,
         containerSize: CGSize,
         containerOrigin: CGPoint
     ) {
         guard phase == .interactive else {
             return
         }
-        let shouldDismiss = translation.height > 90
-            || (translation.height > 28 && velocity.y > 650)
+        switch mode {
+        case .dismissPhoto:
+            let shouldDismiss = translation.height > 90
+                || (translation.height > 28 && velocity.y > 650)
 
-        if shouldDismiss {
-            startAnimatedDismiss(
-                containerSize: containerSize,
-                containerOrigin: containerOrigin
-            )
-        } else {
-            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-                dragOffset = .zero
-                dragScale = 1
-                backdropOpacity = 1
-                isDraggingToDismiss = false
+            if shouldDismiss {
+                startAnimatedDismiss(
+                    containerSize: containerSize,
+                    containerOrigin: containerOrigin
+                )
+            } else {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    dragOffset = .zero
+                    dragScale = 1
+                    backdropOpacity = 1
+                    isDraggingToDismiss = false
+                }
             }
+
+        case .openInfo:
+            let shouldOpen = -translation.height > min(72, drawerHeight * 0.22)
+                || (-translation.height > 24 && velocity.y < -520)
+            setInfoPresented(shouldOpen)
+
+        case .closeInfo:
+            let shouldClose = translation.height > min(72, drawerHeight * 0.22)
+                || (translation.height > 24 && velocity.y > 520)
+            setInfoPresented(!shouldClose)
         }
     }
 
@@ -433,11 +591,16 @@ struct PhotoPreviewView: View {
         guard phase != .closing else {
             return
         }
+        let drawerHeight = infoDrawerHeight(for: containerSize.height)
+        let currentLiftY = -(drawerHeight * 0.5) * infoProgress
+
         guard let image = currentDisplayImage() else {
             phase = .closing
             withAnimation(.easeOut(duration: 0.2)) {
                 backdropOpacity = 0
                 hudVisibleForTransition = false
+                infoProgress = 0
+                isShowingInfo = false
             } completion: {
                 onDismissComplete()
             }
@@ -450,7 +613,7 @@ struct PhotoPreviewView: View {
         let currentHeight = baseRect.height * dragScale
         let startRect = CGRect(
             x: baseRect.midX + dragOffset.width - currentWidth / 2,
-            y: baseRect.midY + dragOffset.height - currentHeight / 2,
+            y: baseRect.midY + dragOffset.height + currentLiftY - currentHeight / 2,
             width: currentWidth,
             height: currentHeight
         )
@@ -461,6 +624,8 @@ struct PhotoPreviewView: View {
         phase = .closing
         hudVisibleForTransition = false
         isDraggingToDismiss = false
+        isShowingInfo = false
+        infoProgress = 0
         dragOffset = .zero
         dragScale = 1
 
@@ -599,30 +764,8 @@ struct PhotoPreviewView: View {
     }
 
     private func controlBar(for item: CameraGalleryItem) -> some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    if let fileName = item.fileName {
-                        Text(fileName)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    if let mediaType = item.mediaType {
-                        Text(mediaType.displayName)
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
-                    }
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .liquidGlassClearCapsule()
-                .glassEffectID("meta", in: previewNamespace)
-                .allowsHitTesting(false)
-
-                Spacer(minLength: 0)
-
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
                 Button {
                     shareItem(item)
                 } label: {
@@ -645,6 +788,25 @@ struct PhotoPreviewView: View {
                 .glassEffectID("share", in: previewNamespace)
                 .disabled(isBusy)
                 .accessibilityLabel(isPreparingShare ? "正在准备分享" : "通过 AirDrop 分享")
+
+                Spacer(minLength: 0)
+
+                Button {
+                    setInfoPresented(!isShowingInfo)
+                } label: {
+                    Image(systemName: isShowingInfo ? "info.circle.fill" : "info.circle")
+                        .font(.title3.weight(.medium))
+                        .symbolRenderingMode(isShowingInfo ? .palette : .monochrome)
+                        .foregroundStyle(isShowingInfo ? Color.black : Color.white, Color.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCircle(clear: true, interactive: true)
+                .glassEffectID("info", in: previewNamespace)
+                .accessibilityLabel(isShowingInfo ? "收起照片信息" : "查看照片信息")
+
+                Spacer(minLength: 0)
 
                 Button {
                     downloadAll(item)
@@ -682,7 +844,7 @@ struct PhotoPreviewView: View {
                 )
             }
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 20)
         .padding(.bottom, 16)
     }
 
@@ -723,6 +885,359 @@ struct PhotoPreviewView: View {
     }
 }
 
+/// 仿 iOS 相册底部照片信息面板：展示拍摄日期、文件名、相机型号与格式、镜头与像素体积、五格曝光参数及带缩略图大头针的地图卡片。
+private struct PhotoInfoPanelView: View {
+    let item: CameraGalleryItem
+    let metadata: CameraPhotoMetadata
+    let thumbnail: UIImage?
+    let isLoadingMetadata: Bool
+    let onGrabberDragChanged: (CGFloat) -> Void
+    let onGrabberDragEnded: (CGFloat, CGFloat) -> Void
+
+    @State private var resolvedPlaceName: String?
+
+    private var displayFileName: String {
+        guard let fileName = item.fileName, !fileName.isEmpty else {
+            return item.imageID
+        }
+        if let dotIndex = fileName.lastIndex(of: "."), dotIndex > fileName.startIndex {
+            return String(fileName[..<dotIndex])
+        }
+        return fileName
+    }
+
+    private var summaryLineText: String? {
+        var parts: [String] = []
+        if let mp = metadata.megapixelsText {
+            parts.append(mp)
+        }
+        if let dims = metadata.dimensionsText {
+            parts.append(dims)
+        }
+        if let fileSize = item.fileSize, fileSize > 0 {
+            parts.append(
+                ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)
+            )
+        }
+        if let rawSize = item.rawSize, rawSize > 0, item.mediaType?.isComposite == true {
+            parts.append(
+                "RAW \(ByteCountFormatter.string(fromByteCount: Int64(rawSize), countStyle: .file))"
+            )
+        }
+        if let duration = item.durationText, !duration.isEmpty, item.mediaType?.isVideo == true {
+            parts.append(duration)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private var styleSummaryText: String? {
+        let parts = [item.photoStyle, item.realTimeLutName, item.realTimeLutName2]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private var coordinateTaskKey: String {
+        guard let lat = metadata.latitude, let lon = metadata.longitude else {
+            return ""
+        }
+        return String(format: "%.5f,%.5f", lat, lon)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 顶部拖拽手柄：支持直接下拉收起信息面板，且不与下方 ScrollView 纵向滚动冲突。
+            Capsule()
+                .fill(Color.white.opacity(0.28))
+                .frame(width: 36, height: 4)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { value in
+                            if value.translation.height > 0 {
+                                onGrabberDragChanged(value.translation.height)
+                            }
+                        }
+                        .onEnded { value in
+                            onGrabberDragEnded(
+                                value.translation.height,
+                                value.predictedEndTranslation.height
+                            )
+                        }
+                )
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 14) {
+                    exifCard
+
+                    if metadata.hasCoordinates,
+                       let latitude = metadata.latitude,
+                       let longitude = metadata.longitude {
+                        locationMapCard(latitude: latitude, longitude: longitude)
+                    } else if !isLoadingMetadata {
+                        noLocationCard
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                // 底部留出悬浮玻璃操作栏高度，确保滚到底部时完整露出地图卡片与地址信息。
+                .padding(.bottom, 96)
+            }
+        }
+        .background(Color.black)
+        .task(id: coordinateTaskKey) {
+            await reverseGeocodeIfNeeded()
+        }
+    }
+
+    // MARK: - 主 EXIF 信息卡片
+
+    private var exifCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // 日期与文件名
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(metadata.formattedDateText ?? item.date ?? "拍摄日期未知")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+
+                    if isLoadingMetadata {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white.opacity(0.7))
+                            .accessibilityLabel("正在读取 EXIF 信息")
+                    }
+                }
+
+                Text(displayFileName)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.58))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            cardDivider
+
+            // 相机型号 + 文件格式角标
+            HStack(spacing: 10) {
+                Text(metadata.cameraDisplayName ?? "LUMIX 相机")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Spacer(minLength: 0)
+
+                if let format = item.mediaType?.displayName {
+                    Text(format)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if metadata.lensModel != nil || summaryLineText != nil || styleSummaryText != nil {
+                cardDivider
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let lens = metadata.lensModel {
+                        Text(lens)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.76))
+                            .lineLimit(2)
+                    }
+                    if let summary = summaryLineText {
+                        Text(summary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(2)
+                    }
+                    if let style = styleSummaryText {
+                        Text(style)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+
+            if !metadata.exposureBadges.isEmpty {
+                cardDivider
+
+                HStack(spacing: 0) {
+                    ForEach(Array(metadata.exposureBadges.enumerated()), id: \.offset) { index, badge in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.08))
+                                .frame(width: 0.5, height: 14)
+                        }
+                        Text(badge)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.76))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 12)
+            }
+        }
+        .background(
+            Color(white: 0.11),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+
+    private var cardDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.09))
+            .frame(height: 0.5)
+    }
+
+    // MARK: - 地图与位置卡片
+
+    private func locationMapCard(latitude: Double, longitude: Double) -> some View {
+        let coordinate = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+        let region = MKCoordinateRegion(
+            center: coordinate,
+            span: MKCoordinateSpan(latitudeDelta: 0.012, longitudeDelta: 0.012)
+        )
+
+        return VStack(spacing: 0) {
+            Map(position: .constant(.region(region)), interactionModes: []) {
+                Annotation("", coordinate: coordinate) {
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(.white, lineWidth: 2.5)
+                            }
+                            .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                    } else {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 16, height: 16)
+                            .overlay {
+                                Circle().stroke(.white, lineWidth: 2.5)
+                            }
+                    }
+                }
+            }
+            .mapStyle(.standard(elevation: .flat, emphasis: .muted))
+            .id(coordinateTaskKey)
+            .frame(height: 186)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let resolvedPlaceName, !resolvedPlaceName.isEmpty {
+                        Text(resolvedPlaceName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    if let coords = metadata.formattedCoordinatesText {
+                        let detail = [coords, metadata.formattedAltitudeText]
+                            .compactMap { $0 }
+                            .joined(separator: " · ")
+                        Text(detail)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                Image(systemName: "arrow.up.right.square")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(Color(white: 0.11))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            openInAppleMaps(latitude: latitude, longitude: longitude)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(resolvedPlaceName ?? metadata.formattedCoordinatesText ?? "拍摄位置")
+        .accessibilityHint("轻点在 Apple 地图中查看")
+    }
+
+    private var noLocationCard: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "location.slash")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.45))
+            Text("该照片未包含位置信息")
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.52))
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(
+            Color(white: 0.11),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+    }
+
+    private func reverseGeocodeIfNeeded() async {
+        resolvedPlaceName = nil
+        guard metadata.hasCoordinates,
+              let latitude = metadata.latitude,
+              let longitude = metadata.longitude else {
+            return
+        }
+        let location = CLLocation(latitude: latitude, longitude: longitude)
+        guard let request = MKReverseGeocodingRequest(location: location) else {
+            return
+        }
+        do {
+            let mapItems = try await request.mapItems
+            guard !Task.isCancelled, let first = mapItems.first else {
+                return
+            }
+            resolvedPlaceName =
+                first.address?.shortAddress
+                ?? first.addressRepresentations?.cityWithContext
+                ?? first.address?.fullAddress
+                ?? first.name
+        } catch {
+            // 相机 Wi-Fi 无外网时静默回退为纯经纬度展示，不打扰用户。
+        }
+    }
+
+    private func openInAppleMaps(latitude: Double, longitude: Double) {
+        let location = CLLocation(latitude: latitude, longitude: longitude)
+        let mapItem = MKMapItem(location: location, address: nil)
+        mapItem.name = resolvedPlaceName ?? displayFileName
+        mapItem.openInMaps()
+    }
+}
+
 /// 单页全屏图片容器：首帧直接展示已缓存缩略图以保证过渡无缝衔接，仅在成为当前页时拉取高清版本。
 private struct PreviewPhotoPageView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
@@ -730,6 +1245,7 @@ private struct PreviewPhotoPageView: View {
     let item: CameraGalleryItem
     let isBurstFrame: Bool
     let isActive: Bool
+    let isInfoPresented: Bool
     let originalRequestToken: Int
     let dragOffset: CGSize
     let dragScale: CGFloat
@@ -737,8 +1253,8 @@ private struct PreviewPhotoPageView: View {
     let onImageChanged: (UIImage) -> Void
     let onSourceChanged: (PreviewImageSource) -> Void
     let onUpgradingChanged: (Bool) -> Void
-    let onDismissPanChanged: (CGSize) -> Void
-    let onDismissPanEnded: (CGSize, CGPoint) -> Void
+    let onVerticalPanChanged: (PhotoVerticalPanMode, CGSize) -> Void
+    let onVerticalPanEnded: (PhotoVerticalPanMode, CGSize, CGPoint) -> Void
 
     @State private var image: UIImage?
     @State private var imageSource: PreviewImageSource = .thumbnail
@@ -756,9 +1272,10 @@ private struct PreviewPhotoPageView: View {
             if let displayImage {
                 ZoomablePhotoView(
                     image: displayImage,
+                    isInfoPresented: isInfoPresented,
                     onSingleTap: onSingleTap,
-                    onDismissPanChanged: onDismissPanChanged,
-                    onDismissPanEnded: onDismissPanEnded
+                    onVerticalPanChanged: onVerticalPanChanged,
+                    onVerticalPanEnded: onVerticalPanEnded
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scaleEffect(dragScale, anchor: .center)
@@ -939,20 +1456,23 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     ) {}
 }
 
-/// 通用双指缩放、双击放大与未放大状态下拉退场容器：
+/// 通用双指缩放、双击放大与未放大状态双向纵向拖拽容器：
 /// - 未放大时关闭 `UIScrollView` 单指滚动，横向滑动直接交给外层 `TabView(.page)`；
-/// - 内置 `UIPanGestureRecognizer` 仅在未放大且明显向下滑动时接管手势，并在屏幕坐标系读取位移与速度，避免自身缩放平移引发抖动。
+/// - 内置 `UIPanGestureRecognizer` 仅在未放大且明显纵向滑动时接管手势，并在手势开始时锁定意图
+///   （向下关闭照片 / 向上呼出信息面板 / 展开状态下向下收起信息面板），全程在屏幕坐标系读取位移与速度。
 struct ZoomablePhotoView: UIViewRepresentable {
     let image: UIImage
+    var isInfoPresented: Bool = false
     var onSingleTap: (() -> Void)?
-    var onDismissPanChanged: ((CGSize) -> Void)?
-    var onDismissPanEnded: ((CGSize, CGPoint) -> Void)?
+    var onVerticalPanChanged: ((PhotoVerticalPanMode, CGSize) -> Void)?
+    var onVerticalPanEnded: ((PhotoVerticalPanMode, CGSize, CGPoint) -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            isInfoPresented: isInfoPresented,
             onSingleTap: onSingleTap,
-            onDismissPanChanged: onDismissPanChanged,
-            onDismissPanEnded: onDismissPanEnded
+            onVerticalPanChanged: onVerticalPanChanged,
+            onVerticalPanEnded: onVerticalPanEnded
         )
     }
 
@@ -1000,25 +1520,26 @@ struct ZoomablePhotoView: UIViewRepresentable {
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
 
-        let dismissPan = UIPanGestureRecognizer(
+        let verticalPan = UIPanGestureRecognizer(
             target: context.coordinator,
-            action: #selector(Coordinator.handleDismissPan(_:))
+            action: #selector(Coordinator.handleVerticalPan(_:))
         )
-        dismissPan.maximumNumberOfTouches = 1
-        dismissPan.delegate = context.coordinator
-        context.coordinator.dismissPanGesture = dismissPan
+        verticalPan.maximumNumberOfTouches = 1
+        verticalPan.delegate = context.coordinator
+        context.coordinator.verticalPanGesture = verticalPan
 
         scrollView.addGestureRecognizer(doubleTap)
         scrollView.addGestureRecognizer(singleTap)
-        scrollView.addGestureRecognizer(dismissPan)
+        scrollView.addGestureRecognizer(verticalPan)
 
         return scrollView
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
+        context.coordinator.isInfoPresented = isInfoPresented
         context.coordinator.onSingleTap = onSingleTap
-        context.coordinator.onDismissPanChanged = onDismissPanChanged
-        context.coordinator.onDismissPanEnded = onDismissPanEnded
+        context.coordinator.onVerticalPanChanged = onVerticalPanChanged
+        context.coordinator.onVerticalPanEnded = onVerticalPanEnded
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
             scrollView.setZoomScale(1, animated: false)
@@ -1029,19 +1550,23 @@ struct ZoomablePhotoView: UIViewRepresentable {
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         weak var imageView: UIImageView?
         weak var scrollView: UIScrollView?
-        weak var dismissPanGesture: UIPanGestureRecognizer?
+        weak var verticalPanGesture: UIPanGestureRecognizer?
+        var isInfoPresented: Bool
+        var activePanMode: PhotoVerticalPanMode?
         var onSingleTap: (() -> Void)?
-        var onDismissPanChanged: ((CGSize) -> Void)?
-        var onDismissPanEnded: ((CGSize, CGPoint) -> Void)?
+        var onVerticalPanChanged: ((PhotoVerticalPanMode, CGSize) -> Void)?
+        var onVerticalPanEnded: ((PhotoVerticalPanMode, CGSize, CGPoint) -> Void)?
 
         init(
+            isInfoPresented: Bool,
             onSingleTap: (() -> Void)?,
-            onDismissPanChanged: ((CGSize) -> Void)?,
-            onDismissPanEnded: ((CGSize, CGPoint) -> Void)?
+            onVerticalPanChanged: ((PhotoVerticalPanMode, CGSize) -> Void)?,
+            onVerticalPanEnded: ((PhotoVerticalPanMode, CGSize, CGPoint) -> Void)?
         ) {
+            self.isInfoPresented = isInfoPresented
             self.onSingleTap = onSingleTap
-            self.onDismissPanChanged = onDismissPanChanged
-            self.onDismissPanEnded = onDismissPanEnded
+            self.onVerticalPanChanged = onVerticalPanChanged
+            self.onVerticalPanEnded = onVerticalPanEnded
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -1053,22 +1578,29 @@ struct ZoomablePhotoView: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard gestureRecognizer === dismissPanGesture,
+            guard gestureRecognizer === verticalPanGesture,
                   let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let scrollView else {
                 return true
             }
-            // 放大查看细节时不拦截下拉，交回 UIScrollView 平移。
+            // 放大查看细节时不拦截纵向拖拽，交回 UIScrollView 平移。
             guard scrollView.zoomScale <= 1.01 else {
                 return false
             }
             let referenceView = scrollView.window ?? scrollView
             let velocity = pan.velocity(in: referenceView)
-            // 仅接管明显向下的单指拖拽，横向滑动直接放行给 TabView(.page) 切图。
-            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.15
+            // 横向滑动直接放行给 TabView(.page) 切图。
+            guard abs(velocity.y) > abs(velocity.x) * 1.15 else {
+                return false
+            }
+            if isInfoPresented {
+                // 信息面板展开时，仅接管向下拖拽以收起信息面板。
+                return velocity.y > 0
+            }
+            return velocity.y != 0
         }
 
-        @objc func handleDismissPan(_ gesture: UIPanGestureRecognizer) {
+        @objc func handleVerticalPan(_ gesture: UIPanGestureRecognizer) {
             guard let scrollView else {
                 return
             }
@@ -1077,13 +1609,36 @@ struct ZoomablePhotoView: UIViewRepresentable {
             let translation = CGSize(width: rawTranslation.x, height: rawTranslation.y)
 
             switch gesture.state {
-            case .began, .changed:
-                onDismissPanChanged?(translation)
-            case .ended:
+            case .began:
                 let velocity = gesture.velocity(in: referenceView)
-                onDismissPanEnded?(translation, velocity)
+                let mode: PhotoVerticalPanMode
+                if isInfoPresented {
+                    mode = .closeInfo
+                } else if velocity.y < 0 {
+                    mode = .openInfo
+                } else {
+                    mode = .dismissPhoto
+                }
+                activePanMode = mode
+                onVerticalPanChanged?(mode, translation)
+            case .changed:
+                guard let mode = activePanMode else {
+                    return
+                }
+                onVerticalPanChanged?(mode, translation)
+            case .ended:
+                guard let mode = activePanMode else {
+                    return
+                }
+                activePanMode = nil
+                let velocity = gesture.velocity(in: referenceView)
+                onVerticalPanEnded?(mode, translation, velocity)
             case .cancelled, .failed:
-                onDismissPanEnded?(.zero, .zero)
+                guard let mode = activePanMode else {
+                    return
+                }
+                activePanMode = nil
+                onVerticalPanEnded?(mode, .zero, .zero)
             default:
                 break
             }
@@ -1095,6 +1650,10 @@ struct ZoomablePhotoView: UIViewRepresentable {
 
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
             guard let scrollView, let imageView else {
+                return
+            }
+            if isInfoPresented {
+                onSingleTap?()
                 return
             }
             if scrollView.zoomScale > 1.05 {

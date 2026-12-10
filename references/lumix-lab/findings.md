@@ -369,9 +369,10 @@ beta.10 真机日志确认 `AppInfo` / `Uuid`（32 位）/ `FriendlyName=iPhone`
 
 ### 9.5 `media/gallery/info` 与 `media/burst/info` 响应字段核对
 
-- **【静态】** `GalleryInfoResponseBean.java:19-103`：
+- **【静态】** `GalleryInfoResponseBean.java:19-103`、`CameraGalleryActivity.java:536`、`h6/InterfaceC2329a.java`：
   - `DataList` 中文件名为 `OriginalFileName`，体积为 `Size` 与 `RawSize`；**不存在** `FileName`、`FileSize`、`BurstId`、`ThumbnailCategory` 字段。
-  - 另含 `Orientation`、`DateWithMs`、`Resolution`、`BitRate`、`HiresoMode`、`Synthesis`、`Time` 等元数据字段。
+  - 另含 `Orientation`、`DateWithMs`（格式 `yyyyMMddHHmmssSSS`，见 `CameraGalleryActivity.java:536` 与 `C1559v.java:160`）、`Resolution`、`PhotoStyle`、`RealTimeLutName`、`RealTimeLutName2`、`BitRate`、`HiresoMode`、`Synthesis`、`Time` 等元数据字段。
+  - **反例**：相机 HTTPS 接口（`InterfaceC2329a.java`）**没有**独立的 EXIF / 镜头 / GPS 查询端点；详细 EXIF（镜头、焦距、ISO、光圈、快门、曝光补偿、GPS）仅存于图像文件本身，预览阶段可通过 `POST media/image` 携带 `Range` 头仅拉取文件头字节（如 128 KiB / RAW 256 KiB）解析。
 - **【静态】** `BurstInfoResponseBean.java:22-70`、`com/panasonic/jp/lumixlab/util/E.java:73-100`：
   - 连拍帧数组位于 `Data.DataList`，其中每个元素包含 `BurstId`、`OriginalFileName`、`Size`、`RawSize`、`Date`、`DateWithMs`、`Orientation`，而 `Type` 位于上层 `Data.Type`；
   - 连拍元素自身**不声明** `ImageId` 字段，由客户端从父级连拍条目继承 `imageId` 与 `type`（`E.java:81-82`），并以 `BurstId` 唯一区分各帧。

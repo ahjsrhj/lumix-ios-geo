@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 
 /// 相机媒体类型（对齐 `h6/InterfaceC2329a.java` 与 `LlcService.java`）。
 enum CameraMediaType: Int, Codable, Equatable, CaseIterable {
@@ -82,13 +83,24 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
     let rawSize: Int?
     let rating: Int?
     let date: String?
+    /// LUMIX Lab 协议对应 `DateWithMs`（格式 `yyyyMMddHHmmssSSS`）。
+    let dateWithMs: String?
     let burstCount: Int?
     let burstType: Int?
     let burstID: String?
     let thumbnailCategory: Int?
     let orientation: Int?
-    /// LUMIX Lab 协议对应 `Resolution`（如 `"6000x4000"`），用于瀑布流预估正立宽高比。
+    /// LUMIX Lab 协议对应 `Resolution`（如 `"6000x4000"`），用于估算正立宽高比与像素数。
     let resolution: String?
+    /// LUMIX Lab 协议对应 `PhotoStyle`（如 `"REAL TIME LUT"` / `"Standard"`）。
+    let photoStyle: String?
+    /// LUMIX Lab 协议对应 `RealTimeLutName` / `RealTimeLutName2`。
+    let realTimeLutName: String?
+    let realTimeLutName2: String?
+    /// 视频时长文本（协议字段 `Time`）。
+    let durationText: String?
+    /// 视频码率（协议字段 `BitRate`）。
+    let bitRate: Int?
 
     var id: String { imageID }
 
@@ -105,17 +117,22 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         Self.aspectRatio(fromResolution: resolution, orientation: orientation)
     }
 
-    static func aspectRatio(
+    /// 解析 `Resolution` 与 `Orientation` 后的正立像素尺寸（宽 × 高）。
+    var uprightPixelDimensions: (width: Int, height: Int)? {
+        Self.pixelDimensions(fromResolution: resolution, orientation: orientation)
+    }
+
+    static func pixelDimensions(
         fromResolution resolution: String?,
         orientation: Int?
-    ) -> CGFloat? {
+    ) -> (width: Int, height: Int)? {
         guard let resolution else {
             return nil
         }
         let parts = resolution
             .lowercased()
             .split(separator: "x")
-            .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         guard parts.count == 2, parts[0] > 0, parts[1] > 0 else {
             return nil
         }
@@ -125,7 +142,20 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         if let orientation, (5...8).contains(orientation) {
             swap(&width, &height)
         }
-        return CGFloat(width / height)
+        return (width, height)
+    }
+
+    static func aspectRatio(
+        fromResolution resolution: String?,
+        orientation: Int?
+    ) -> CGFloat? {
+        guard let dimensions = pixelDimensions(
+            fromResolution: resolution,
+            orientation: orientation
+        ) else {
+            return nil
+        }
+        return CGFloat(Double(dimensions.width) / Double(dimensions.height))
     }
 
     var mediaType: CameraMediaType? {
@@ -152,7 +182,13 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         thumbnailCategory: Int?,
         rawSize: Int? = nil,
         orientation: Int? = nil,
-        resolution: String? = nil
+        resolution: String? = nil,
+        dateWithMs: String? = nil,
+        photoStyle: String? = nil,
+        realTimeLutName: String? = nil,
+        realTimeLutName2: String? = nil,
+        durationText: String? = nil,
+        bitRate: Int? = nil
     ) {
         self.imageID = imageID
         self.fileName = fileName
@@ -161,12 +197,18 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         self.rawSize = rawSize
         self.rating = rating
         self.date = date
+        self.dateWithMs = dateWithMs
         self.burstCount = burstCount
         self.burstType = burstType
         self.burstID = burstID
         self.thumbnailCategory = thumbnailCategory
         self.orientation = orientation
         self.resolution = resolution
+        self.photoStyle = photoStyle
+        self.realTimeLutName = realTimeLutName
+        self.realTimeLutName2 = realTimeLutName2
+        self.durationText = durationText
+        self.bitRate = bitRate
     }
 
     enum CodingKeys: String, CodingKey {
@@ -179,12 +221,18 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         case rawSize = "RawSize"
         case rating = "Rating"
         case date = "Date"
+        case dateWithMs = "DateWithMs"
         case burstCount = "BurstCount"
         case burstType = "BurstType"
         case burstID = "BurstId"
         case thumbnailCategory = "ThumbnailCategory"
         case orientation = "Orientation"
         case resolution = "Resolution"
+        case photoStyle = "PhotoStyle"
+        case realTimeLutName = "RealTimeLutName"
+        case realTimeLutName2 = "RealTimeLutName2"
+        case durationText = "Time"
+        case bitRate = "BitRate"
     }
 
     init(from decoder: Decoder) throws {
@@ -200,12 +248,18 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         rawSize = try container.decodeIfPresent(Int.self, forKey: .rawSize)
         rating = try container.decodeIfPresent(Int.self, forKey: .rating)
         date = try container.decodeIfPresent(String.self, forKey: .date)
+        dateWithMs = try container.decodeIfPresent(String.self, forKey: .dateWithMs)
         burstCount = try container.decodeIfPresent(Int.self, forKey: .burstCount)
         burstType = try container.decodeIfPresent(Int.self, forKey: .burstType)
         burstID = try container.decodeIfPresent(String.self, forKey: .burstID)
         thumbnailCategory = try container.decodeIfPresent(Int.self, forKey: .thumbnailCategory)
         orientation = try container.decodeIfPresent(Int.self, forKey: .orientation)
         resolution = try container.decodeIfPresent(String.self, forKey: .resolution)
+        photoStyle = try container.decodeIfPresent(String.self, forKey: .photoStyle)
+        realTimeLutName = try container.decodeIfPresent(String.self, forKey: .realTimeLutName)
+        realTimeLutName2 = try container.decodeIfPresent(String.self, forKey: .realTimeLutName2)
+        durationText = try container.decodeIfPresent(String.self, forKey: .durationText)
+        bitRate = try container.decodeIfPresent(Int.self, forKey: .bitRate)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -217,12 +271,18 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
         try container.encodeIfPresent(rawSize, forKey: .rawSize)
         try container.encodeIfPresent(rating, forKey: .rating)
         try container.encodeIfPresent(date, forKey: .date)
+        try container.encodeIfPresent(dateWithMs, forKey: .dateWithMs)
         try container.encodeIfPresent(burstCount, forKey: .burstCount)
         try container.encodeIfPresent(burstType, forKey: .burstType)
         try container.encodeIfPresent(burstID, forKey: .burstID)
         try container.encodeIfPresent(thumbnailCategory, forKey: .thumbnailCategory)
         try container.encodeIfPresent(orientation, forKey: .orientation)
         try container.encodeIfPresent(resolution, forKey: .resolution)
+        try container.encodeIfPresent(photoStyle, forKey: .photoStyle)
+        try container.encodeIfPresent(realTimeLutName, forKey: .realTimeLutName)
+        try container.encodeIfPresent(realTimeLutName2, forKey: .realTimeLutName2)
+        try container.encodeIfPresent(durationText, forKey: .durationText)
+        try container.encodeIfPresent(bitRate, forKey: .bitRate)
     }
 
     /// 按目标下载请求计算预期字节数（对齐 LUMIX Lab `ImageRequestBean.getUnNullSize`）：
@@ -534,6 +594,7 @@ struct CameraBurstFrame: Codable, Equatable {
     let rawSize: Int?
     let rating: Int?
     let date: String?
+    let dateWithMs: String?
     let burstID: String?
     let orientation: Int?
 
@@ -547,6 +608,7 @@ struct CameraBurstFrame: Codable, Equatable {
         case rawSize = "RawSize"
         case rating = "Rating"
         case date = "Date"
+        case dateWithMs = "DateWithMs"
         case burstID = "BurstId"
         case orientation = "Orientation"
     }
@@ -564,6 +626,7 @@ struct CameraBurstFrame: Codable, Equatable {
         rawSize = try container.decodeIfPresent(Int.self, forKey: .rawSize)
         rating = try container.decodeIfPresent(Int.self, forKey: .rating)
         date = try container.decodeIfPresent(String.self, forKey: .date)
+        dateWithMs = try container.decodeIfPresent(String.self, forKey: .dateWithMs)
         burstID = try container.decodeIfPresent(String.self, forKey: .burstID)
         orientation = try container.decodeIfPresent(Int.self, forKey: .orientation)
     }
@@ -577,6 +640,7 @@ struct CameraBurstFrame: Codable, Equatable {
         try container.encodeIfPresent(rawSize, forKey: .rawSize)
         try container.encodeIfPresent(rating, forKey: .rating)
         try container.encodeIfPresent(date, forKey: .date)
+        try container.encodeIfPresent(dateWithMs, forKey: .dateWithMs)
         try container.encodeIfPresent(burstID, forKey: .burstID)
         try container.encodeIfPresent(orientation, forKey: .orientation)
     }
@@ -623,7 +687,8 @@ struct CameraBurstInfoResponse: Codable, Equatable {
                 burstID: frame.burstID,
                 thumbnailCategory: nil,
                 rawSize: frame.rawSize,
-                orientation: frame.orientation
+                orientation: frame.orientation,
+                dateWithMs: frame.dateWithMs
             )
         }
     }
@@ -785,5 +850,404 @@ enum CameraGalleryFilter: Equatable {
         case .rating:
             return true
         }
+    }
+}
+
+/// 照片 EXIF / TIFF / GPS 与相机列表元数据的统一结构（用于仿 iOS 相册图片信息面板）。
+struct CameraPhotoMetadata: Equatable, Sendable {
+    var captureDate: Date?
+    var cameraMake: String?
+    var cameraModel: String?
+    var lensModel: String?
+    var pixelWidth: Int?
+    var pixelHeight: Int?
+    var iso: Int?
+    var focalLengthMM: Double?
+    var focalLength35mm: Int?
+    var exposureBiasEV: Double?
+    var fNumber: Double?
+    var exposureTimeSeconds: Double?
+    var latitude: Double?
+    var longitude: Double?
+    var altitudeMeters: Double?
+    var didProbeImageHeader: Bool = false
+
+    /// 是否已拿到镜头、曝光或 GPS 等深度 EXIF 字段。
+    var hasDetailedEXIF: Bool {
+        lensModel != nil
+            || iso != nil
+            || fNumber != nil
+            || exposureTimeSeconds != nil
+            || focalLengthMM != nil
+            || latitude != nil
+    }
+
+    var hasCoordinates: Bool {
+        guard let latitude, let longitude else {
+            return false
+        }
+        return latitude.isFinite && longitude.isFinite
+            && (-90...90).contains(latitude)
+            && (-180...180).contains(longitude)
+    }
+
+    /// 合并来自 EXIF 的深度信息与来自 `media/gallery/info` / BLE 相机信息的兜底值。
+    func merged(
+        with item: CameraGalleryItem,
+        fallbackCameraModel: String?
+    ) -> CameraPhotoMetadata {
+        var result = self
+        if result.captureDate == nil {
+            result.captureDate = Self.parseDateString(item.dateWithMs ?? item.date)
+        }
+        if let dims = item.uprightPixelDimensions {
+            let currentPixels = (result.pixelWidth ?? 0) * (result.pixelHeight ?? 0)
+            if currentPixels < dims.width * dims.height {
+                result.pixelWidth = dims.width
+                result.pixelHeight = dims.height
+            }
+        }
+        if result.cameraModel == nil, let fallbackCameraModel, !fallbackCameraModel.isEmpty {
+            result.cameraModel = fallbackCameraModel
+        }
+        return result
+    }
+
+    /// 将已有 EXIF 与更晚解析出的完整 EXIF 合并（非空覆盖空）。
+    func merging(_ newer: CameraPhotoMetadata) -> CameraPhotoMetadata {
+        CameraPhotoMetadata(
+            captureDate: newer.captureDate ?? captureDate,
+            cameraMake: newer.cameraMake ?? cameraMake,
+            cameraModel: newer.cameraModel ?? cameraModel,
+            lensModel: newer.lensModel ?? lensModel,
+            pixelWidth: newer.pixelWidth ?? pixelWidth,
+            pixelHeight: newer.pixelHeight ?? pixelHeight,
+            iso: newer.iso ?? iso,
+            focalLengthMM: newer.focalLengthMM ?? focalLengthMM,
+            focalLength35mm: newer.focalLength35mm ?? focalLength35mm,
+            exposureBiasEV: newer.exposureBiasEV ?? exposureBiasEV,
+            fNumber: newer.fNumber ?? fNumber,
+            exposureTimeSeconds: newer.exposureTimeSeconds ?? exposureTimeSeconds,
+            latitude: newer.latitude ?? latitude,
+            longitude: newer.longitude ?? longitude,
+            altitudeMeters: newer.altitudeMeters ?? altitudeMeters,
+            didProbeImageHeader: didProbeImageHeader || newer.didProbeImageHeader
+        )
+    }
+
+    // MARK: - 展示文案格式化（对齐 iOS 相册）
+
+    /// 如 `"2026年11月29日 星期日 15:41"`。
+    var formattedDateText: String? {
+        guard let captureDate else {
+            return nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日 EEEE HH:mm"
+        return formatter.string(from: captureDate)
+    }
+
+    /// 如 `"Panasonic DC-S9"`。
+    var cameraDisplayName: String? {
+        let make = cameraMake?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = cameraModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (make?.isEmpty == false ? make : nil, model?.isEmpty == false ? model : nil) {
+        case let (make?, model?):
+            if model.localizedCaseInsensitiveContains(make) {
+                return model
+            }
+            return "\(make) \(model)"
+        case let (nil, model?):
+            if model.uppercased().hasPrefix("DC-") || model.uppercased().hasPrefix("DMC-") {
+                return "Panasonic \(model)"
+            }
+            return model
+        case let (make?, nil):
+            return make
+        case (nil, nil):
+            return nil
+        }
+    }
+
+    /// 如 `"24 MP"`。
+    var megapixelsText: String? {
+        guard let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 else {
+            return nil
+        }
+        let mp = Double(pixelWidth * pixelHeight) / 1_000_000.0
+        guard mp >= 0.5 else {
+            return nil
+        }
+        return "\(Int(mp.rounded())) MP"
+    }
+
+    /// 如 `"4000 × 6000"`。
+    var dimensionsText: String? {
+        guard let pixelWidth, let pixelHeight, pixelWidth > 0, pixelHeight > 0 else {
+            return nil
+        }
+        return "\(pixelWidth) × \(pixelHeight)"
+    }
+
+    var isoText: String? {
+        guard let iso, iso > 0 else {
+            return nil
+        }
+        return "ISO \(iso)"
+    }
+
+    var focalLengthText: String? {
+        let value = focalLengthMM ?? focalLength35mm.map(Double.init)
+        guard let value, value > 0 else {
+            return nil
+        }
+        return "\(Self.trimDecimal(value)) mm"
+    }
+
+    var exposureBiasText: String? {
+        guard let exposureBiasEV, exposureBiasEV.isFinite else {
+            return nil
+        }
+        let rounded = (exposureBiasEV * 10).rounded() / 10
+        if abs(rounded) < 0.05 {
+            return "0 ev"
+        }
+        let sign = rounded > 0 ? "+" : ""
+        return "\(sign)\(Self.trimDecimal(rounded)) ev"
+    }
+
+    var apertureText: String? {
+        guard let fNumber, fNumber > 0 else {
+            return nil
+        }
+        return "ƒ\(Self.trimDecimal(fNumber))"
+    }
+
+    var shutterSpeedText: String? {
+        guard let exposureTimeSeconds, exposureTimeSeconds > 0 else {
+            return nil
+        }
+        if exposureTimeSeconds >= 0.5 {
+            return "\(Self.trimDecimal(exposureTimeSeconds)) s"
+        }
+        let denominator = max(1, Int((1.0 / exposureTimeSeconds).rounded()))
+        return "1/\(denominator) s"
+    }
+
+    var formattedCoordinatesText: String? {
+        guard let latitude, let longitude, hasCoordinates else {
+            return nil
+        }
+        let latHemisphere = latitude >= 0 ? "N" : "S"
+        let lonHemisphere = longitude >= 0 ? "E" : "W"
+        return String(
+            format: "%.5f° %@, %.5f° %@",
+            abs(latitude),
+            latHemisphere,
+            abs(longitude),
+            lonHemisphere
+        )
+    }
+
+    var formattedAltitudeText: String? {
+        guard let altitudeMeters, altitudeMeters.isFinite else {
+            return nil
+        }
+        return String(format: "海拔 %.0f m", altitudeMeters)
+    }
+
+    /// 5 格底部曝光条数据（ISO / 焦距 / 曝光补偿 / 光圈 / 快门）。
+    var exposureBadges: [String] {
+        [isoText, focalLengthText, exposureBiasText, apertureText, shutterSpeedText]
+            .compactMap { $0 }
+    }
+
+    private static func trimDecimal(_ value: Double) -> String {
+        let rounded = (value * 10).rounded() / 10
+        if abs(rounded.rounded() - rounded) < 0.01 {
+            return String(Int(rounded.rounded()))
+        }
+        return String(format: "%.1f", rounded)
+    }
+
+    // MARK: - ImageIO EXIF / TIFF / GPS 解析
+
+    /// 从内存图像或文件头前缀字节中解析 EXIF / TIFF / ExifAux / GPS 字典（无需完整文件体）。
+    static func parse(
+        fromImageData data: Data,
+        fallbackOrientation: Int? = nil,
+        includeImagePixelDimensions: Bool = true
+    ) -> CameraPhotoMetadata? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        return parse(
+            fromProperties: properties,
+            fallbackOrientation: fallbackOrientation,
+            includeImagePixelDimensions: includeImagePixelDimensions
+        )
+    }
+
+    /// 从本地图像文件解析 EXIF / TIFF / ExifAux / GPS 字典。
+    static func parse(
+        fromFileURL url: URL,
+        fallbackOrientation: Int? = nil,
+        includeImagePixelDimensions: Bool = true
+    ) -> CameraPhotoMetadata? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return nil
+        }
+        return parse(
+            fromProperties: properties,
+            fallbackOrientation: fallbackOrientation,
+            includeImagePixelDimensions: includeImagePixelDimensions
+        )
+    }
+
+    static func parse(
+        fromProperties properties: [CFString: Any],
+        fallbackOrientation: Int? = nil,
+        includeImagePixelDimensions: Bool = true
+    ) -> CameraPhotoMetadata {
+        let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let exifAux = properties[kCGImagePropertyExifAuxDictionary] as? [CFString: Any] ?? [:]
+        let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+
+        let make = cleanedString(tiff[kCGImagePropertyTIFFMake])
+        let model = cleanedString(tiff[kCGImagePropertyTIFFModel])
+        let lensModel = cleanedString(exif[kCGImagePropertyExifLensModel])
+            ?? cleanedString(exifAux[kCGImagePropertyExifAuxLensModel])
+
+        let dateRaw = cleanedString(exif[kCGImagePropertyExifDateTimeOriginal])
+            ?? cleanedString(exif[kCGImagePropertyExifDateTimeDigitized])
+            ?? cleanedString(tiff[kCGImagePropertyTIFFDateTime])
+        let captureDate = parseDateString(dateRaw)
+
+        let rawOrientation = intValue(properties[kCGImagePropertyOrientation])
+            ?? intValue(tiff[kCGImagePropertyTIFFOrientation])
+            ?? fallbackOrientation
+        var width = intValue(exif[kCGImagePropertyExifPixelXDimension])
+            ?? (includeImagePixelDimensions ? intValue(properties[kCGImagePropertyPixelWidth]) : nil)
+        var height = intValue(exif[kCGImagePropertyExifPixelYDimension])
+            ?? (includeImagePixelDimensions ? intValue(properties[kCGImagePropertyPixelHeight]) : nil)
+        if let rawOrientation, (5...8).contains(rawOrientation), let w = width, let h = height {
+            width = h
+            height = w
+        }
+
+        let iso: Int? = {
+            if let isoArray = exif[kCGImagePropertyExifISOSpeedRatings] as? [Any],
+               let first = isoArray.first {
+                return intValue(first)
+            }
+            return intValue(exif[kCGImagePropertyExifISOSpeedRatings])
+        }()
+
+        let focalLength = doubleValue(exif[kCGImagePropertyExifFocalLength])
+        let focalLength35 = intValue(exif[kCGImagePropertyExifFocalLenIn35mmFilm])
+        let exposureBias = doubleValue(exif[kCGImagePropertyExifExposureBiasValue])
+        let fNumber = doubleValue(exif[kCGImagePropertyExifFNumber])
+        let exposureTime = doubleValue(exif[kCGImagePropertyExifExposureTime])
+
+        var latitude = doubleValue(gps[kCGImagePropertyGPSLatitude])
+        if let lat = latitude,
+           let latRef = cleanedString(gps[kCGImagePropertyGPSLatitudeRef])?.uppercased(),
+           latRef == "S" {
+            latitude = -abs(lat)
+        }
+        var longitude = doubleValue(gps[kCGImagePropertyGPSLongitude])
+        if let lon = longitude,
+           let lonRef = cleanedString(gps[kCGImagePropertyGPSLongitudeRef])?.uppercased(),
+           lonRef == "W" {
+            longitude = -abs(lon)
+        }
+        var altitude = doubleValue(gps[kCGImagePropertyGPSAltitude])
+        if let alt = altitude, intValue(gps[kCGImagePropertyGPSAltitudeRef]) == 1 {
+            altitude = -abs(alt)
+        }
+
+        return CameraPhotoMetadata(
+            captureDate: captureDate,
+            cameraMake: make,
+            cameraModel: model,
+            lensModel: lensModel,
+            pixelWidth: width,
+            pixelHeight: height,
+            iso: iso,
+            focalLengthMM: focalLength,
+            focalLength35mm: focalLength35,
+            exposureBiasEV: exposureBias,
+            fNumber: fNumber,
+            exposureTimeSeconds: exposureTime,
+            latitude: latitude,
+            longitude: longitude,
+            altitudeMeters: altitude
+        )
+    }
+
+    /// 兼容 EXIF（`yyyy:MM:dd HH:mm:ss`）与 LUMIX Lab 列表时间（`yyyyMMddHHmmssSSS` / `yyyyMMddHHmmss` 等）。
+    static func parseDateString(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let formats = [
+            "yyyy:MM:dd HH:mm:ss",
+            "yyyyMMddHHmmssSSS",
+            "yyyyMMddHHmmss",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy/MM/dd HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyyMMdd"
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: trimmed) {
+                return date
+            }
+        }
+        return ISO8601DateFormatter().date(from: trimmed)
+    }
+
+    private static func cleanedString(_ value: Any?) -> String? {
+        guard let str = value as? String else {
+            return nil
+        }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func intValue(_ value: Any?) -> Int? {
+        if let intVal = value as? Int {
+            return intVal
+        }
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        if let str = value as? String {
+            return Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private static func doubleValue(_ value: Any?) -> Double? {
+        if let doubleVal = value as? Double {
+            return doubleVal
+        }
+        if let number = value as? NSNumber {
+            return number.doubleValue
+        }
+        if let str = value as? String {
+            return Double(str.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
     }
 }

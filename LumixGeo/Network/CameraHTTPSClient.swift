@@ -367,6 +367,28 @@ final class CameraHTTPSClient: NSObject, @unchecked Sendable {
         )
     }
 
+    /// 仅读取原图文件头字节（默认 128 KiB），用于在不下载整包原图的前提下快速提取 EXIF / GPS 元数据。
+    func fetchImageHeader(
+        _ request: CameraDownloadRequest,
+        maxBytes: Int = 131_072
+    ) async throws -> Data {
+        let body = try encoder.encode(
+            CameraImageRequest(
+                imageID: request.imageID,
+                type: request.type.rawValue,
+                imageSize: request.imageSize.rawValue,
+                burstID: request.burstID
+            )
+        )
+        let endByte = max(0, maxBytes - 1)
+        return try await postBinary(
+            path: "media/image",
+            body: body,
+            range: 0...endByte,
+            contentType: "application/octet-stream"
+        )
+    }
+
     /// 流式 / Range 分块下载到临时文件，返回实际写入字节数（避免整包滞留内存）。
     ///
     /// - Parameters:

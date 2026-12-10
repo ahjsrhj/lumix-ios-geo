@@ -1,4 +1,5 @@
 import CoreGraphics
+import ImageIO
 import XCTest
 
 final class LumixCodecTests: XCTestCase {
@@ -859,6 +860,103 @@ final class LumixCodecTests: XCTestCase {
         let untouched = CameraThumbnailCropper.trimLetterboxBars(from: darkImage)
         XCTAssertEqual(untouched.width, 160)
         XCTAssertEqual(untouched.height, 120)
+    }
+
+    func testPhotoMetadataParsesEXIFAndGPSProperties() throws {
+        let properties: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFMake: "Panasonic",
+                kCGImagePropertyTIFFModel: "DC-S9"
+            ] as [CFString: Any],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: "2026:11:29 15:41:00",
+                kCGImagePropertyExifLensModel: "TTARTISAN 75F2 L",
+                kCGImagePropertyExifPixelXDimension: 6000,
+                kCGImagePropertyExifPixelYDimension: 4000,
+                kCGImagePropertyExifISOSpeedRatings: [320],
+                kCGImagePropertyExifFocalLength: 75.0,
+                kCGImagePropertyExifExposureBiasValue: 0.0,
+                kCGImagePropertyExifFNumber: 2.0,
+                kCGImagePropertyExifExposureTime: 0.004
+            ] as [CFString: Any],
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 32.05812,
+                kCGImagePropertyGPSLatitudeRef: "N",
+                kCGImagePropertyGPSLongitude: 118.84231,
+                kCGImagePropertyGPSLongitudeRef: "E",
+                kCGImagePropertyGPSAltitude: 45.0,
+                kCGImagePropertyGPSAltitudeRef: 0
+            ] as [CFString: Any]
+        ]
+
+        let meta = CameraPhotoMetadata.parse(fromProperties: properties)
+        XCTAssertTrue(meta.hasDetailedEXIF)
+        XCTAssertTrue(meta.hasCoordinates)
+        XCTAssertEqual(meta.cameraDisplayName, "Panasonic DC-S9")
+        XCTAssertEqual(meta.lensModel, "TTARTISAN 75F2 L")
+        XCTAssertEqual(meta.pixelWidth, 4000)
+        XCTAssertEqual(meta.pixelHeight, 6000)
+        XCTAssertEqual(meta.megapixelsText, "24 MP")
+        XCTAssertEqual(meta.dimensionsText, "4000 × 6000")
+        XCTAssertEqual(meta.exposureBadges, ["ISO 320", "75 mm", "0 ev", "ƒ2", "1/250 s"])
+        XCTAssertEqual(meta.latitude ?? 0, 32.05812, accuracy: 0.00001)
+        XCTAssertEqual(meta.longitude ?? 0, 118.84231, accuracy: 0.00001)
+        XCTAssertEqual(meta.formattedAltitudeText, "海拔 45 m")
+        XCTAssertNotNil(meta.captureDate)
+    }
+
+    func testPhotoMetadataParsesSouthernWesternGPSAndDateWithMsFallback() throws {
+        let properties: [CFString: Any] = [
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifExposureTime: 1.5,
+                kCGImagePropertyExifExposureBiasValue: -0.7,
+                kCGImagePropertyExifFNumber: 2.8
+            ] as [CFString: Any],
+            kCGImagePropertyExifAuxDictionary: [
+                kCGImagePropertyExifAuxLensModel: "LUMIX S 20-60/F3.5-5.6"
+            ] as [CFString: Any],
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitude: 33.8688,
+                kCGImagePropertyGPSLatitudeRef: "S",
+                kCGImagePropertyGPSLongitude: 151.2093,
+                kCGImagePropertyGPSLongitudeRef: "W",
+                kCGImagePropertyGPSAltitude: 12.0,
+                kCGImagePropertyGPSAltitudeRef: 1
+            ] as [CFString: Any]
+        ]
+
+        let parsed = CameraPhotoMetadata.parse(fromProperties: properties)
+        XCTAssertEqual(parsed.lensModel, "LUMIX S 20-60/F3.5-5.6")
+        XCTAssertEqual(parsed.shutterSpeedText, "1.5 s")
+        XCTAssertEqual(parsed.exposureBiasText, "-0.7 ev")
+        XCTAssertEqual(parsed.apertureText, "ƒ2.8")
+        XCTAssertEqual(parsed.latitude ?? 0, -33.8688, accuracy: 0.0001)
+        XCTAssertEqual(parsed.longitude ?? 0, -151.2093, accuracy: 0.0001)
+        XCTAssertEqual(parsed.altitudeMeters ?? 0, -12.0, accuracy: 0.01)
+
+        let item = CameraGalleryItem(
+            imageID: "IMG_9999",
+            fileName: "P1099061.JPG",
+            type: CameraMediaType.jpeg.rawValue,
+            fileSize: 12_400_000,
+            rating: nil,
+            date: nil,
+            burstCount: nil,
+            burstType: nil,
+            burstID: nil,
+            thumbnailCategory: nil,
+            orientation: 6,
+            resolution: "6000x4000",
+            dateWithMs: "20261129154100000",
+            photoStyle: "REAL TIME LUT",
+            realTimeLutName: "SampleLUT"
+        )
+        let merged = parsed.merged(with: item, fallbackCameraModel: "DC-S9")
+        XCTAssertEqual(merged.cameraDisplayName, "Panasonic DC-S9")
+        XCTAssertEqual(merged.pixelWidth, 4000)
+        XCTAssertEqual(merged.pixelHeight, 6000)
+        XCTAssertNotNil(merged.captureDate)
     }
 }
 
