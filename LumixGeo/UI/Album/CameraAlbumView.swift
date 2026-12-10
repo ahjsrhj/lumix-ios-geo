@@ -2,7 +2,8 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// 「相册」Tab：首屏懒加载最新 20 张、从新到旧排列、下拉刷新与上拉分页、多选下载/临时目录 AirDrop 分享及本地管理。
+/// 「相册」Tab：iOS 相册风格 5 列等宽正方形网格、点击原位放大全屏预览（支持左右切换与下拉退场）、
+/// 下拉刷新与按需上拉分页、多选下载写入系统相册及临时目录 AirDrop 分享。
 struct CameraAlbumView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.scenePhase) private var scenePhase
@@ -11,31 +12,23 @@ struct CameraAlbumView: View {
     @Binding var showingDiagnostics: Bool
 
     @Namespace private var albumNamespace
-    @State private var segment: AlbumSegment = .cameraCard
-    /// 相机卡多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
+    @Namespace private var photoZoomNamespace
+
+    /// 多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
     @State private var selection: [String] = []
     @State private var isSelecting = false
-    /// 已导入多选状态与分享项。
-    @State private var importedSelection: Set<UUID> = []
-    @State private var isSelectingImported = false
-    @State private var importedShareBatch: ImportedShareBatch?
-    @State private var pendingDeleteImportedBatch = false
-    @State private var isSavingImportedBatch = false
 
-    @State private var previewItem: CameraGalleryItem?
+    @State private var isShowingPreview = false
+    @State private var currentPreviewKey = ""
     @State private var burstItem: CameraGalleryItem?
     @State private var shareBatch: PreparedShareBatch?
     @State private var shareTask: Task<Void, Never>?
 
     @State private var preferredJPEGSize: CameraImageSize = .original
-    @State private var saveToPhotoLibrary = true
     @State private var preferLightShare = true
     @State private var showingDisconnectConfirmation = false
 
-    private var hasActiveBottomBar: Bool {
-        (segment == .cameraCard && isSelecting)
-            || (segment == .imported && isSelectingImported)
-    }
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 5)
 
     var body: some View {
         NavigationStack {
@@ -44,12 +37,8 @@ struct CameraAlbumView: View {
 
                 content
 
-                if segment == .cameraCard && isSelecting {
+                if isSelecting {
                     floatingSelectionBar
-                        .zIndex(10)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if segment == .imported && isSelectingImported {
-                    floatingImportedSelectionBar
                         .zIndex(10)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -60,35 +49,39 @@ struct CameraAlbumView: View {
             .navigationTitle("相册")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .navigationBar)
-            .animation(.snappy, value: segment)
             .animation(.snappy, value: isSelecting)
-            .animation(.snappy, value: isSelectingImported)
             .animation(.snappy, value: coordinator.wifiManager.state)
             .sensoryFeedback(.selection, trigger: selection.count)
-            .sensoryFeedback(.selection, trigger: importedSelection.count)
-            .sensoryFeedback(.selection, trigger: segment)
-            // 沉浸式全出血预览用 fullScreenCover，避免 sheet 圆角裁切与下滑误关。
-            .fullScreenCover(item: $previewItem) { item in
+            // 采用 iOS 原生 `.navigationTransition(.zoom)`，从点击方格原位放大到全屏并支持下拉缩放退场回到当前照片位置。
+            .fullScreenCover(isPresented: $isShowingPreview) {
                 PhotoPreviewView(
-                    item: item,
+                    items: coordinator.albumService.visibleItems,
+                    currentKey: $currentPreviewKey,
                     preferredJPEGSize: preferredJPEGSize,
-                    saveToPhotoLibrary: saveToPhotoLibrary,
-                    preferLightShare: preferLightShare
+                    saveToPhotoLibrary: true,
+                    preferLightShare: preferLightShare,
+                    onReachNearEnd: {
+                        guard coordinator.albumService.canLoadMore,
+                              !coordinator.albumService.isResolvingCurrentPageThumbnails else {
+                            return
+                        }
+                        Task {
+                            await coordinator.albumService.loadMore()
+                        }
+                    }
                 )
                 .environmentObject(coordinator)
+                .navigationTransition(.zoom(sourceID: currentPreviewKey, in: photoZoomNamespace))
             }
             .sheet(item: $burstItem) { item in
                 BurstGroupView(
                     item: item,
                     preferredJPEGSize: preferredJPEGSize,
-                    saveToPhotoLibrary: saveToPhotoLibrary,
+                    saveToPhotoLibrary: true,
                     preferLightShare: preferLightShare
                 )
                 .environmentObject(coordinator)
                 .presentationDragIndicator(.visible)
-            }
-            .sheet(item: $importedShareBatch) { batch in
-                ActivityShareSheet(urls: batch.urls)
             }
             .cameraShareSheet($shareBatch, albumService: coordinator.albumService)
             .confirmationDialog(
@@ -121,7 +114,7 @@ struct CameraAlbumView: View {
             }
             .albumToast(
                 coordinator.albumService,
-                isActive: previewItem == nil && burstItem == nil && shareBatch == nil,
+                isActive: !isShowingPreview && burstItem == nil && shareBatch == nil,
                 topPadding: 8
             )
         }
@@ -136,9 +129,7 @@ struct CameraAlbumView: View {
                 showingDiagnostics: $showingDiagnostics
             )
 
-            segmentControl
-
-            if segment == .cameraCard, coordinator.wifiManager.state == .ready {
+            if coordinator.wifiManager.state == .ready {
                 filterBar
             }
         }
@@ -151,63 +142,30 @@ struct CameraAlbumView: View {
 
     @ViewBuilder
     private var content: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                switch segment {
-                case .cameraCard:
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                VStack(spacing: 14) {
                     cameraCardSection
-                case .imported:
-                    ImportedAlbumView(
-                        isSelecting: $isSelectingImported,
-                        selection: $importedSelection,
-                        shareBatch: $importedShareBatch,
-                        pendingDeleteBatch: $pendingDeleteImportedBatch
-                    )
-                    .environmentObject(coordinator)
+                }
+                .padding(.top, 6)
+                .padding(.bottom, isSelecting ? 104 : 28)
+            }
+            .refreshable {
+                if coordinator.wifiManager.state == .ready {
+                    await coordinator.albumService.reload(preservingExisting: true)
                 }
             }
-            .padding(.top, 6)
-            .padding(.bottom, hasActiveBottomBar ? 104 : 28)
-        }
-        .refreshable {
-            if segment == .cameraCard, coordinator.wifiManager.state == .ready {
-                await coordinator.albumService.reload(preservingExisting: true)
+            .onChange(of: currentPreviewKey) { _, newKey in
+                // 在全屏左右切换照片后同步滚到底层对应方格，确保下拉退场缩放动效精准落回当前照片。
+                guard isShowingPreview, !newKey.isEmpty else {
+                    return
+                }
+                scrollProxy.scrollTo(newKey, anchor: .center)
             }
         }
     }
 
-    private var segmentControl: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                ForEach(AlbumSegment.allCases) { item in
-                    Button {
-                        withAnimation(.snappy) {
-                            segment = item
-                            selection.removeAll()
-                            isSelecting = false
-                            importedSelection.removeAll()
-                            isSelectingImported = false
-                        }
-                    } label: {
-                        Text(item.displayName)
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(
-                        tint: segment == item ? .accentColor : nil,
-                        interactive: true
-                    )
-                    .glassEffectID(item.rawValue, in: albumNamespace)
-                    .accessibilityAddTraits(segment == item ? [.isSelected] : [])
-                }
-            }
-        }
-    }
-
-    // MARK: - 相机卡
+    // MARK: - 相机相册状态机
 
     @ViewBuilder
     private var cameraCardSection: some View {
@@ -217,7 +175,7 @@ struct CameraAlbumView: View {
                 .padding(.horizontal)
             grid
                 .task(id: coordinator.wifiManager.state) {
-                    // 鉴权成功后自动懒加载首屏最新 20 张。
+                    // 鉴权成功后自动懒加载首屏最新照片。
                     await coordinator.albumService.loadInitialIfNeeded()
                 }
         case .manualJoinRequired:
@@ -236,7 +194,7 @@ struct CameraAlbumView: View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCardHeader("连接相机相册", systemImage: "wifi")
 
-            Text("通过蓝牙读取相机 Wi-Fi 凭证并拉起相机热点，随后使用 HTTPS 懒加载浏览最新照片，支持直接下载或临时 AirDrop 分享（不进手机相册）。")
+            Text("通过蓝牙读取相机 Wi-Fi 凭证并拉起相机热点，随后使用 HTTPS 懒加载浏览最新照片，支持直接下载到系统相册或临时 AirDrop 分享。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -397,6 +355,7 @@ struct CameraAlbumView: View {
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
+                            .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule(interactive: true)
@@ -409,7 +368,6 @@ struct CameraAlbumView: View {
                             get: { preferredJPEGSize == .compressed },
                             set: { preferredJPEGSize = $0 ? .compressed : .original }
                         ))
-                        Toggle("下载后写入系统相册", isOn: $saveToPhotoLibrary)
                         Toggle("分享复合格式时仅发成片 (JPEG/HEIF)", isOn: $preferLightShare)
                     } label: {
                         Image(systemName: "ellipsis")
@@ -432,6 +390,7 @@ struct CameraAlbumView: View {
                     } label: {
                         Image(systemName: isSelecting ? "xmark" : "checklist")
                             .font(.body.weight(.semibold))
+                            .foregroundStyle(isSelecting ? Color.white : Color.primary)
                             .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     }
@@ -509,9 +468,7 @@ struct CameraAlbumView: View {
 
     private func summaryDescription(_ summary: BatchDownloadSummary) -> String {
         if summary.failed.isEmpty {
-            return summary.savedToPhotoLibrary
-                ? "已下载 \(summary.succeeded.count) 个文件到「松下相机」相册"
-                : "已下载 \(summary.succeeded.count) 个文件到「已导入」"
+            return "已下载 \(summary.succeeded.count) 个文件到「松下相机」相册"
         }
         return "成功 \(summary.succeeded.count) 个，失败 \(summary.failed.count) 个"
     }
@@ -547,33 +504,28 @@ struct CameraAlbumView: View {
             .padding(.horizontal)
             .padding(.vertical, 24)
         } else {
-            // 提前 15 张（约 5 行）静默触发下一页预加载，且仅当用户真实下滑进入阈值、
-            // 并等上一页每张照片完成缩略图/尺寸解析后才会触发，绝不在顶部空转连载。
-            let prefetchThresholdIndex = max(0, visibleItems.count - 15)
-            WaterfallGrid(
-                visibleItems,
-                columnCount: 3,
-                spacing: 2,
-                id: \.imageID,
-                aspectRatio: { item in
-                    coordinator.albumService.resolvedAspectRatio(for: item) ?? 1.0
-                }
-            ) { item, index, aspectRatio in
-                AlbumGridCell(
-                    item: item,
-                    isSelected: selection.contains(item.imageID),
-                    isSelecting: isSelecting,
-                    aspectRatio: aspectRatio
-                )
-                .onTapGesture {
-                    handleTap(item)
-                }
-                .onAppear {
-                    if coordinator.albumService.canLoadMore,
-                       !coordinator.albumService.isResolvingCurrentPageThumbnails,
-                       index >= prefetchThresholdIndex {
-                        Task {
-                            await coordinator.albumService.loadMore()
+            // 5 列等宽正方形网格：距离末尾 20 张（4 行）时静默触发下一页，
+            // 且仅在上一页每张照片都完成缩略图解析后才允许触发，不在顶部空转连载。
+            let prefetchThresholdIndex = max(0, visibleItems.count - 20)
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(Array(visibleItems.enumerated()), id: \.element.selectionKey) { index, item in
+                    AlbumGridCell(
+                        item: item,
+                        isSelected: selection.contains(item.imageID),
+                        isSelecting: isSelecting
+                    )
+                    .id(item.selectionKey)
+                    .matchedTransitionSource(id: item.selectionKey, in: photoZoomNamespace)
+                    .onTapGesture {
+                        handleTap(item)
+                    }
+                    .onAppear {
+                        if coordinator.albumService.canLoadMore,
+                           !coordinator.albumService.isResolvingCurrentPageThumbnails,
+                           index >= prefetchThresholdIndex {
+                            Task {
+                                await coordinator.albumService.loadMore()
+                            }
                         }
                     }
                 }
@@ -599,7 +551,7 @@ struct CameraAlbumView: View {
         }
     }
 
-    /// 首屏加载提示：不渲染预设方块骨架，等真实缩略图就绪后按各自比例直接入列展示。
+    /// 首屏加载提示：不渲染预设方块骨架，等真实缩略图就绪后直接展示。
     private var loadingPlaceholder: some View {
         HStack(spacing: 8) {
             ProgressView()
@@ -615,7 +567,7 @@ struct CameraAlbumView: View {
         .accessibilityLabel("正在加载最新照片")
     }
 
-    // MARK: - 相机卡底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 下载 / 取消）
+    // MARK: - 底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 下载 / 取消）
 
     private var floatingSelectionBar: some View {
         let items = coordinator.albumService.visibleItems
@@ -701,7 +653,7 @@ struct CameraAlbumView: View {
                             await coordinator.albumService.download(
                                 items: selected,
                                 preferredJPEGSize: preferredJPEGSize,
-                                saveToPhotoLibrary: saveToPhotoLibrary
+                                saveToPhotoLibrary: true
                             )
                             selection.removeAll()
                             isSelecting = false
@@ -736,106 +688,6 @@ struct CameraAlbumView: View {
                     .disabled(isBusy)
                     .accessibilityLabel("退出多选")
                 }
-            }
-            .padding(.horizontal)
-            .padding(.bottom, 10)
-        }
-        .blocksBackgroundTaps()
-    }
-
-    // MARK: - 已导入底部悬浮玻璃多选操作栏（全选 / AirDrop 分享 / 存相册 / 删除）
-
-    private var floatingImportedSelectionBar: some View {
-        let assets = coordinator.importedStore.assets
-        let isAllSelected = !assets.isEmpty && importedSelection.count == assets.count
-
-        return GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    if isAllSelected {
-                        importedSelection.removeAll()
-                    } else {
-                        importedSelection = Set(assets.map(\.id))
-                    }
-                } label: {
-                    Label(
-                        isAllSelected ? "反选" : "全选",
-                        systemImage: isAllSelected ? "xmark.circle" : "checkmark.circle"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 44)
-                    .contentShape(.capsule)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassCapsule(interactive: !isSavingImportedBatch && !assets.isEmpty)
-                .glassEffectID("impSelectAll", in: albumNamespace)
-                .disabled(isSavingImportedBatch || assets.isEmpty)
-
-                Button {
-                    let urls = assets
-                        .filter { importedSelection.contains($0.id) }
-                        .map { coordinator.importedStore.fileURL(for: $0) }
-                    guard !urls.isEmpty else {
-                        return
-                    }
-                    importedShareBatch = ImportedShareBatch(urls: urls)
-                } label: {
-                    Label("分享", systemImage: "square.and.arrow.up")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .contentShape(.capsule)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassCapsule(
-                    tint: importedSelection.isEmpty || isSavingImportedBatch ? nil : .blue,
-                    interactive: !importedSelection.isEmpty && !isSavingImportedBatch
-                )
-                .glassEffectID("impShare", in: albumNamespace)
-                .disabled(importedSelection.isEmpty || isSavingImportedBatch)
-
-                Button {
-                    saveSelectedImportedAssets()
-                } label: {
-                    if isSavingImportedBatch {
-                        ProgressView()
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
-                            .contentShape(.capsule)
-                    } else {
-                        Label("存相册 \(importedSelection.count)", systemImage: "photo.badge.arrow.down")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                            .contentShape(.capsule)
-                    }
-                }
-                .buttonStyle(.plain)
-                .liquidGlassCapsule(
-                    tint: importedSelection.isEmpty || isSavingImportedBatch ? nil : .accentColor,
-                    interactive: !importedSelection.isEmpty && !isSavingImportedBatch
-                )
-                .glassEffectID("impSave", in: albumNamespace)
-                .disabled(importedSelection.isEmpty || isSavingImportedBatch)
-
-                Button(role: .destructive) {
-                    pendingDeleteImportedBatch = true
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.red)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .liquidGlassCircle(
-                    tint: importedSelection.isEmpty ? nil : .red,
-                    interactive: !importedSelection.isEmpty && !isSavingImportedBatch
-                )
-                .glassEffectID("impDelete", in: albumNamespace)
-                .disabled(importedSelection.isEmpty || isSavingImportedBatch)
-                .accessibilityLabel("删除所选本地文件")
             }
             .padding(.horizontal)
             .padding(.bottom, 10)
@@ -885,49 +737,8 @@ struct CameraAlbumView: View {
         if item.isBurst {
             burstItem = item
         } else {
-            previewItem = item
-        }
-    }
-
-    private func saveSelectedImportedAssets() {
-        let targets = coordinator.importedStore.assets.filter {
-            importedSelection.contains($0.id) && !$0.savedToPhotoLibrary
-        }
-        guard !targets.isEmpty else {
-            coordinator.albumService.toast = ToastMessage(
-                kind: .info,
-                text: "所选文件均已保存到「松下相机」相册"
-            )
-            importedSelection.removeAll()
-            isSelectingImported = false
-            return
-        }
-        isSavingImportedBatch = true
-        Task {
-            var successCount = 0
-            var failMessage: String?
-            for asset in targets {
-                do {
-                    try await coordinator.importedStore.saveToPhotoLibrary(asset)
-                    successCount += 1
-                } catch {
-                    failMessage = error.localizedDescription
-                }
-            }
-            isSavingImportedBatch = false
-            importedSelection.removeAll()
-            isSelectingImported = false
-            if let failMessage {
-                coordinator.albumService.toast = ToastMessage(
-                    kind: .failure,
-                    text: "已保存 \(successCount) 个，部分失败：\(failMessage)"
-                )
-            } else {
-                coordinator.albumService.toast = ToastMessage(
-                    kind: .success,
-                    text: "已将 \(successCount) 个文件保存到「松下相机」相册"
-                )
-            }
+            currentPreviewKey = item.selectionKey
+            isShowingPreview = true
         }
     }
 
@@ -939,69 +750,7 @@ struct CameraAlbumView: View {
     }
 }
 
-enum AlbumSegment: String, CaseIterable, Identifiable {
-    case cameraCard
-    case imported
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .cameraCard:
-            return "相机卡"
-        case .imported:
-            return "已导入"
-        }
-    }
-}
-
-/// 真瀑布流布局容器：按顺序逐项填入当前累计高度最短的列，保持等宽、高度随各自图片比例自适应。
-struct WaterfallGrid<Data: RandomAccessCollection, ID: Hashable, Content: View>: View {
-    let items: Data
-    let columnCount: Int
-    let spacing: CGFloat
-    let id: KeyPath<Data.Element, ID>
-    let aspectRatio: (Data.Element) -> CGFloat
-    let content: (Data.Element, Int, CGFloat) -> Content
-
-    init(
-        _ items: Data,
-        columnCount: Int = 3,
-        spacing: CGFloat = 2,
-        id: KeyPath<Data.Element, ID>,
-        aspectRatio: @escaping (Data.Element) -> CGFloat,
-        @ViewBuilder content: @escaping (Data.Element, Int, CGFloat) -> Content
-    ) {
-        self.items = items
-        self.columnCount = max(1, columnCount)
-        self.spacing = spacing
-        self.id = id
-        self.aspectRatio = aspectRatio
-        self.content = content
-    }
-
-    var body: some View {
-        let distributed = WaterfallDistribution.distribute(
-            items,
-            columnCount: columnCount,
-            spacing: spacing,
-            id: id,
-            aspectRatio: aspectRatio
-        )
-        HStack(alignment: .top, spacing: spacing) {
-            ForEach(0..<columnCount, id: \.self) { columnIndex in
-                LazyVStack(spacing: spacing) {
-                    ForEach(distributed[columnIndex]) { entry in
-                        content(entry.element, entry.index, entry.aspectRatio)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-        }
-    }
-}
-
-/// 网格单元：优先同步命中预解码缓存（零闪烁），未命中时再懒加载与离线程解码。
+/// iOS 相册风格正方形网格单元：居中按比例充满方框（不拉伸、无黑边），同步命中预解码缓存。
 struct AlbumGridCell: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
 
@@ -1010,18 +759,34 @@ struct AlbumGridCell: View {
     let isSelecting: Bool
     /// 是否为连拍组展开后的帧：只有连拍帧的缩略图请求才允许携带 `BurstId`。
     var isBurstFrame: Bool = false
-    /// 瀑布流为当前格子分配的宽高比（`width / height`）。
-    var aspectRatio: CGFloat = 1.0
 
     @State private var thumbnail: UIImage?
+
+    private var compactBadgeText: String? {
+        switch item.mediaType {
+        case .raw:
+            return "RAW"
+        case .rawPlusJPEG:
+            return "R+J"
+        case .rawPlusHEIF:
+            return "R+H"
+        case .heif:
+            return "HEIF"
+        case .mp4:
+            return "MP4"
+        case .mov:
+            return "MOV"
+        case .jpeg, .none:
+            return nil
+        }
+    }
 
     var body: some View {
         let displayImage = thumbnail
             ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 1)
 
         ZStack {
-            // `scaledToFill` 的固有尺寸会大于父级提案，直接 `.frame` 无法真正夹紧，
-            // 必须用「透明底 + overlay + clipped」把图片严格约束在方框内，否则图片会顶出格子。
+            // 透明底 + overlay(.scaledToFill) + clipped：严格保持 1:1 正方形并居中无拉伸填满方框。
             Color.clear
                 .overlay {
                     if let displayImage {
@@ -1033,47 +798,53 @@ struct AlbumGridCell: View {
                 .clipped()
 
             VStack {
-                HStack(alignment: .top, spacing: 4) {
-                    if let mediaType = item.mediaType {
-                        Text(mediaType.displayName)
-                            .font(.caption2.weight(.semibold))
+                HStack(alignment: .top, spacing: 2) {
+                    if let badge = compactBadgeText {
+                        Text(badge)
+                            .font(.system(size: 8.5, weight: .bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1.5)
                             .background(.black.opacity(0.55), in: .capsule)
                     }
 
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 0)
 
-                    HStack(spacing: 4) {
-                        if item.isBurst {
-                            Image(systemName: "square.stack.3d.up.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.white)
-                                .padding(4)
-                                .background(.black.opacity(0.55), in: .circle)
-                        }
-
-                        if isSelecting {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .font(.title3)
-                                .foregroundStyle(isSelected ? Color.accentColor : Color.white)
-                                .shadow(color: .black.opacity(0.45), radius: 2)
-                        }
+                    if item.isBurst {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.white)
+                            .padding(3)
+                            .background(.black.opacity(0.55), in: .circle)
                     }
                 }
+
                 Spacer()
+
+                if isSelecting {
+                    HStack {
+                        Spacer()
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.white)
+                            .background(
+                                Circle()
+                                    .fill(isSelected ? Color.white : Color.black.opacity(0.25))
+                                    .padding(1.5)
+                            )
+                            .shadow(color: .black.opacity(0.35), radius: 2)
+                    }
+                }
             }
-            .padding(5)
+            .padding(4)
             .accessibilityHidden(true)
         }
-        // 高度跟随图片宽高比自适应（宽度固定均分），图片与角标都被约束在格子内。
-        .aspectRatio(aspectRatio, contentMode: .fit)
+        .aspectRatio(1, contentMode: .fit)
         .clipped()
         .overlay {
             if isSelecting && isSelected {
                 Rectangle()
-                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .strokeBorder(Color.accentColor, lineWidth: 2.5)
             }
         }
         .contentShape(Rectangle())

@@ -240,56 +240,6 @@ struct CameraGalleryItem: Codable, Equatable, Identifiable {
     }
 }
 
-/// 真瀑布流列分配结果条目（纯逻辑位于 Models 层，方便 App 与单元测试共用）。
-struct WaterfallColumnItem<Element, ID: Hashable>: Identifiable {
-    let id: ID
-    let index: Int
-    let element: Element
-    let aspectRatio: CGFloat
-}
-
-/// 真瀑布流分配器：按顺序逐项投入当前累计归一化高度最短的一列（等高时取最左列）。
-enum WaterfallDistribution {
-    static func distribute<Data: RandomAccessCollection, ID: Hashable>(
-        _ items: Data,
-        columnCount: Int,
-        spacing: CGFloat,
-        id: KeyPath<Data.Element, ID>,
-        aspectRatio: (Data.Element) -> CGFloat
-    ) -> [[WaterfallColumnItem<Data.Element, ID>]] {
-        let count = max(1, columnCount)
-        var columns = Array(repeating: [WaterfallColumnItem<Data.Element, ID>](), count: count)
-        var heights = Array(repeating: CGFloat(0), count: count)
-        let normalizedSpacing = spacing / 120
-
-        for (index, element) in items.enumerated() {
-            let clampedRatio = clampedAspectRatio(aspectRatio(element))
-            let normalizedHeight = 1.0 / clampedRatio
-            var shortestColumn = 0
-            for candidate in 1..<count where heights[candidate] < heights[shortestColumn] {
-                shortestColumn = candidate
-            }
-            columns[shortestColumn].append(
-                WaterfallColumnItem(
-                    id: element[keyPath: id],
-                    index: index,
-                    element: element,
-                    aspectRatio: clampedRatio
-                )
-            )
-            heights[shortestColumn] += normalizedHeight + normalizedSpacing
-        }
-        return columns
-    }
-
-    static func clampedAspectRatio(_ raw: CGFloat) -> CGFloat {
-        guard raw.isFinite, raw > 0 else {
-            return 1.0
-        }
-        return min(max(raw, 0.35), 2.8)
-    }
-}
-
 /// 相机缩略图黑边裁切器：
 /// 松下 `media/gallery/thumbnail` 常固定按 4:3 输出 JPEG，并在 3:2 / 16:9 画幅上下（或竖拍左右）烘焙纯黑填充条；
 /// 仅当对向两侧同时出现均匀近黑条且内侧衔接真实画面时才裁去黑边，避免瀑布流出现上下/左右黑边。

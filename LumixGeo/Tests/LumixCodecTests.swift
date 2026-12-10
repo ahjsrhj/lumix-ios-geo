@@ -805,32 +805,6 @@ final class LumixCodecTests: XCTestCase {
         XCTAssertEqual(rotated180Ratio ?? 0, 1.5, accuracy: 0.001)
     }
 
-    func testWaterfallDistributionPlacesItemsInShortestColumn() {
-        struct MockTile: Identifiable {
-            let id: Int
-            let ratio: CGFloat
-        }
-
-        // 第 0 项为高竖图，第 1/2 项为矮横图；第 3 项应按顺序补到最短的第 1 列，第 4 项补到第 2 列。
-        let tiles = [
-            MockTile(id: 0, ratio: 0.5),
-            MockTile(id: 1, ratio: 2.0),
-            MockTile(id: 2, ratio: 2.0),
-            MockTile(id: 3, ratio: 0.5),
-            MockTile(id: 4, ratio: 1.0)
-        ]
-        let columns = WaterfallDistribution.distribute(
-            tiles,
-            columnCount: 3,
-            spacing: 2,
-            id: \.id,
-            aspectRatio: { $0.ratio }
-        )
-        XCTAssertEqual(columns[0].map(\.id), [0])
-        XCTAssertEqual(columns[1].map(\.id), [1, 3])
-        XCTAssertEqual(columns[2].map(\.id), [2, 4])
-    }
-
     func testTrimLetterboxBarsRemovesSymmetricBlackBarsOnly() throws {
         let width = 160
         let height = 120

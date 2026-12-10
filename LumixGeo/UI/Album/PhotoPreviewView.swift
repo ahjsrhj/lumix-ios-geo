@@ -1,28 +1,41 @@
 import SwiftUI
 import UIKit
 
-/// 大图预览：优先秒出缩略图并升级高清预览；若无清晰缩略图则回退加载原图，支持双指缩放、分享与下载。
+/// iOS 相册风格全屏预览：
+/// - 配合调用方的 `.matchedTransitionSource` + `.navigationTransition(.zoom)` 实现从点击方格原位放大与下拉缩放归位；
+/// - 使用分页 `TabView` 支持左右平滑切图，并在未放大时关闭 `UIScrollView` 滚动，让左右切图与系统下拉退场手势零冲突；
+/// - 仅对当前激活页异步升级高清预览或原图，其余页秒出已缓存缩略图。
 struct PhotoPreviewView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.dismiss) private var dismiss
 
-    let item: CameraGalleryItem
+    let items: [CameraGalleryItem]
+    @Binding var currentKey: String
     var preferredJPEGSize: CameraImageSize = .original
     var saveToPhotoLibrary: Bool = true
     var preferLightShare: Bool = true
     /// 是否为连拍组展开后的帧：决定高清缩略图请求是否携带 `BurstId`。
     var isBurstFrame: Bool = false
+    /// 滑近当前列表末尾时的自动翻页回调。
+    var onReachNearEnd: (() -> Void)? = nil
 
     @Namespace private var previewNamespace
-    @State private var image: UIImage?
-    @State private var imageSource: PreviewImageSource = .thumbnail
-    @State private var isPreviewLoading = true
-    @State private var isUpgradingPreview = false
     @State private var areControlsVisible = true
+    @State private var pageSources: [String: PreviewImageSource] = [:]
+    @State private var upgradingKeys: Set<String> = []
+    @State private var originalRequestToken: [String: Int] = [:]
     @State private var isDownloading = false
     @State private var isPreparingShare = false
     @State private var shareBatch: PreparedShareBatch?
     @State private var shareTask: Task<Void, Never>?
+
+    private var currentItem: CameraGalleryItem? {
+        items.first(where: { $0.selectionKey == currentKey }) ?? items.first
+    }
+
+    private var currentIndex: Int? {
+        items.firstIndex(where: { $0.selectionKey == currentKey })
+    }
 
     private var isBusy: Bool {
         isDownloading || isPreparingShare
@@ -32,56 +45,57 @@ struct PhotoPreviewView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if let image {
-                ZoomablePhotoView(image: image) {
-                    withAnimation(.snappy) {
-                        areControlsVisible.toggle()
+            if !items.isEmpty {
+                TabView(selection: $currentKey) {
+                    ForEach(items, id: \.selectionKey) { item in
+                        PreviewPhotoPageView(
+                            item: item,
+                            isBurstFrame: isBurstFrame,
+                            isActive: item.selectionKey == currentKey,
+                            originalRequestToken: originalRequestToken[item.selectionKey] ?? 0,
+                            onSingleTap: {
+                                withAnimation(.snappy) {
+                                    areControlsVisible.toggle()
+                                }
+                            },
+                            onSourceChanged: { source in
+                                pageSources[item.selectionKey] = source
+                            },
+                            onUpgradingChanged: { isUpgrading in
+                                if isUpgrading {
+                                    upgradingKeys.insert(item.selectionKey)
+                                } else {
+                                    upgradingKeys.remove(item.selectionKey)
+                                }
+                            }
+                        )
+                        .tag(item.selectionKey)
                     }
                 }
+                .tabViewStyle(.page(indexDisplayMode: .never))
                 .ignoresSafeArea()
-                .accessibilityLabel(item.fileName ?? "照片预览")
-                .accessibilityAddTraits(.isImage)
-            } else if isPreviewLoading {
-                VStack(spacing: 12) {
-                    SkeletonBlock(cornerRadius: 12)
-                        .frame(maxWidth: .infinity)
-                        .aspectRatio(3 / 4, contentMode: .fit)
-                        .padding(.horizontal, 24)
-                    Text("正在获取高清预览…")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("正在获取高清预览")
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "photo.badge.exclamationmark")
-                        .font(.largeTitle)
-                        .foregroundStyle(.white.opacity(0.7))
-                    Text("无法加载预览图，可直接下载或分享原图。")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .onTapGesture {
-                    withAnimation(.snappy) {
-                        areControlsVisible.toggle()
-                    }
-                }
             }
 
-            if areControlsVisible {
+            if areControlsVisible, let item = currentItem {
                 VStack {
-                    topBar
+                    topBar(for: item)
                     Spacer()
-                    controlBar
+                    controlBar(for: item)
                 }
                 .transition(.opacity)
             }
         }
         .environment(\.colorScheme, .dark)
         .statusBarHidden(!areControlsVisible)
-        .task(id: item.imageID) {
-            await loadBestPreview()
+        .onChange(of: currentKey) { _, _ in
+            if let index = currentIndex, index >= max(0, items.count - 6) {
+                onReachNearEnd?()
+            }
+        }
+        .onChange(of: items.isEmpty) { _, isEmpty in
+            if isEmpty {
+                dismiss()
+            }
         }
         .onDisappear {
             shareTask?.cancel()
@@ -99,8 +113,11 @@ struct PhotoPreviewView: View {
 
     // MARK: - 顶栏与底栏
 
-    private var topBar: some View {
-        GlassEffectContainer(spacing: LiquidGlass.capsuleSpacing) {
+    private func topBar(for item: CameraGalleryItem) -> some View {
+        let isUpgrading = upgradingKeys.contains(item.selectionKey)
+        let source = pageSources[item.selectionKey] ?? .thumbnail
+
+        return GlassEffectContainer(spacing: LiquidGlass.capsuleSpacing) {
             HStack(spacing: 8) {
                 Button {
                     dismiss()
@@ -116,9 +133,19 @@ struct PhotoPreviewView: View {
                 .glassEffectID("close", in: previewNamespace)
                 .accessibilityLabel("关闭预览")
 
+                if let index = currentIndex, items.count > 1 {
+                    Text("\(index + 1) / \(items.count)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .liquidGlassClearCapsule()
+                        .glassEffectID("index", in: previewNamespace)
+                }
+
                 Spacer()
 
-                if isUpgradingPreview {
+                if isUpgrading {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.mini)
@@ -131,8 +158,8 @@ struct PhotoPreviewView: View {
                     .padding(.vertical, 6)
                     .liquidGlassClearCapsule()
                     .glassEffectID("quality", in: previewNamespace)
-                } else if image != nil {
-                    qualityCapsule
+                } else {
+                    qualityCapsule(for: item, source: source)
                 }
 
                 if let fileSize = item.fileSize, fileSize > 0 {
@@ -156,22 +183,26 @@ struct PhotoPreviewView: View {
     }
 
     @ViewBuilder
-    private var qualityCapsule: some View {
-        if imageSource == .hdPreview && item.previewDownloadRequest != nil {
+    private func qualityCapsule(
+        for item: CameraGalleryItem,
+        source: PreviewImageSource
+    ) -> some View {
+        if source == .hdPreview && item.previewDownloadRequest != nil {
             Button {
-                Task { await upgradeToOriginal() }
+                originalRequestToken[item.selectionKey, default: 0] += 1
             } label: {
                 Label("高清预览 · 看原图", systemImage: "sparkles")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
+                    .contentShape(.capsule)
             }
             .buttonStyle(.plain)
             .liquidGlassClearCapsule(interactive: true)
             .glassEffectID("quality", in: previewNamespace)
         } else {
-            Text(imageSource.displayName)
+            Text(source.displayName)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
@@ -181,7 +212,7 @@ struct PhotoPreviewView: View {
         }
     }
 
-    private var controlBar: some View {
+    private func controlBar(for item: CameraGalleryItem) -> some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -206,7 +237,7 @@ struct PhotoPreviewView: View {
                 Spacer(minLength: 0)
 
                 Button {
-                    shareItem()
+                    shareItem(item)
                 } label: {
                     Group {
                         if isPreparingShare {
@@ -229,7 +260,7 @@ struct PhotoPreviewView: View {
                 .accessibilityLabel(isPreparingShare ? "正在准备分享" : "通过 AirDrop 分享")
 
                 Button {
-                    downloadAll()
+                    downloadAll(item)
                 } label: {
                     HStack(spacing: 6) {
                         if isDownloading {
@@ -247,6 +278,7 @@ struct PhotoPreviewView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .frame(minHeight: 44)
+                    .contentShape(.capsule)
                 }
                 .buttonStyle(.plain)
                 .liquidGlassClearCapsule(
@@ -267,52 +299,9 @@ struct PhotoPreviewView: View {
         .padding(.bottom, 16)
     }
 
-    // MARK: - 加载 / 分享 / 下载
+    // MARK: - 分享 / 下载
 
-    private func loadBestPreview() async {
-        if let thumb = coordinator.albumService.cachedThumbnailImage(for: item, category: 1) {
-            image = thumb
-            imageSource = .thumbnail
-            isPreviewLoading = false
-        }
-        isUpgradingPreview = true
-        let result = await coordinator.albumService.loadPreviewImage(
-            for: item,
-            isBurstFrame: isBurstFrame
-        )
-        guard !Task.isCancelled else {
-            return
-        }
-        if let loaded = result.image {
-            withAnimation(.easeOut(duration: 0.2)) {
-                image = loaded
-                imageSource = result.source
-            }
-        }
-        isPreviewLoading = false
-        isUpgradingPreview = false
-    }
-
-    private func upgradeToOriginal() async {
-        guard !isUpgradingPreview else {
-            return
-        }
-        isUpgradingPreview = true
-        if let original = await coordinator.albumService.loadOriginalPreviewImage(for: item) {
-            withAnimation(.easeOut(duration: 0.2)) {
-                image = original
-                imageSource = .original
-            }
-        } else {
-            coordinator.albumService.toast = ToastMessage(
-                kind: .failure,
-                text: "加载原图预览失败"
-            )
-        }
-        isUpgradingPreview = false
-    }
-
-    private func shareItem() {
+    private func shareItem(_ item: CameraGalleryItem) {
         isPreparingShare = true
         shareTask?.cancel()
         shareTask = Task {
@@ -327,7 +316,7 @@ struct PhotoPreviewView: View {
         }
     }
 
-    private func downloadAll() {
+    private func downloadAll(_ item: CameraGalleryItem) {
         guard !item.downloadRequests(preferredJPEGSize: preferredJPEGSize).isEmpty else {
             coordinator.albumService.toast = ToastMessage(
                 kind: .failure,
@@ -343,6 +332,129 @@ struct PhotoPreviewView: View {
                 saveToPhotoLibrary: saveToPhotoLibrary
             )
             isDownloading = false
+        }
+    }
+}
+
+/// 单页全屏图片容器：首帧直接展示已缓存缩略图以保证 zoom 动效无缝衔接，仅在成为当前页时拉取高清版本。
+private struct PreviewPhotoPageView: View {
+    @EnvironmentObject private var coordinator: GeoSyncCoordinator
+
+    let item: CameraGalleryItem
+    let isBurstFrame: Bool
+    let isActive: Bool
+    let originalRequestToken: Int
+    let onSingleTap: () -> Void
+    let onSourceChanged: (PreviewImageSource) -> Void
+    let onUpgradingChanged: (Bool) -> Void
+
+    @State private var image: UIImage?
+    @State private var imageSource: PreviewImageSource = .thumbnail
+    @State private var didAttemptUpgrade = false
+    @State private var isLoadingPreview = true
+
+    var body: some View {
+        let displayImage = image
+            ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 0)
+            ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 1)
+
+        ZStack {
+            Color.clear
+
+            if let displayImage {
+                ZoomablePhotoView(image: displayImage, onSingleTap: onSingleTap)
+                    .ignoresSafeArea()
+                    .accessibilityLabel(item.fileName ?? "照片预览")
+                    .accessibilityAddTraits(.isImage)
+            } else if isLoadingPreview {
+                ProgressView()
+                    .tint(.white)
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(.white.opacity(0.7))
+                    Text("无法加载预览图，可直接下载或分享原图。")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .onTapGesture(perform: onSingleTap)
+            }
+        }
+        .task(id: isActive) {
+            guard isActive else {
+                return
+            }
+            await loadBestPreviewIfNeeded()
+        }
+        .task(id: originalRequestToken) {
+            guard originalRequestToken > 0, isActive else {
+                return
+            }
+            await upgradeToOriginal()
+        }
+    }
+
+    private func loadBestPreviewIfNeeded() async {
+        if let hdCached = coordinator.albumService.cachedThumbnailImage(for: item, category: 0) {
+            image = hdCached
+            imageSource = .hdPreview
+            isLoadingPreview = false
+            onSourceChanged(.hdPreview)
+            didAttemptUpgrade = true
+            return
+        }
+        if let thumb = coordinator.albumService.cachedThumbnailImage(for: item, category: 1) {
+            if image == nil {
+                image = thumb
+                imageSource = .thumbnail
+                onSourceChanged(.thumbnail)
+            }
+            isLoadingPreview = false
+        }
+        guard !didAttemptUpgrade else {
+            onSourceChanged(imageSource)
+            return
+        }
+        onUpgradingChanged(true)
+        defer {
+            onUpgradingChanged(false)
+            isLoadingPreview = false
+        }
+
+        let result = await coordinator.albumService.loadPreviewImage(
+            for: item,
+            isBurstFrame: isBurstFrame
+        )
+        guard !Task.isCancelled else {
+            return
+        }
+        didAttemptUpgrade = true
+        if let loaded = result.image {
+            withAnimation(.easeOut(duration: 0.2)) {
+                image = loaded
+                imageSource = result.source
+            }
+            onSourceChanged(result.source)
+        }
+    }
+
+    private func upgradeToOriginal() async {
+        onUpgradingChanged(true)
+        defer {
+            onUpgradingChanged(false)
+        }
+        if let original = await coordinator.albumService.loadOriginalPreviewImage(for: item) {
+            withAnimation(.easeOut(duration: 0.2)) {
+                image = original
+                imageSource = .original
+            }
+            onSourceChanged(.original)
+        } else {
+            coordinator.albumService.toast = ToastMessage(
+                kind: .failure,
+                text: "加载原图预览失败"
+            )
         }
     }
 }
@@ -421,7 +533,8 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     ) {}
 }
 
-/// 通用双指缩放与双击放大图片容器：复用于相机卡预览与本地已导入预览。
+/// 通用双指缩放与双击放大图片容器：
+/// 未放大时关闭 `UIScrollView` 拖拽滚动，确保左右分页切换与系统从上往下滑动退场手势丝滑无冲突。
 struct ZoomablePhotoView: UIViewRepresentable {
     let image: UIImage
     var onSingleTap: (() -> Void)?
@@ -438,6 +551,10 @@ struct ZoomablePhotoView: UIViewRepresentable {
         scrollView.showsVerticalScrollIndicator = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.bouncesZoom = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.isScrollEnabled = false
+        scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.delegate = context.coordinator
 
         let imageView = UIImageView(image: image)
@@ -481,6 +598,7 @@ struct ZoomablePhotoView: UIViewRepresentable {
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
             scrollView.setZoomScale(1, animated: false)
+            scrollView.isScrollEnabled = false
         }
     }
 
@@ -497,6 +615,10 @@ struct ZoomablePhotoView: UIViewRepresentable {
             imageView
         }
 
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            scrollView.isScrollEnabled = scrollView.zoomScale > 1.01
+        }
+
         @objc func handleSingleTap() {
             onSingleTap?()
         }
@@ -507,6 +629,7 @@ struct ZoomablePhotoView: UIViewRepresentable {
             }
             if scrollView.zoomScale > 1.05 {
                 scrollView.setZoomScale(1, animated: true)
+                scrollView.isScrollEnabled = false
                 return
             }
             let point = gesture.location(in: imageView)
@@ -519,6 +642,7 @@ struct ZoomablePhotoView: UIViewRepresentable {
                 width: width,
                 height: height
             )
+            scrollView.isScrollEnabled = true
             scrollView.zoom(to: zoomRect, animated: true)
         }
     }

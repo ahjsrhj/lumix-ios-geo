@@ -22,7 +22,6 @@
 		A000000000000000000000341 /* CameraAlbumView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000034 /* CameraAlbumView.swift */; };
 		A000000000000000000000351 /* PhotoPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000035 /* PhotoPreviewView.swift */; };
 		A000000000000000000000361 /* BurstGroupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000036 /* BurstGroupView.swift */; };
-		A000000000000000000000371 /* ImportedAlbumView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000037 /* ImportedAlbumView.swift */; };
 		A000000000000000000000381 /* CameraSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000038 /* CameraSessionManager.swift */; };
 		A000000000000000000000391 /* CameraControlService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000039 /* CameraControlService.swift */; };
 		A0000000000000000000003A1 /* CameraWiFiManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003A /* CameraWiFiManager.swift */; };
@@ -63,7 +62,6 @@
 		A00000000000000000000034 /* CameraAlbumView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAlbumView.swift; sourceTree = "<group>"; };
 		A00000000000000000000035 /* PhotoPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoPreviewView.swift; sourceTree = "<group>"; };
 		A00000000000000000000036 /* BurstGroupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BurstGroupView.swift; sourceTree = "<group>"; };
-		A00000000000000000000037 /* ImportedAlbumView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedAlbumView.swift; sourceTree = "<group>"; };
 		A00000000000000000000038 /* CameraSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraSessionManager.swift; sourceTree = "<group>"; };
 		A00000000000000000000039 /* CameraControlService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlService.swift; sourceTree = "<group>"; };
 		A0000000000000000000003A /* CameraWiFiManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraWiFiManager.swift; sourceTree = "<group>"; };
@@ -193,7 +191,6 @@
 				A00000000000000000000034 /* CameraAlbumView.swift */,
 				A00000000000000000000035 /* PhotoPreviewView.swift */,
 				A00000000000000000000036 /* BurstGroupView.swift */,
-				A00000000000000000000037 /* ImportedAlbumView.swift */,
 			);
 			path = Album;
 			sourceTree = "<group>";
@@ -382,7 +379,6 @@
 				A000000000000000000000341 /* CameraAlbumView.swift in Sources */,
 				A000000000000000000000351 /* PhotoPreviewView.swift in Sources */,
 				A000000000000000000000361 /* BurstGroupView.swift in Sources */,
-				A000000000000000000000371 /* ImportedAlbumView.swift in Sources */,
 				A000000000000000000000381 /* CameraSessionManager.swift in Sources */,
 				A000000000000000000000391 /* CameraControlService.swift in Sources */,
 				A0000000000000000000003A1 /* CameraWiFiManager.swift in Sources */,

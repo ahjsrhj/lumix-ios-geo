@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 连拍组展开：全出血缩略图挑选、大图预览与悬浮玻璃下载/临时分享栏。
+/// 连拍组展开：5 列正方形缩略图挑选、iOS 相册原位放大全屏预览与悬浮玻璃下载/临时分享栏。
 struct BurstGroupView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.dismiss) private var dismiss
@@ -12,15 +12,19 @@ struct BurstGroupView: View {
     var preferLightShare: Bool = true
 
     @Namespace private var burstNamespace
+    @Namespace private var burstZoomNamespace
     @State private var frames: [CameraGalleryItem] = []
     /// 多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
     @State private var selection: [String] = []
-    @State private var previewFrame: CameraGalleryItem?
+    @State private var isShowingPreview = false
+    @State private var currentPreviewKey = ""
     @State private var isLoading = true
     @State private var loadFailed = false
     @State private var isDownloading = false
     @State private var shareBatch: PreparedShareBatch?
     @State private var shareTask: Task<Void, Never>?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 5)
 
     private var isSharing: Bool {
         coordinator.albumService.shareProgress != nil
@@ -39,81 +43,85 @@ struct BurstGroupView: View {
             ZStack(alignment: .bottom) {
                 GlassAmbientCanvas()
 
-                ScrollView {
-                    VStack(spacing: 14) {
-                        if isLoading || (visibleFrames.isEmpty && !frames.isEmpty && coordinator.albumService.isPrefetchingThumbnails) {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                Text("正在读取连拍帧…")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .liquidGlassCapsule()
-                            .padding(.vertical, 48)
-                        } else if visibleFrames.isEmpty {
-                            ContentUnavailableView {
-                                Label("未能读取连拍帧", systemImage: "exclamationmark.triangle")
-                            } description: {
-                                Text(
-                                    loadFailed
-                                        ? "相机可能已断开 Wi-Fi 连接。"
-                                        : "该连拍组没有可展开的帧。"
-                                )
-                            } actions: {
-                                if loadFailed {
-                                    Button("重试") {
-                                        Task { await load() }
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            if isLoading || (visibleFrames.isEmpty && !frames.isEmpty && coordinator.albumService.isPrefetchingThumbnails) {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("正在读取连拍帧…")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .liquidGlassCapsule()
+                                .padding(.vertical, 48)
+                            } else if visibleFrames.isEmpty {
+                                ContentUnavailableView {
+                                    Label("未能读取连拍帧", systemImage: "exclamationmark.triangle")
+                                } description: {
+                                    Text(
+                                        loadFailed
+                                            ? "相机可能已断开 Wi-Fi 连接。"
+                                            : "该连拍组没有可展开的帧。"
+                                    )
+                                } actions: {
+                                    if loadFailed {
+                                        Button("重试") {
+                                            Task { await load() }
+                                        }
+                                        .buttonStyle(.glassProminent)
                                     }
-                                    .buttonStyle(.glassProminent)
                                 }
-                            }
-                            .padding(.horizontal)
-                            .padding(.vertical, 24)
-                        } else {
-                            WaterfallGrid(
-                                visibleFrames,
-                                columnCount: 3,
-                                spacing: 2,
-                                id: \.selectionKey,
-                                aspectRatio: { frame in
-                                    coordinator.albumService.resolvedAspectRatio(for: frame) ?? 1.0
-                                }
-                            ) { frame, _, aspectRatio in
-                                AlbumGridCell(
-                                    item: frame,
-                                    isSelected: selection.contains(frame.selectionKey),
-                                    isSelecting: true,
-                                    // 连拍组内的帧必须携带 BurstId，否则相机会卡到超时。
-                                    isBurstFrame: true,
-                                    aspectRatio: aspectRatio
-                                )
-                                .onTapGesture {
-                                    toggleSelection(frame)
-                                }
-                                .contextMenu {
-                                    Button {
-                                        previewFrame = frame
-                                    } label: {
-                                        Label("查看大图", systemImage: "arrow.up.left.and.arrow.down.right")
-                                    }
-
-                                    Button {
-                                        toggleSelection(frame)
-                                    } label: {
-                                        Label(
-                                            selection.contains(frame.selectionKey) ? "取消选中" : "选中此帧",
-                                            systemImage: selection.contains(frame.selectionKey)
-                                                ? "xmark.circle"
-                                                : "checkmark.circle"
+                                .padding(.horizontal)
+                                .padding(.vertical, 24)
+                            } else {
+                                LazyVGrid(columns: columns, spacing: 2) {
+                                    ForEach(visibleFrames, id: \.selectionKey) { frame in
+                                        AlbumGridCell(
+                                            item: frame,
+                                            isSelected: selection.contains(frame.selectionKey),
+                                            isSelecting: true,
+                                            // 连拍组内的帧必须携带 BurstId，否则相机会卡到超时。
+                                            isBurstFrame: true
                                         )
+                                        .id(frame.selectionKey)
+                                        .matchedTransitionSource(id: frame.selectionKey, in: burstZoomNamespace)
+                                        .onTapGesture {
+                                            toggleSelection(frame)
+                                        }
+                                        .contextMenu {
+                                            Button {
+                                                currentPreviewKey = frame.selectionKey
+                                                isShowingPreview = true
+                                            } label: {
+                                                Label("查看大图", systemImage: "arrow.up.left.and.arrow.down.right")
+                                            }
+
+                                            Button {
+                                                toggleSelection(frame)
+                                            } label: {
+                                                Label(
+                                                    selection.contains(frame.selectionKey) ? "取消选中" : "选中此帧",
+                                                    systemImage: selection.contains(frame.selectionKey)
+                                                        ? "xmark.circle"
+                                                        : "checkmark.circle"
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
+                        .padding(.bottom, visibleFrames.isEmpty ? 24 : 104)
                     }
-                    .padding(.bottom, visibleFrames.isEmpty ? 24 : 104)
+                    .onChange(of: currentPreviewKey) { _, newKey in
+                        guard isShowingPreview, !newKey.isEmpty else {
+                            return
+                        }
+                        scrollProxy.scrollTo(newKey, anchor: .center)
+                    }
                 }
 
                 if !visibleFrames.isEmpty {
@@ -148,15 +156,17 @@ struct BurstGroupView: View {
                     .disabled(visibleFrames.isEmpty || isBusy)
                 }
             }
-            .fullScreenCover(item: $previewFrame) { frame in
+            .fullScreenCover(isPresented: $isShowingPreview) {
                 PhotoPreviewView(
-                    item: frame,
+                    items: visibleFrames,
+                    currentKey: $currentPreviewKey,
                     preferredJPEGSize: preferredJPEGSize,
                     saveToPhotoLibrary: saveToPhotoLibrary,
                     preferLightShare: preferLightShare,
                     isBurstFrame: true
                 )
                 .environmentObject(coordinator)
+                .navigationTransition(.zoom(sourceID: currentPreviewKey, in: burstZoomNamespace))
             }
             .cameraShareSheet($shareBatch, albumService: coordinator.albumService)
             .task {
@@ -169,7 +179,7 @@ struct BurstGroupView: View {
             .sensoryFeedback(.selection, trigger: selection.count)
             .albumToast(
                 coordinator.albumService,
-                isActive: previewFrame == nil && shareBatch == nil,
+                isActive: !isShowingPreview && shareBatch == nil,
                 topPadding: 8
             )
         }

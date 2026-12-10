@@ -33,11 +33,11 @@ struct PreparedShareBatch: Identifiable, Equatable {
     let fileURLs: [URL]
 }
 
-/// 相册浏览与下载业务层：懒加载分页（默认每页 36 张从新到旧）、缩略图离线程解码缓存、
+/// 相册浏览与下载业务层：懒加载分页（默认每页 50 张从新到旧，对齐 LUMIX Lab）、缩略图离线程解码缓存、
 /// 预览高清/原图回退、批量下载与临时目录 AirDrop 分享。
 @MainActor
 final class CameraAlbumService: ObservableObject {
-    static let defaultPageSize = 36
+    static let defaultPageSize = 50
     private static let shareDirectoryPrefix = "LumixShare-"
     private static let previewTempPrefix = "LumixPreview-"
     private static let maxClientFilterScanPages = 5
