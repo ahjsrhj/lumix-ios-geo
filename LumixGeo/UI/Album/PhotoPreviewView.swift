@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import CoreLocation
 import MapKit
 import SwiftUI
@@ -68,6 +70,7 @@ struct PhotoPreviewView: View {
     }
 
     @Namespace private var previewNamespace
+    @State private var scrolledKey: String?
     @State private var phase: TransitionPhase = .opening
     @State private var didStartOpening = false
     @State private var containerSize: CGSize = .zero
@@ -97,6 +100,29 @@ struct PhotoPreviewView: View {
     @State private var isPreparingShare = false
     @State private var shareBatch: PreparedShareBatch?
     @State private var shareTask: Task<Void, Never>?
+
+    init(
+        items: [CameraGalleryItem],
+        currentKey: Binding<String>,
+        frameStore: PhotoCellFrameStore,
+        preferredJPEGSize: CameraImageSize = .original,
+        saveToPhotoLibrary: Bool = true,
+        preferLightShare: Bool = true,
+        isBurstFrame: Bool = false,
+        onReachNearEnd: (() -> Void)? = nil,
+        onDismissComplete: @escaping () -> Void
+    ) {
+        self.items = items
+        self._currentKey = currentKey
+        self.frameStore = frameStore
+        self.preferredJPEGSize = preferredJPEGSize
+        self.saveToPhotoLibrary = saveToPhotoLibrary
+        self.preferLightShare = preferLightShare
+        self.isBurstFrame = isBurstFrame
+        self.onReachNearEnd = onReachNearEnd
+        self.onDismissComplete = onDismissComplete
+        self._scrolledKey = State(initialValue: currentKey.wrappedValue)
+    }
 
     private var currentItem: CameraGalleryItem? {
         items.first(where: { $0.selectionKey == currentKey }) ?? items.first
@@ -146,74 +172,91 @@ struct PhotoPreviewView: View {
                 let drawerHeight = infoDrawerHeight(for: size.height)
                 let photoLiftY = -(drawerHeight * 0.5) * infoProgress
 
-                ZStack(alignment: .bottom) {
+                ZStack(alignment: .topLeading) {
                     Color.black
                         .opacity(backdropOpacity)
+                        .ignoresSafeArea()
 
-                    if !items.isEmpty {
-                        TabView(selection: $currentKey) {
-                            ForEach(items, id: \.selectionKey) { item in
-                                let isActive = item.selectionKey == currentKey
-                                PreviewPhotoPageView(
-                                    item: item,
-                                    isBurstFrame: isBurstFrame,
-                                    isActive: isActive,
-                                    isInfoPresented: isShowingInfo,
-                                    originalRequestToken: originalRequestToken[item.selectionKey] ?? 0,
-                                    dragOffset: isActive
-                                        ? CGSize(
-                                            width: dragOffset.width,
-                                            height: dragOffset.height + photoLiftY
-                                        )
-                                        : CGSize(width: 0, height: photoLiftY),
-                                    dragScale: isActive ? dragScale : 1,
-                                    onSingleTap: {
-                                        guard phase == .interactive, !isDraggingToDismiss else {
-                                            return
-                                        }
-                                        if isShowingInfo || infoProgress > 0.05 {
-                                            setInfoPresented(false)
-                                        } else {
-                                            withAnimation(.easeInOut(duration: 0.2)) {
-                                                areControlsVisible.toggle()
+                    // 使用原生水平分页 ScrollView + LazyHStack 替代 TabView(.page)：
+                    // 末尾追加加载更多数据时不会重载当前页 UIViewRepresentable，彻底消除大图闪烁；
+                    // 显式归零 scrollContent 边距并忽略安全区，确保与进场 Hero 动画像素级居中对齐、交接零跳动。
+                    if !items.isEmpty, size.width > 0, size.height > 0 {
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing: 0) {
+                                ForEach(items, id: \.selectionKey) { item in
+                                    let isActive = item.selectionKey == currentKey
+                                    PreviewPhotoPageView(
+                                        albumService: coordinator.albumService,
+                                        item: item,
+                                        isBurstFrame: isBurstFrame,
+                                        isActive: isActive,
+                                        isClosing: phase == .closing,
+                                        isInfoPresented: isShowingInfo || infoProgress > 0.05,
+                                        isDraggingToDismiss: isDraggingToDismiss,
+                                        originalRequestToken: originalRequestToken[item.selectionKey] ?? 0,
+                                        dragOffset: isActive
+                                            ? CGSize(
+                                                width: dragOffset.width,
+                                                height: dragOffset.height + photoLiftY
+                                            )
+                                            : CGSize(width: 0, height: photoLiftY),
+                                        dragScale: isActive ? dragScale : 1,
+                                        onSingleTap: {
+                                            guard phase == .interactive, !isDraggingToDismiss else {
+                                                return
                                             }
+                                            if isShowingInfo || infoProgress > 0.05 {
+                                                setInfoPresented(false)
+                                            } else {
+                                                withAnimation(.easeInOut(duration: 0.2)) {
+                                                    areControlsVisible.toggle()
+                                                }
+                                            }
+                                        },
+                                        onImageChanged: { image in
+                                            pageImages[item.selectionKey] = image
+                                        },
+                                        onSourceChanged: { source in
+                                            pageSources[item.selectionKey] = source
+                                        },
+                                        onUpgradingChanged: { isUpgrading in
+                                            if isUpgrading {
+                                                upgradingKeys.insert(item.selectionKey)
+                                            } else {
+                                                upgradingKeys.remove(item.selectionKey)
+                                            }
+                                        },
+                                        onVerticalPanChanged: { mode, translation in
+                                            handleVerticalPanChanged(
+                                                mode: mode,
+                                                translation: translation,
+                                                drawerHeight: drawerHeight
+                                            )
+                                        },
+                                        onVerticalPanEnded: { mode, translation, velocity in
+                                            handleVerticalPanEnded(
+                                                mode: mode,
+                                                translation: translation,
+                                                velocity: velocity,
+                                                drawerHeight: drawerHeight,
+                                                containerSize: size,
+                                                containerOrigin: origin
+                                            )
                                         }
-                                    },
-                                    onImageChanged: { image in
-                                        pageImages[item.selectionKey] = image
-                                    },
-                                    onSourceChanged: { source in
-                                        pageSources[item.selectionKey] = source
-                                    },
-                                    onUpgradingChanged: { isUpgrading in
-                                        if isUpgrading {
-                                            upgradingKeys.insert(item.selectionKey)
-                                        } else {
-                                            upgradingKeys.remove(item.selectionKey)
-                                        }
-                                    },
-                                    onVerticalPanChanged: { mode, translation in
-                                        handleVerticalPanChanged(
-                                            mode: mode,
-                                            translation: translation,
-                                            drawerHeight: drawerHeight
-                                        )
-                                    },
-                                    onVerticalPanEnded: { mode, translation, velocity in
-                                        handleVerticalPanEnded(
-                                            mode: mode,
-                                            translation: translation,
-                                            velocity: velocity,
-                                            drawerHeight: drawerHeight,
-                                            containerSize: size,
-                                            containerOrigin: origin
-                                        )
-                                    }
-                                )
-                                .tag(item.selectionKey)
+                                    )
+                                    .frame(width: size.width, height: size.height)
+                                    .id(item.selectionKey)
+                                }
                             }
+                            .scrollTargetLayout()
                         }
-                        .tabViewStyle(.page(indexDisplayMode: .never))
+                        .frame(width: size.width, height: size.height)
+                        .contentMargins(.all, 0, for: .scrollContent)
+                        .ignoresSafeArea()
+                        .scrollIndicators(.hidden)
+                        .scrollTargetBehavior(.paging)
+                        .scrollPosition(id: $scrolledKey)
+                        .scrollDisabled(isDraggingToDismiss)
                         .opacity(phase == .interactive ? 1 : 0)
                         .allowsHitTesting(phase == .interactive)
                     }
@@ -242,6 +285,7 @@ struct PhotoPreviewView: View {
                         )
                         .frame(width: size.width, height: drawerHeight)
                         .offset(y: (1 - infoProgress) * drawerHeight)
+                        .frame(width: size.width, height: size.height, alignment: .bottom)
                         .opacity(min(1, Double(infoProgress) * 1.4))
                     }
 
@@ -305,7 +349,15 @@ struct PhotoPreviewView: View {
         .statusBarHidden(
             !areControlsVisible && !isShowingInfo && phase == .interactive && !isDraggingToDismiss
         )
-        .onChange(of: currentKey) { _, _ in
+        .onChange(of: scrolledKey) { _, newKey in
+            if let newKey, newKey != currentKey {
+                currentKey = newKey
+            }
+        }
+        .onChange(of: currentKey) { _, newKey in
+            if scrolledKey != newKey {
+                scrolledKey = newKey
+            }
             if let index = currentIndex, index >= max(0, items.count - 6) {
                 onReachNearEnd?()
             }
@@ -1238,14 +1290,18 @@ private struct PhotoInfoPanelView: View {
     }
 }
 
-/// 单页全屏图片容器：首帧直接展示已缓存缩略图以保证过渡无缝衔接，仅在成为当前页时拉取高清版本。
+/// 单页全屏媒体容器：
+/// - 不直接订阅 `GeoSyncCoordinator`，避免定位/蓝牙/列表后台更新触发预览页无效重绘与闪烁；
+/// - 静态照片支持首帧秒出缩略图并按需升级高清预览/原图；
+/// - MP4 / MOV 视频支持封面居中播放按钮、带进度与取消的本地缓冲及 `AVKit` 原生全屏播放。
 private struct PreviewPhotoPageView: View {
-    @EnvironmentObject private var coordinator: GeoSyncCoordinator
-
+    let albumService: CameraAlbumService
     let item: CameraGalleryItem
     let isBurstFrame: Bool
     let isActive: Bool
+    let isClosing: Bool
     let isInfoPresented: Bool
+    let isDraggingToDismiss: Bool
     let originalRequestToken: Int
     let dragOffset: CGSize
     let dragScale: CGFloat
@@ -1261,15 +1317,31 @@ private struct PreviewPhotoPageView: View {
     @State private var didAttemptUpgrade = false
     @State private var isLoadingPreview = true
 
+    @State private var videoPlayer: AVPlayer?
+    @State private var isBufferingVideo = false
+    @State private var videoBufferProgress: Double = 0
+    @State private var videoLoadTask: Task<Void, Never>?
+
+    private var isVideo: Bool {
+        item.mediaType?.isVideo == true
+    }
+
     var body: some View {
         let displayImage = image
-            ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 0)
-            ?? coordinator.albumService.cachedThumbnailImage(for: item, category: 1)
+            ?? albumService.cachedThumbnailImage(for: item, category: 0)
+            ?? albumService.cachedThumbnailImage(for: item, category: 1)
 
         ZStack {
             Color.clear
 
-            if let displayImage {
+            if let videoPlayer {
+                VideoPlayer(player: videoPlayer)
+                    .padding(.top, 64)
+                    .padding(.bottom, 92)
+                    .scaleEffect(dragScale, anchor: .center)
+                    .offset(dragOffset)
+                    .accessibilityLabel(item.fileName ?? "视频播放")
+            } else if let displayImage {
                 ZoomablePhotoView(
                     image: displayImage,
                     isInfoPresented: isInfoPresented,
@@ -1277,10 +1349,11 @@ private struct PreviewPhotoPageView: View {
                     onVerticalPanChanged: onVerticalPanChanged,
                     onVerticalPanEnded: onVerticalPanEnded
                 )
+                .ignoresSafeArea()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scaleEffect(dragScale, anchor: .center)
                 .offset(dragOffset)
-                .accessibilityLabel(item.fileName ?? "照片预览")
+                .accessibilityLabel(item.fileName ?? (isVideo ? "视频封面" : "照片预览"))
                 .accessibilityAddTraits(.isImage)
             } else if isLoadingPreview {
                 ProgressView()
@@ -1296,9 +1369,19 @@ private struct PreviewPhotoPageView: View {
                 }
                 .onTapGesture(perform: onSingleTap)
             }
+
+            if isVideo,
+               videoPlayer == nil,
+               !isInfoPresented,
+               !isDraggingToDismiss,
+               !isClosing {
+                videoPlayOverlay
+                    .offset(dragOffset)
+            }
         }
         .task(id: isActive) {
-            guard isActive else {
+            if !isActive {
+                stopVideoPlayback(cancelBuffering: true)
                 return
             }
             await loadBestPreviewIfNeeded()
@@ -1309,10 +1392,133 @@ private struct PreviewPhotoPageView: View {
             }
             await upgradeToOriginal()
         }
+        .onChange(of: isClosing) { _, closing in
+            if closing {
+                stopVideoPlayback(cancelBuffering: true)
+            }
+        }
+        .onDisappear {
+            stopVideoPlayback(cancelBuffering: true)
+        }
+    }
+
+    @ViewBuilder
+    private var videoPlayOverlay: some View {
+        if isBufferingVideo {
+            VStack(spacing: 12) {
+                ProgressView(value: videoBufferProgress)
+                    .progressViewStyle(.circular)
+                    .tint(.white)
+                    .scaleEffect(1.2)
+
+                Text("正在缓冲视频 \(Int(videoBufferProgress * 100))%")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white)
+
+                Button("取消") {
+                    stopVideoPlayback(cancelBuffering: true)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.18), in: Capsule())
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 18)
+            .liquidGlassClearCard()
+        } else {
+            VStack(spacing: 10) {
+                Button {
+                    startVideoPlayback()
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.title.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .offset(x: 2)
+                        .frame(width: 68, height: 68)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCircle(clear: true, interactive: true)
+                .accessibilityLabel("播放视频")
+
+                if let duration = item.durationText, !duration.isEmpty {
+                    Text(duration)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .liquidGlassClearCapsule()
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+
+    private func startVideoPlayback() {
+        guard isVideo, !isBufferingVideo else {
+            return
+        }
+        videoLoadTask?.cancel()
+
+        if let cachedURL = albumService.cachedVideoPreviewURL(for: item) {
+            presentVideoPlayer(url: cachedURL)
+            return
+        }
+
+        isBufferingVideo = true
+        videoBufferProgress = 0
+        videoLoadTask = Task {
+            do {
+                let fileURL = try await albumService.prepareVideoPreviewURL(for: item) { progress in
+                    videoBufferProgress = progress
+                }
+                guard !Task.isCancelled, isActive, !isClosing else {
+                    isBufferingVideo = false
+                    return
+                }
+                isBufferingVideo = false
+                presentVideoPlayer(url: fileURL)
+            } catch {
+                isBufferingVideo = false
+                if !CameraHTTPSClient.isCancellation(error) {
+                    albumService.toast = ToastMessage(
+                        kind: .failure,
+                        text: "视频缓冲失败：\(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+
+    private func presentVideoPlayer(url: URL) {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            // 音频会话配置失败不阻塞视频画面播放。
+        }
+        let player = AVPlayer(url: url)
+        videoPlayer = player
+        player.play()
+    }
+
+    private func stopVideoPlayback(cancelBuffering: Bool) {
+        if cancelBuffering {
+            videoLoadTask?.cancel()
+            videoLoadTask = nil
+            isBufferingVideo = false
+        }
+        if let player = videoPlayer {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            videoPlayer = nil
+        }
     }
 
     private func loadBestPreviewIfNeeded() async {
-        if let hdCached = coordinator.albumService.cachedThumbnailImage(for: item, category: 0) {
+        if let hdCached = albumService.cachedThumbnailImage(for: item, category: 0) {
             image = hdCached
             imageSource = .hdPreview
             isLoadingPreview = false
@@ -1321,7 +1527,7 @@ private struct PreviewPhotoPageView: View {
             didAttemptUpgrade = true
             return
         }
-        if let thumb = coordinator.albumService.cachedThumbnailImage(for: item, category: 1) {
+        if let thumb = albumService.cachedThumbnailImage(for: item, category: 1) {
             if image == nil {
                 image = thumb
                 imageSource = .thumbnail
@@ -1343,7 +1549,7 @@ private struct PreviewPhotoPageView: View {
             isLoadingPreview = false
         }
 
-        let result = await coordinator.albumService.loadPreviewImage(
+        let result = await albumService.loadPreviewImage(
             for: item,
             isBurstFrame: isBurstFrame
         )
@@ -1366,7 +1572,7 @@ private struct PreviewPhotoPageView: View {
         defer {
             onUpgradingChanged(false)
         }
-        if let original = await coordinator.albumService.loadOriginalPreviewImage(for: item) {
+        if let original = await albumService.loadOriginalPreviewImage(for: item) {
             withAnimation(.easeOut(duration: 0.2)) {
                 image = original
                 imageSource = .original
@@ -1374,7 +1580,7 @@ private struct PreviewPhotoPageView: View {
             onImageChanged(original)
             onSourceChanged(.original)
         } else {
-            coordinator.albumService.toast = ToastMessage(
+            albumService.toast = ToastMessage(
                 kind: .failure,
                 text: "加载原图预览失败"
             )
@@ -1488,6 +1694,7 @@ struct ZoomablePhotoView: UIViewRepresentable {
         scrollView.alwaysBounceHorizontal = false
         scrollView.isScrollEnabled = false
         scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.automaticallyAdjustsScrollIndicatorInsets = false
         scrollView.delegate = context.coordinator
 
         let imageView = UIImageView(image: image)

@@ -52,23 +52,25 @@ struct CameraAlbumView: View {
             .animation(.snappy, value: isSelecting)
             .animation(.snappy, value: coordinator.wifiManager.state)
             .sensoryFeedback(.selection, trigger: selection.count)
-            // 使用透明全屏容器 + 关闭系统默认滑入滑出，由 PhotoPreviewView 接管原位弹簧放大与下拉仅缩放照片的动效，
-            // 彻底隔离触摸手势，避免下滑关闭时透传触发底层相册列表下拉刷新或顶部留白。
+            // 使用透明全屏容器 + 关闭系统默认滑入滑出，由 PhotoPreviewView 接管原位弹簧放大与下拉仅缩放照片的动效；
+            // 传入稳定列表 `items`（而非每解完一张缩略图就变动的 `visibleItems`），并在预览期间暂停后台缩略图预取，
+            // 彻底杜绝列表加载更多或后台缩略图就绪时引起的大图闪烁。
             .fullScreenCover(isPresented: $isShowingPreview) {
                 PhotoPreviewView(
-                    items: coordinator.albumService.visibleItems,
+                    items: coordinator.albumService.items,
                     currentKey: $currentPreviewKey,
                     frameStore: cellFrameStore,
                     preferredJPEGSize: preferredJPEGSize,
                     saveToPhotoLibrary: true,
                     preferLightShare: preferLightShare,
                     onReachNearEnd: {
-                        guard coordinator.albumService.canLoadMore,
-                              !coordinator.albumService.isResolvingCurrentPageThumbnails else {
+                        guard coordinator.albumService.canLoadMore else {
                             return
                         }
                         Task {
-                            await coordinator.albumService.loadMore()
+                            await coordinator.albumService.loadMore(
+                                ignoringThumbnailResolutionGate: true
+                            )
                         }
                     },
                     onDismissComplete: {
@@ -77,10 +79,16 @@ struct CameraAlbumView: View {
                         withTransaction(transaction) {
                             isShowingPreview = false
                         }
+                        coordinator.albumService.resumeMainThumbnailPrefetchAfterPreview()
                     }
                 )
                 .environmentObject(coordinator)
                 .presentationBackground(.clear)
+            }
+            .onChange(of: isShowingPreview) { _, showing in
+                if !showing {
+                    coordinator.albumService.resumeMainThumbnailPrefetchAfterPreview()
+                }
             }
             .sheet(item: $burstItem) { item in
                 BurstGroupView(
@@ -759,6 +767,7 @@ struct CameraAlbumView: View {
         if item.isBurst {
             burstItem = item
         } else {
+            coordinator.albumService.pauseMainThumbnailPrefetchForPreview()
             currentPreviewKey = item.selectionKey
             var transaction = Transaction()
             transaction.disablesAnimations = true

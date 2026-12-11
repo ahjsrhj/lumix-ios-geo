@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import ImageIO
 import UIKit
@@ -38,8 +39,11 @@ struct PreparedShareBatch: Identifiable, Equatable {
 @MainActor
 final class CameraAlbumService: ObservableObject {
     static let defaultPageSize = 50
+    static let thumbnailDiskCacheLimitBytes: UInt64 = ThumbnailDiskCache.maxBytes
     private static let shareDirectoryPrefix = "LumixShare-"
     private static let previewTempPrefix = "LumixPreview-"
+    private static let videoPreviewDirectoryName = "LumixVideoPreview"
+    private static let maxCachedPreviewVideos = 3
     private static let maxClientFilterScanPages = 5
 
     let httpClient: CameraHTTPSClient
@@ -87,6 +91,8 @@ final class CameraAlbumService: ObservableObject {
     static let fixedSlot = "SD1"
     private let gridImageCache = NSCache<NSString, UIImage>()
     private let previewImageCache = NSCache<NSString, UIImage>()
+    /// 列表缩略图磁盘 LRU 缓存（最大 300 MB，跨重连持久保存，仅由 LRU 淘汰或诊断页手动清空）。
+    private let thumbnailDiskCache = ThumbnailDiskCache()
     /// 缩略图请求闸门：严格 1 路串行（对齐 LUMIX Lab `what=25`），并在列表翻页/下载时暂停派发。
     private let thumbnailGate = ThumbnailRequestGate(maxConcurrent: 1)
     private let fileManager = FileManager.default
@@ -95,6 +101,8 @@ final class CameraAlbumService: ObservableObject {
     private var mainPrefetchTask: Task<Void, Never>?
     private var burstPrefetchTask: Task<Void, Never>?
     private var isBurstPrefetchActive = false
+    /// 大图预览期间暂停主相册后台缩略图预取，避免频繁变更 `readyThumbnailKeys` 触发重绘并与高清图/视频缓冲争抢相机连接。
+    private var isMainPrefetchPausedForPreview = false
     private var cancellables: Set<AnyCancellable> = []
     /// 已上报过的通信中断时间戳：避免同一轮断链被缩略图并发失败重复触发几十次探测。
     private var lastLinkFailureReport: Date?
@@ -299,12 +307,12 @@ final class CameraAlbumService: ObservableObject {
         await reload()
     }
 
-    /// 上拉增量加载更早的照片（只有当前页所有照片完成缩略图/尺寸解析后才允许触发下一页）。
-    func loadMore() async {
+    /// 上拉增量加载更早的照片（列表滚动默认需当前页全部缩略图解析完毕才触发；全屏预览滑近末尾时允许跳过该门禁）。
+    func loadMore(ignoringThumbnailResolutionGate: Bool = false) async {
         guard !isLoading,
               !isRefreshing,
               !isLoadingMore,
-              !isResolvingCurrentPageThumbnails,
+              (ignoringThumbnailResolutionGate || !isResolvingCurrentPageThumbnails),
               let cursor = nextStartIndex,
               cursor > 0 else {
             return
@@ -481,9 +489,12 @@ final class CameraAlbumService: ObservableObject {
         return nil
     }
 
-    /// 优先为主相册按序串行预取缩略图；当连拍组打开时让路。
+    /// 优先为主相册按序串行预取缩略图；当连拍组或全屏预览打开时让路。
     func startMainThumbnailPrefetch() {
-        guard mainPrefetchTask == nil, !isBurstPrefetchActive, !items.isEmpty else {
+        guard mainPrefetchTask == nil,
+              !isBurstPrefetchActive,
+              !isMainPrefetchPausedForPreview,
+              !items.isEmpty else {
             return
         }
         let generation = loadGeneration
@@ -501,7 +512,8 @@ final class CameraAlbumService: ObservableObject {
             var index = 0
             while !Task.isCancelled,
                   self.loadGeneration == generation,
-                  !self.isBurstPrefetchActive {
+                  !self.isBurstPrefetchActive,
+                  !self.isMainPrefetchPausedForPreview {
                 guard index < self.items.count else {
                     break
                 }
@@ -515,7 +527,8 @@ final class CameraAlbumService: ObservableObject {
                 let decoded = await self.thumbnailImage(for: item, category: 1, isBurstFrame: false)
                 guard !Task.isCancelled,
                       self.loadGeneration == generation,
-                      !self.isBurstPrefetchActive else {
+                      !self.isBurstPrefetchActive,
+                      !self.isMainPrefetchPausedForPreview else {
                     break
                 }
                 // 无论成功还是失败跳过，都标记该条目已完成本轮解析尝试。
@@ -528,11 +541,32 @@ final class CameraAlbumService: ObservableObject {
             if !Task.isCancelled,
                self.loadGeneration == generation,
                !self.isBurstPrefetchActive,
+               !self.isMainPrefetchPausedForPreview,
                !self.items.isEmpty,
                self.visibleItems.isEmpty {
                 self.wifiManager.handleAlbumLoadFailure(reason: "未能加载任何缩略图")
             }
         }
+    }
+
+    /// 打开全屏大图预览时暂停主相册后台缩略图预取：既消除每张小图完成时引发的刷新干扰，又把相机带宽留给高清图与视频。
+    func pauseMainThumbnailPrefetchForPreview() {
+        isMainPrefetchPausedForPreview = true
+        mainPrefetchTask?.cancel()
+        mainPrefetchTask = nil
+        if !isBurstPrefetchActive {
+            isPrefetchingThumbnails = false
+        }
+    }
+
+    /// 关闭全屏大图预览后恢复主相册剩余缩略图预取。
+    func resumeMainThumbnailPrefetchAfterPreview() {
+        guard isMainPrefetchPausedForPreview else {
+            return
+        }
+        isMainPrefetchPausedForPreview = false
+        syncCachedThumbnailReadiness(for: items)
+        startMainThumbnailPrefetch()
     }
 
     /// 连拍页打开时暂停主相册预取并串行预取连拍帧缩略图。
@@ -611,6 +645,28 @@ final class CameraAlbumService: ObservableObject {
             return nil
         }
 
+        // 列表小图（category == 1）优先命中本地磁盘 LRU 缓存（最大 300 MB），免去重复向相机拉取。
+        let diskKey = category == 1 ? thumbnailDiskCacheKey(for: item) : nil
+        if let diskKey,
+           let cachedDiskData = await thumbnailDiskCache.loadData(forKey: diskKey) {
+            guard !Task.isCancelled else {
+                return nil
+            }
+            let decodedFromDisk = await Task.detached(priority: .userInitiated) {
+                UIImage(data: cachedDiskData)?.preparingForDisplay()
+            }.value
+            if !Task.isCancelled, let decodedFromDisk {
+                targetCache.setObject(
+                    decodedFromDisk,
+                    forKey: key,
+                    cost: Self.cacheCost(for: decodedFromDisk)
+                )
+                readyThumbnailKeys.insert(item.selectionKey)
+                recordThumbnailAspectRatio(decodedFromDisk, for: item)
+                return decodedFromDisk
+            }
+        }
+
         pendingThumbnailCount += 1
         isLoadingThumbnails = true
         defer {
@@ -644,7 +700,8 @@ final class CameraAlbumService: ObservableObject {
         let maxPixel = category == 1 ? 480 : 2048
         let fallbackOrientation = item.orientation
         let shouldExtractMetadata = category == 0
-        let (decoded, parsedMetadata): (UIImage?, CameraPhotoMetadata?) = await Task.detached(priority: .userInitiated) {
+        let shouldEncodeForDisk = category == 1
+        let (decoded, parsedMetadata, encodedDiskData): (UIImage?, CameraPhotoMetadata?, Data?) = await Task.detached(priority: .userInitiated) {
             let image = Self.decodeImage(
                 data: data,
                 maxPixel: maxPixel,
@@ -657,7 +714,11 @@ final class CameraAlbumService: ObservableObject {
                     includeImagePixelDimensions: false
                 )
                 : nil
-            return (image, metadata)
+            // 落盘保存已摆正且裁去黑边的 JPEG，下次冷启动命中磁盘缓存时无需重复旋转与裁边。
+            let diskBytes: Data? = shouldEncodeForDisk
+                ? (image?.jpegData(compressionQuality: 0.88) ?? data)
+                : nil
+            return (image, metadata, diskBytes)
         }.value
 
         if let parsedMetadata, parsedMetadata.hasDetailedEXIF {
@@ -670,6 +731,12 @@ final class CameraAlbumService: ObservableObject {
         targetCache.setObject(decoded, forKey: key, cost: Self.cacheCost(for: decoded))
         if category == 1 {
             readyThumbnailKeys.insert(item.selectionKey)
+            if let diskKey, let encodedDiskData {
+                let cacheActor = thumbnailDiskCache
+                Task.detached(priority: .utility) {
+                    await cacheActor.store(encodedDiskData, forKey: diskKey)
+                }
+            }
         }
         recordThumbnailAspectRatio(decoded, for: item)
         return decoded
@@ -856,9 +923,154 @@ final class CameraAlbumService: ObservableObject {
         }
     }
 
+    // MARK: - MP4 / MOV 视频预览缓冲
+
+    /// 检查本地是否已有该视频的临时预览文件（本次会话内重复播放零等待）。
+    func cachedVideoPreviewURL(for item: CameraGalleryItem) -> URL? {
+        guard let targetURL = videoPreviewFileURL(for: item),
+              fileManager.fileExists(atPath: targetURL.path),
+              let attributes = try? fileManager.attributesOfItem(atPath: targetURL.path),
+              let size = (attributes[.size] as? NSNumber)?.int64Value,
+              size > 0 else {
+            return nil
+        }
+        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: targetURL.path)
+        return targetURL
+    }
+
+    /// 缓冲相机视频到临时目录用于全屏 `AVPlayer` 播放（支持 Range 分块、进度回调与中途取消清理）。
+    func prepareVideoPreviewURL(
+        for item: CameraGalleryItem,
+        onProgress: @escaping @MainActor (Double) -> Void
+    ) async throws -> URL {
+        guard let mediaType = item.mediaType, mediaType.isVideo else {
+            throw CameraHTTPError.malformedResponse
+        }
+        if let existing = cachedVideoPreviewURL(for: item) {
+            onProgress(1)
+            return existing
+        }
+
+        let directory = videoPreviewDirectoryURL()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard let destination = videoPreviewFileURL(for: item) else {
+            throw CameraHTTPError.malformedResponse
+        }
+        let partURL = destination.appendingPathExtension("part-\(UUID().uuidString)")
+        let request = CameraDownloadRequest(
+            imageID: item.imageID,
+            type: mediaType,
+            imageSize: .original,
+            burstID: item.burstID,
+            fileName: item.fileName
+        )
+
+        eventLog.log(
+            "开始缓冲视频预览（\(item.fileName ?? item.imageID)）。",
+            category: "相册"
+        )
+        onProgress(0)
+
+        do {
+            let expectedSize = item.expectedDownloadSize(for: request)
+            _ = try await withThumbnailsPaused {
+                try await httpClient.downloadImageToFile(
+                    request,
+                    destination: partURL,
+                    expectedSize: expectedSize
+                ) { @Sendable progress in
+                    Task { @MainActor in
+                        onProgress(progress)
+                    }
+                }
+            }
+            guard !Task.isCancelled else {
+                try? fileManager.removeItem(at: partURL)
+                throw CancellationError()
+            }
+            if fileManager.fileExists(atPath: destination.path) {
+                try? fileManager.removeItem(at: destination)
+            }
+            try fileManager.moveItem(at: partURL, to: destination)
+            trimCachedPreviewVideos(keepingAtMost: Self.maxCachedPreviewVideos)
+            onProgress(1)
+            return destination
+        } catch {
+            try? fileManager.removeItem(at: partURL)
+            if !CameraHTTPSClient.isCancellation(error) {
+                eventLog.log(
+                    "视频缓冲失败（\(item.fileName ?? item.imageID)）：\(error.localizedDescription)",
+                    level: .warning,
+                    category: "相册"
+                )
+                reportLinkFailureIfNeeded(error, context: "缓冲视频预览")
+            }
+            throw error
+        }
+    }
+
+    private func videoPreviewDirectoryURL() -> URL {
+        fileManager.temporaryDirectory.appendingPathComponent(
+            Self.videoPreviewDirectoryName,
+            isDirectory: true
+        )
+    }
+
+    private func videoPreviewFileURL(for item: CameraGalleryItem) -> URL? {
+        guard let mediaType = item.mediaType, mediaType.isVideo else {
+            return nil
+        }
+        let seed = "\(item.imageID)|\(item.burstID ?? "")|\(item.fileName ?? "")|\(item.fileSize ?? 0)"
+        let digest = SHA256.hash(data: Data(seed.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return videoPreviewDirectoryURL()
+            .appendingPathComponent("\(digest).\(mediaType.fileExtension)")
+    }
+
+    private func trimCachedPreviewVideos(keepingAtMost limit: Int) {
+        let directory = videoPreviewDirectoryURL()
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), urls.count > limit else {
+            return
+        }
+        let sorted = urls.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        for obsolete in sorted.dropFirst(limit) {
+            try? fileManager.removeItem(at: obsolete)
+        }
+    }
+
+    // MARK: - 缓存管理（内存 + 300MB 磁盘 LRU）
+
     func clearCaches() {
         gridImageCache.removeAllObjects()
         previewImageCache.removeAllObjects()
+    }
+
+    /// 统计当前列表缩略图磁盘缓存占用字节数（供诊断页展示）。
+    func thumbnailDiskCacheSizeBytes() async -> UInt64 {
+        await thumbnailDiskCache.totalBytes()
+    }
+
+    /// 清空全部缩略图磁盘缓存、内存图片缓存与临时视频预览缓存（供诊断页按钮调用）。
+    @discardableResult
+    func clearAllImageCaches() async -> UInt64 {
+        clearCaches()
+        let freedThumbnailBytes = await thumbnailDiskCache.clearAll()
+        try? fileManager.removeItem(at: videoPreviewDirectoryURL())
+        let formatted = ByteCountFormatter.string(
+            fromByteCount: Int64(freedThumbnailBytes),
+            countStyle: .file
+        )
+        eventLog.log("已清空图片缓存（释放 \(formatted)）。", category: "相册")
+        return freedThumbnailBytes
     }
 
     func clearBatchSummary() {
@@ -872,6 +1084,7 @@ final class CameraAlbumService: ObservableObject {
         burstPrefetchTask?.cancel()
         burstPrefetchTask = nil
         isBurstPrefetchActive = false
+        isMainPrefetchPausedForPreview = false
         isPrefetchingThumbnails = false
         lastLinkFailureReport = nil
         clearCaches()
@@ -1026,7 +1239,8 @@ final class CameraAlbumService: ObservableObject {
         for url in entries {
             let name = url.lastPathComponent
             if name.hasPrefix(Self.shareDirectoryPrefix)
-                || name.hasPrefix(Self.previewTempPrefix) {
+                || name.hasPrefix(Self.previewTempPrefix)
+                || name == Self.videoPreviewDirectoryName {
                 try? fileManager.removeItem(at: url)
             }
         }
@@ -1346,6 +1560,17 @@ final class CameraAlbumService: ObservableObject {
         "\(item.imageID)#\(category)#\(item.burstID ?? "")" as NSString
     }
 
+    private func thumbnailDiskCacheKey(for item: CameraGalleryItem) -> String {
+        let components = [
+            item.imageID,
+            item.burstID ?? "",
+            item.fileName ?? "",
+            item.dateWithMs ?? item.date ?? "",
+            item.fileSize.map(String.init) ?? ""
+        ]
+        return components.joined(separator: "|")
+    }
+
     private func originalPreviewCacheKey(for item: CameraGalleryItem) -> NSString {
         "orig#\(item.imageID)#\(item.burstID ?? "")" as NSString
     }
@@ -1530,6 +1755,146 @@ actor ThumbnailRequestGate {
             let waiter = waiters.removeFirst()
             activeCount += 1
             waiter.continuation.resume(returning: epoch)
+        }
+    }
+}
+
+/// 列表缩略图磁盘 LRU 缓存：存放在 `Library/Caches/LumixThumbnailCache`，上限 300 MiB，超限时按最近访问时间淘汰最旧文件。
+actor ThumbnailDiskCache {
+    static let maxBytes: UInt64 = 300 * 1024 * 1024
+    private static let trimTargetBytes: UInt64 = 270 * 1024 * 1024
+    private static let directoryName = "LumixThumbnailCache"
+
+    private let fileManager = FileManager.default
+    private let cacheDirectory: URL
+    private var estimatedBytes: UInt64?
+    private var writesSinceAudit = 0
+
+    init(directory: URL? = nil) {
+        if let directory {
+            self.cacheDirectory = directory
+        } else {
+            let cachesRoot = FileManager.default.urls(
+                for: .cachesDirectory,
+                in: .userDomainMask
+            ).first ?? FileManager.default.temporaryDirectory
+            self.cacheDirectory = cachesRoot.appendingPathComponent(
+                Self.directoryName,
+                isDirectory: true
+            )
+        }
+    }
+
+    func loadData(forKey key: String) -> Data? {
+        let url = fileURL(forKey: key)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        // 更新修改时间，维护 LRU 访问热度。
+        try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        return data
+    }
+
+    func store(_ data: Data, forKey key: String) {
+        guard !data.isEmpty else {
+            return
+        }
+        ensureDirectoryExists()
+        let url = fileURL(forKey: key)
+        let previousSize = fileSize(at: url)
+        do {
+            try data.write(to: url, options: .atomic)
+            let newSize = UInt64(data.count)
+            if let current = estimatedBytes {
+                estimatedBytes = current >= previousSize
+                    ? (current - previousSize + newSize)
+                    : newSize
+            }
+            writesSinceAudit += 1
+            if (estimatedBytes ?? 0) > Self.maxBytes || writesSinceAudit >= 40 {
+                trimIfNeeded()
+            }
+        } catch {
+            // 磁盘写入失败不影响内存态展示。
+        }
+    }
+
+    func totalBytes() -> UInt64 {
+        let entries = listEntries()
+        let total = entries.reduce(UInt64(0)) { $0 + $1.size }
+        estimatedBytes = total
+        return total
+    }
+
+    func clearAll() -> UInt64 {
+        let freed = totalBytes()
+        try? fileManager.removeItem(at: cacheDirectory)
+        estimatedBytes = 0
+        writesSinceAudit = 0
+        return freed
+    }
+
+    private func trimIfNeeded() {
+        writesSinceAudit = 0
+        var entries = listEntries()
+        var total = entries.reduce(UInt64(0)) { $0 + $1.size }
+        guard total > Self.maxBytes else {
+            estimatedBytes = total
+            return
+        }
+        // 按最近访问/修改时间从旧到新排序，淘汰最久未使用的缩略图直到回落至 270 MiB。
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            guard total > Self.trimTargetBytes else {
+                break
+            }
+            try? fileManager.removeItem(at: entry.url)
+            total = total >= entry.size ? (total - entry.size) : 0
+        }
+        estimatedBytes = total
+    }
+
+    private func ensureDirectoryExists() {
+        if !fileManager.fileExists(atPath: cacheDirectory.path) {
+            try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        }
+    }
+
+    private func fileURL(forKey key: String) -> URL {
+        let digest = SHA256.hash(data: Data(key.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return cacheDirectory.appendingPathComponent("\(digest).jpg")
+    }
+
+    private func fileSize(at url: URL) -> UInt64 {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize,
+              size > 0 else {
+            return 0
+        }
+        return UInt64(size)
+    }
+
+    private func listEntries() -> [(url: URL, size: UInt64, modified: Date)] {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return urls.compactMap { url in
+            guard let values = try? url.resourceValues(
+                forKeys: [.fileSizeKey, .contentModificationDateKey]
+            ) else {
+                return nil
+            }
+            let size = UInt64(max(0, values.fileSize ?? 0))
+            let modified = values.contentModificationDate ?? .distantPast
+            return (url, size, modified)
         }
     }
 }

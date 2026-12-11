@@ -11,6 +11,9 @@ struct DiagnosticsView: View {
     @State private var selectedCategory: String?
     @State private var minimumLevel: EventLogEntry.Level?
     @State private var showingClearConfirmation = false
+    @State private var showingClearCacheConfirmation = false
+    @State private var thumbnailCacheBytes: UInt64 = 0
+    @State private var isClearingCache = false
     /// 缓存筛选结果：避免 header / isEmpty / ForEach 各求值一次造成重复过滤。
     @State private var visibleEntries: [EventLogEntry] = []
 
@@ -78,6 +81,9 @@ struct DiagnosticsView: View {
             .onAppear {
                 refreshEntries()
             }
+            .task {
+                await refreshThumbnailCacheSize()
+            }
             // 监听末尾条目 ID 与总数：避免日志达 200 条上限滚动淘汰后 count 不变导致界面停止刷新。
             .onChange(of: logStore.entries.last?.id) { _, _ in
                 refreshEntries()
@@ -98,6 +104,18 @@ struct DiagnosticsView: View {
         visibleEntries = logStore
             .filtered(category: selectedCategory, minimumLevel: minimumLevel)
             .reversed()
+    }
+
+    private func refreshThumbnailCacheSize() async {
+        thumbnailCacheBytes = await coordinator.albumService.thumbnailDiskCacheSizeBytes()
+    }
+
+    private var formattedThumbnailCacheUsage: String {
+        let used = ByteCountFormatter.string(
+            fromByteCount: Int64(thumbnailCacheBytes),
+            countStyle: .file
+        )
+        return "\(used) / 300 MB"
     }
 
     // MARK: - 实时状态
@@ -199,6 +217,11 @@ struct DiagnosticsView: View {
                 )
             }
             GlassStatusRow(
+                title: "缩略图缓存",
+                value: formattedThumbnailCacheUsage,
+                systemImage: "photo.stack"
+            )
+            GlassStatusRow(
                 title: "已导入文件",
                 value: "\(coordinator.importedStore.assets.count)",
                 systemImage: "tray.full"
@@ -283,6 +306,45 @@ struct DiagnosticsView: View {
             }
             .buttonStyle(.glass)
             .controlSize(.large)
+
+            Button(role: .destructive) {
+                showingClearCacheConfirmation = true
+            } label: {
+                HStack(spacing: 8) {
+                    if isClearingCache {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "trash")
+                    }
+                    Text(
+                        thumbnailCacheBytes > 0
+                            ? "清空图片缓存（\(ByteCountFormatter.string(fromByteCount: Int64(thumbnailCacheBytes), countStyle: .file))）"
+                            : "清空图片缓存"
+                    )
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.large)
+            .disabled(isClearingCache)
+            .confirmationDialog(
+                "清空本地图片缓存？",
+                isPresented: $showingClearCacheConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("清空缓存", role: .destructive) {
+                    isClearingCache = true
+                    Task {
+                        _ = await coordinator.albumService.clearAllImageCaches()
+                        await refreshThumbnailCacheSize()
+                        isClearingCache = false
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清空列表缩略图磁盘缓存（当前 \(formattedThumbnailCacheUsage)）与临时视频预览缓存，不会影响已保存到系统相册的照片。")
+            }
         }
         .padding()
         .liquidGlassCard()

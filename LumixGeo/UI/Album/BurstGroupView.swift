@@ -175,7 +175,7 @@ struct BurstGroupView: View {
             }
             .fullScreenCover(isPresented: $isShowingPreview) {
                 PhotoPreviewView(
-                    items: visibleFrames,
+                    items: frames,
                     currentKey: $currentPreviewKey,
                     frameStore: cellFrameStore,
                     preferredJPEGSize: preferredJPEGSize,
