@@ -89,14 +89,16 @@ final class CameraLiveViewService: ObservableObject {
         controlService: CameraControlService,
         eventLog: EventLogStore,
         transport: any LiveViewTransport = NWLiveViewTransport(),
-        frameSink: CALayerLiveViewFrameSink = CALayerLiveViewFrameSink()
+        // 默认参数表达式在 Swift 6 编译器下按 nonisolated 求值，不能直接构造
+        // `@MainActor` 的 `CALayerLiveViewFrameSink`，因此改为在 init 体内构造。
+        frameSink: CALayerLiveViewFrameSink? = nil
     ) {
         self.wifiManager = wifiManager
         self.albumService = albumService
         self.controlService = controlService
         self.eventLog = eventLog
         self.transport = transport
-        self.frameSink = frameSink
+        self.frameSink = frameSink ?? CALayerLiveViewFrameSink()
 
         let (signalStream, signalContinuation) = AsyncStream.makeStream(of: ObservedSignal.self)
         self.signalContinuation = signalContinuation
