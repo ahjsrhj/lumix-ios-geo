@@ -674,9 +674,10 @@ final class LumixCodecTests: XCTestCase {
         XCTAssertEqual(transport.sentCommands, [.videoPress, .videoRelease])
 
         // 若在录像按键仍按下时退出页面，必须先补发 [0x07] 再发 [0x03]。
-        transport.sentCommands.removeAll()
         service.pressVideo()
         XCTAssertTrue(service.isVideoHeld)
+        // 清掉按下指令后只观察解除武装的收尾序列：[0x07] 必须先于 [0x03]。
+        transport.sentCommands.removeAll()
         service.disarmIfNeeded()
         XCTAssertFalse(service.isVideoHeld)
         XCTAssertFalse(service.isRecording)
