@@ -47,6 +47,8 @@ final class CALayerLiveViewFrameSink: LiveViewFrameSink {
 
     private var containerBounds: CGRect = .zero
     private var currentOrientation: LiveViewFrameOrientation = .up
+    /// 最近一帧原始像素尺寸（仅主线程随渲染更新，供点击画面触摸对焦换算 `.resizeAspect` 实际成像区域）。
+    private var currentImagePixelSize: CGSize = .zero
 
     init() {
         let layer = CALayer()
@@ -209,8 +211,59 @@ final class CALayerLiveViewFrameSink: LiveViewFrameSink {
         applyDecodedFrame(decoded)
     }
 
+    /// 将容器内点击坐标映射为实际画面（扣除 `.resizeAspect` 黑边）内的归一化坐标（`0...1`）及落点视图坐标。
+    func touchAFMapping(
+        for viewPoint: CGPoint,
+        in containerSize: CGSize
+    ) -> (normalized: CGPoint, clampedViewPoint: CGPoint)? {
+        guard containerSize.width > 1, containerSize.height > 1 else {
+            return nil
+        }
+
+        let imageRect: CGRect
+        if currentImagePixelSize.width > 0, currentImagePixelSize.height > 0 {
+            let displayedSize: CGSize
+            switch currentOrientation {
+            case .up, .down:
+                displayedSize = currentImagePixelSize
+            case .right, .left:
+                displayedSize = CGSize(
+                    width: currentImagePixelSize.height,
+                    height: currentImagePixelSize.width
+                )
+            }
+            let imageAspect = displayedSize.width / displayedSize.height
+            let containerAspect = containerSize.width / containerSize.height
+            if imageAspect > containerAspect {
+                let fittedHeight = containerSize.width / imageAspect
+                let y = (containerSize.height - fittedHeight) / 2
+                imageRect = CGRect(x: 0, y: y, width: containerSize.width, height: fittedHeight)
+            } else {
+                let fittedWidth = containerSize.height * imageAspect
+                let x = (containerSize.width - fittedWidth) / 2
+                imageRect = CGRect(x: x, y: 0, width: fittedWidth, height: containerSize.height)
+            }
+        } else {
+            imageRect = CGRect(origin: .zero, size: containerSize)
+        }
+
+        guard imageRect.width > 1, imageRect.height > 1 else {
+            return nil
+        }
+
+        let clampedX = min(max(viewPoint.x, imageRect.minX), imageRect.maxX)
+        let clampedY = min(max(viewPoint.y, imageRect.minY), imageRect.maxY)
+        let normalizedX = (clampedX - imageRect.minX) / imageRect.width
+        let normalizedY = (clampedY - imageRect.minY) / imageRect.height
+        return (
+            normalized: CGPoint(x: normalizedX, y: normalizedY),
+            clampedViewPoint: CGPoint(x: clampedX, y: clampedY)
+        )
+    }
+
     private func applyDecodedFrame(_ frame: DecodedFrame) {
         currentOrientation = frame.orientation
+        currentImagePixelSize = CGSize(width: frame.image.width, height: frame.image.height)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -222,6 +275,7 @@ final class CALayerLiveViewFrameSink: LiveViewFrameSink {
 
     private func clearRenderedFrame() {
         currentOrientation = .up
+        currentImagePixelSize = .zero
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)

@@ -30,6 +30,20 @@ enum LiveViewCameraCommand: String, Sendable, Equatable {
     case captureCancel = "capture_cancel"
     case videoRecStart = "video_recstart"
     case videoRecStop = "video_recstop"
+    case touchAFRelease = "touchafrelease"
+}
+
+/// `POST remote/camctrl` 请求体（对齐 LUMIX Lab `e6/C1888c.g`，用于触摸对焦等控制指令）。
+struct LiveViewCameraControlRequest: Encodable, Sendable, Equatable {
+    let type: String
+    let value: String
+    let value2: String?
+
+    enum CodingKeys: String, CodingKey {
+        case type = "Type"
+        case value = "Value"
+        case value2 = "Value2"
+    }
 }
 
 /// `Authorization` 请求头格式（会话级学习结果会拷贝进快照，避免与相册并发互相覆写）。

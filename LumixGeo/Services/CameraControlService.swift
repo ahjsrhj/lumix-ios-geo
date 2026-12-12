@@ -30,6 +30,7 @@ final class CameraControlService: ObservableObject {
     private var isWiFiShutterHeld = false
     /// Wi-Fi 快门临时进入 `.pressingShutter`/`.bulbLocked` 前的 BLE 武装状态，便于释放后无损还原。
     private var stateBeforeWiFiShutter: ShutterRemoteState = .idle
+    private var wiFiSingleShotInFlight = false
     private var wiFiVideoCommandInFlight = false
 
     /// 当前是否可通过 Wi-Fi 实时监看通道发送快门/录像指令。
@@ -174,8 +175,9 @@ final class CameraControlService: ObservableObject {
     // MARK: - 快门 / Bulb / 录像
 
     /// 单点快门拍照：
-    /// - Wi-Fi 实时监看活跃时直接发 HTTPS `POST remote/camcmd {"Command":"capture"}`（不发 `capture_cancel`，
-    ///   对齐 LUMIX Lab `Lf5/G2;->onTouch` 单拍逻辑，避免提前打断对焦/快门）；
+    /// - Wi-Fi 实时监看活跃时串行发 HTTPS `capture` → `capture_cancel`（对齐 LUMIX Lab `Lf5/G2;->onTouch`
+    ///   在 `selftimer == 0x0000` 下 `ACTION_DOWN` 发 `capture`、`ACTION_UP` 发 `capture_cancel` 的按键语义；
+    ///   DC-S9 实测若只发 `capture` 不发 `capture_cancel`，相机会把快门当成一直按住而连续拍多张）；
     /// - 未开 Wi-Fi 监看时走既有 BLE `[0x04]` + 60ms 后 `[0x05]` 路径。
     func triggerSingleShot() {
         if isBulbLocked {
@@ -184,15 +186,25 @@ final class CameraControlService: ObservableObject {
         }
 
         if isWiFiRemoteReady, let handler = wiFiRemoteCommandHandler {
+            guard !wiFiSingleShotInFlight else {
+                return
+            }
             guard !isThrottled(.shutterPress) else {
                 return
             }
+            wiFiSingleShotInFlight = true
             lastError = nil
             isShutterHeld = true
             Self.hapticImpact(.medium)
             Task { @MainActor [weak self] in
+                defer {
+                    self?.wiFiSingleShotInFlight = false
+                }
                 let ok = await handler(.capture)
-                try? await Task.sleep(for: .milliseconds(80))
+                if ok {
+                    // 紧随 `capture` 确认后立刻发 `capture_cancel` 模拟松开快门，防止连拍档/固件持续连拍。
+                    _ = await handler(.captureCancel)
+                }
                 guard let self else {
                     return
                 }

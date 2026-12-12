@@ -561,9 +561,13 @@ filter 三张 map。
   - 建链后控制握手 `stop-stream`（无流时返回 `ResponseCode=403 / err_critical`，忽略并继续）→ `camcmd recmode` → `start-stream`（本地端口 `1235`）→ `get-lvport`（相机返回高位动态端口，如 `49754`）约 1.26 秒完成；
   - `NWConnection` 客户端 DTLS 1.2 握手仅耗时 **55 ms** 直接成功，**且 DTLS 服务端叶证书 SHA-256 指纹与 BLE 下发的 HTTPS `pinnedFingerprint` 完全一致**，同时直接证实相机发包源端口等于 `LvPort`；
   - DTLS 就绪后 **21 ms** 收到首帧并正常渲染画面，`Authorization` 头格式为 `'Bearer <token>'`（带单引号）。
-- **Wi-Fi 监看与 BLE 快门互斥（实测证实 + 静态闭环）**：
+- **Wi-Fi 监看与 BLE 快门互斥（实测证实 + 静态闭环 + 纠正单拍松开语义）**：
   - 监看推流期间（相机处于 Wi-Fi `recmode`），BLE 写入 `SHUTTER_ACTION_COMMAND` `0x04`（按下）/ `0x05`（松开）虽然 GATT 层全部返回确认，但**DC-S9 机身完全忽略 BLE 快门**；
-  - 静态反编译 `Lf5/G2;->onTouch`（`baksmali` 复核）、`f5/ViewOnClickListenerC2093y2.java:86-98`、`f5/X2.java:33825-33877` 与 `e6/C1888c.java:464-478` 证实：LUMIX Lab 遥控拍摄页的快门/连拍/Bulb/录像全部走 **HTTPS `POST remote/camcmd`**，命令值为 `"capture"`（单拍 / 开始连拍或 Bulb）、`"capture_cancel"`（停止连拍或 Bulb）、`"video_recstart"`（开始录像）、`"video_recstop"`（停止录像）；且单拍只发 `"capture"`、不跟 `"capture_cancel"`。
+  - 静态反编译 `Lf5/G2;->onTouch`（`baksmali` 复核）、`f5/RunnableC2083w2.java:120-124`、`f5/ViewOnClickListenerC2093y2.java:86-98`、`f5/X2.java:33825-33877` 与 `e6/C1888c.java:464-478` 证实：LUMIX Lab 遥控拍摄页的快门/连拍/Bulb/录像全部走 **HTTPS `POST remote/camcmd`**，命令值为 `"capture"`（按下快门）、`"capture_cancel"`（松开快门 / 停止连拍或 Bulb）、`"video_recstart"`（开始录像）、`"video_recstop"`（停止录像）；
+  - **推翻上一版「单拍不发 `capture_cancel`」的误判（【实测】DC-S9 `1.0.0-beta.23` + 【静态】`RunnableC2083w2.java:120-124`）**：`H0.f7890T` 实为 `selftimer`（`"0x0000"` = 自拍定时关闭），而非单拍/连拍标记；常规拍摄时 Lab 在 `ACTION_DOWN` 发 `"capture"` 后，会在 `ACTION_UP` 紧跟发 `"capture_cancel"` 释放虚拟快门。DC-S9 `1.0.0-beta.23` 真机实测只发 `"capture"` 不发 `"capture_cancel"` 时，相机会视为快门持续按下并连续拍出多张照片；因此单拍必须串行发 `"capture"` → `"capture_cancel"`。
+- **对焦与半按快门能力核查（【静态】）**：
+  - LUMIX Lab 3.1.0 在 BLE（`0x01`..`0x07`）与 Wi-Fi `remote/camcmd`（`util/L.java` 全表）中**均无独立半按快门（`half_shutter` / `oneshot_af`）命令**；
+  - 仅对焦不拍照的官方通道是 **`POST remote/camctrl` 触摸对焦**（`RemoteShootingActivity.java:427-430`、`f5/Y2.java:38-45`、`f5/Z2.java:73,87`、`e6/C1888c.java:481-490`）：归一化坐标 `0...1000`（`int(x/width*1000)/int(y/height*1000)`），先发 `{"Type":"touch","Value":"<x>/<y>","Value2":"on"}`，约 50ms 后发 `{"Type":"touch","Value":"<x>/<y>","Value2":"off"}`；取消触摸对焦框走 `POST remote/camcmd {"Command":"touchafrelease"}`（`f5/X2.java:146`）。
 - **仍待真机观察项**：
   - 退出时发与不发 `camcmd playmode` 对相册 `media/gallery/*` 的实测差异；
   - `liveviewsize`（低/标准/精细）对分辨率与带宽的影响；

@@ -342,6 +342,43 @@ final class CameraHTTPSClient: @unchecked Sendable {
         return response
     }
 
+    /// 发送实时监看控制指令（`POST remote/camctrl`，对齐 LUMIX Lab `e6/C1888c.g`，如触摸对焦 `touch`）。
+    func sendLiveViewControl(
+        type: String,
+        value: String,
+        value2: String? = nil,
+        snapshot: LiveViewSessionSnapshot,
+        timeout: TimeInterval = 5,
+        mutatesLiveAuthState: Bool = true
+    ) async throws -> LiveViewCommandResponse {
+        let requestPayload = LiveViewCameraControlRequest(
+            type: type,
+            value: value,
+            value2: value2
+        )
+        let body = try JSONEncoder().encode(requestPayload)
+        let responseData = try await performLiveViewRequest(
+            path: "remote/camctrl",
+            body: body,
+            snapshot: snapshot,
+            timeout: timeout,
+            mutatesLiveAuthState: mutatesLiveAuthState
+        )
+        let response: LiveViewCommandResponse
+        do {
+            response = try JSONDecoder().decode(LiveViewCommandResponse.self, from: responseData)
+        } catch {
+            throw Self.decodingError(path: "remote/camctrl", error: error, payload: responseData)
+        }
+        try validateLiveViewHeader(
+            response.header,
+            path: "remote/camctrl",
+            snapshot: snapshot,
+            mutatesLiveAuthState: mutatesLiveAuthState
+        )
+        return response
+    }
+
     /// 启动相机实时监看推流（`POST remote/start-stream`）。
     ///
     /// - Important: 本方法仅校验 `Header.ResponseCode == 200`，不校验业务层 `Data.Result`；

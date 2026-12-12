@@ -81,6 +81,8 @@ final class CameraLiveViewService: ObservableObject {
     private var activeStartTask: Task<Void, Never>?
     private var activeStopTask: Task<Void, Never>?
     private var activeStopToken: UInt64?
+    /// 触摸对焦单飞任务：连续点击画面时取消前一次尚未发完的 `touch`，只保留最新点位。
+    private var touchAFTask: Task<Bool, Never>?
     /// 正常退出阶段的 best-effort HTTP 停流/切回任务，断链时可立即取消而不阻塞 2s/3s。
     private var activeStopHTTPTask: Task<Void, Never>?
     /// 断链代次：每次 `handleImmediateLinkDrop()` 递增，防止旧启停任务在唤醒后覆写新状态。
@@ -171,6 +173,7 @@ final class CameraLiveViewService: ObservableObject {
         activeStartTask?.cancel()
         activeStopTask?.cancel()
         activeStopHTTPTask?.cancel()
+        touchAFTask?.cancel()
     }
 
     // MARK: - 公开控制入口
@@ -346,6 +349,84 @@ final class CameraLiveViewService: ObservableObject {
             }
             return false
         }
+    }
+
+    /// 触发监看画面触摸对焦（仅对焦不拍照）。
+    ///
+    /// 对齐 LUMIX Lab `RemoteShootingActivity.a0` / `f5/Y2.java:38-45` / `f5/Z2.java:73`：
+    /// 坐标归一化为 `0...1000`，向 `POST remote/camctrl` 先发 `Type="touch", Value="<x>/<y>", Value2="on"`，
+    /// 间隔 50ms 后再发 `Value2="off"`。
+    func triggerTouchAF(normalizedX: Double, normalizedY: Double) async -> Bool {
+        guard isActiveForRemoteCommands, let snapshot = activeSnapshot else {
+            return false
+        }
+
+        let x = min(max(Int((normalizedX * 1000.0).rounded()), 0), 1000)
+        let y = min(max(Int((normalizedY * 1000.0).rounded()), 0), 1000)
+        let coordinate = "\(x)/\(y)"
+
+        touchAFTask?.cancel()
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else {
+                return false
+            }
+            self.eventLog.log(
+                "触发触摸对焦 remote/camctrl touch：\(coordinate)。",
+                level: .debug,
+                category: "控制"
+            )
+            do {
+                let onResponse = try await self.wifiManager.httpClient.sendLiveViewControl(
+                    type: "touch",
+                    value: coordinate,
+                    value2: "on",
+                    snapshot: snapshot,
+                    timeout: 5,
+                    mutatesLiveAuthState: true
+                )
+                guard !Task.isCancelled else {
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else {
+                    return false
+                }
+                let offResponse = try await self.wifiManager.httpClient.sendLiveViewControl(
+                    type: "touch",
+                    value: coordinate,
+                    value2: "off",
+                    snapshot: snapshot,
+                    timeout: 5,
+                    mutatesLiveAuthState: true
+                )
+                let ok = onResponse.isSuccess && offResponse.isSuccess
+                if !ok {
+                    self.eventLog.log(
+                        "触摸对焦 \(coordinate) 被相机拒绝（on=\(onResponse.data?.result ?? -1), off=\(offResponse.data?.result ?? -1)）。",
+                        level: .warning,
+                        category: "控制"
+                    )
+                }
+                return ok
+            } catch {
+                if !CameraHTTPSClient.isCancellation(error) {
+                    self.eventLog.log(
+                        "触摸对焦 \(coordinate) 失败：\(error.localizedDescription)",
+                        level: .warning,
+                        category: "控制"
+                    )
+                }
+                return false
+            }
+        }
+        touchAFTask = task
+        return await task.value
+    }
+
+    /// 清除当前触摸对焦框（`POST remote/camcmd {"Command":"touchafrelease"}`，对齐 `f5/X2.java:146`）。
+    func releaseTouchAF() async -> Bool {
+        touchAFTask?.cancel()
+        return await sendRemoteCommand(.touchAFRelease)
     }
 
     /// 断链 / 重连同步收口：立即取消启动任务、关闭 UDP 传输、清空画布、释放相册预取暂停并更新状态，

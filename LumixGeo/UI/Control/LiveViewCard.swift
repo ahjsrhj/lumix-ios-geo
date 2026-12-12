@@ -14,6 +14,11 @@ struct LiveViewCard: View {
 
     @State private var showsDiagnostics = false
     @State private var showingDisconnectConfirmation = false
+    /// 最近一次触摸对焦的视图坐标与可见态（用于展示瞬时对焦框反馈）。
+    @State private var focusIndicatorPoint: CGPoint?
+    @State private var focusIndicatorSuccess: Bool?
+    @State private var hasActiveTouchAF = false
+    @State private var focusIndicatorHideTask: Task<Void, Never>?
 
     /// 固定 16:9 容器，避免不同帧尺寸或横竖拍切换时卡片高度跳动；
     /// 3:2 等其它比例由 `CALayer.contentsGravity == .resizeAspect` 在容器内居中留边。
@@ -245,14 +250,33 @@ struct LiveViewCard: View {
         ZStack {
             Color.black
 
-            LiveViewCanvasView(sink: service.frameSink)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            GeometryReader { proxy in
+                LiveViewCanvasView(sink: service.frameSink)
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        SpatialTapGesture()
+                            .onEnded { value in
+                                handleCanvasTap(at: value.location, in: proxy.size)
+                            }
+                    )
+
+                if let point = focusIndicatorPoint {
+                    focusReticleView
+                        .position(point)
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 1.15)))
+                }
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
                     if showsDiagnostics {
                         diagnosticsOverlay
                             .transition(.opacity.combined(with: .move(edge: .top)))
+                    } else if hasActiveTouchAF {
+                        resetTouchAFButton
+                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
 
                     Spacer(minLength: 0)
@@ -280,9 +304,93 @@ struct LiveViewCard: View {
             LiquidGlass.innerShape
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
         }
+        .onChange(of: service.state) { _, newState in
+            if newState != .receiving && newState != .stalled {
+                focusIndicatorHideTask?.cancel()
+                focusIndicatorPoint = nil
+                focusIndicatorSuccess = nil
+                hasActiveTouchAF = false
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("实时监看画面")
+        .accessibilityHint("轻点画面任意位置触发触摸对焦")
         .accessibilityValue(service.state == .stalled ? "画面暂停" : "正在接收画面")
+    }
+
+    private var focusReticleView: some View {
+        let tint: Color = switch focusIndicatorSuccess {
+        case true:
+            .green
+        case false:
+            .red
+        case nil:
+            .yellow
+        }
+
+        return RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(tint, lineWidth: 2)
+            .frame(width: 54, height: 54)
+            .shadow(color: .black.opacity(0.45), radius: 3)
+    }
+
+    private var resetTouchAFButton: some View {
+        Button {
+            Task { @MainActor in
+                _ = await service.releaseTouchAF()
+                focusIndicatorHideTask?.cancel()
+                withAnimation(.snappy) {
+                    focusIndicatorPoint = nil
+                    focusIndicatorSuccess = nil
+                    hasActiveTouchAF = false
+                }
+            }
+        } label: {
+            Label("复位对焦", systemImage: "viewfinder")
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+        }
+        .buttonStyle(.plain)
+        .liquidGlassClearCapsule(interactive: true)
+        .accessibilityLabel("复位触摸对焦")
+    }
+
+    private func handleCanvasTap(at location: CGPoint, in containerSize: CGSize) {
+        guard service.isActiveForRemoteCommands,
+              let mapping = service.frameSink.touchAFMapping(for: location, in: containerSize) else {
+            return
+        }
+
+        focusIndicatorHideTask?.cancel()
+        withAnimation(.snappy(duration: 0.18)) {
+            focusIndicatorPoint = mapping.clampedViewPoint
+            focusIndicatorSuccess = nil
+            hasActiveTouchAF = true
+        }
+
+        Task { @MainActor in
+            let ok = await service.triggerTouchAF(
+                normalizedX: mapping.normalized.x,
+                normalizedY: mapping.normalized.y
+            )
+            guard !Task.isCancelled else {
+                return
+            }
+            withAnimation(.snappy(duration: 0.18)) {
+                focusIndicatorSuccess = ok
+            }
+            focusIndicatorHideTask?.cancel()
+            focusIndicatorHideTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else {
+                    return
+                }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    focusIndicatorPoint = nil
+                }
+            }
+        }
     }
 
     private var diagnosticsOverlay: some View {
