@@ -98,6 +98,9 @@ struct BurstGroupView: View {
                                         }
                                         .contextMenu {
                                             Button {
+                                                // 连拍组看大图同样独占相机：登记 .preview 暂停原因，
+                                                // 与 CameraAlbumView 的预览路径保持一致。
+                                                coordinator.albumService.beginPrefetchPause(.preview)
                                                 currentPreviewKey = frame.selectionKey
                                                 var transaction = Transaction()
                                                 transaction.disablesAnimations = true
@@ -188,6 +191,7 @@ struct BurstGroupView: View {
                         withTransaction(transaction) {
                             isShowingPreview = false
                         }
+                        coordinator.albumService.endPrefetchPause(.preview)
                     }
                 )
                 .environmentObject(coordinator)
@@ -197,8 +201,14 @@ struct BurstGroupView: View {
             .task {
                 await load()
             }
+            .onChange(of: isShowingPreview) { _, showing in
+                if !showing {
+                    coordinator.albumService.endPrefetchPause(.preview)
+                }
+            }
             .onDisappear {
                 shareTask?.cancel()
+                coordinator.albumService.endPrefetchPause(.preview)
                 coordinator.albumService.stopBurstThumbnailPrefetch()
             }
             .sensoryFeedback(.selection, trigger: selection.count)

@@ -2,6 +2,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+/// 首屏加载键：只有相册活跃、Wi-Fi 就绪且监看未占用相机时才允许触发加载。
+private struct AlbumLoadKey: Equatable {
+    let isActive: Bool
+    let isLiveViewOwning: Bool
+    let isReady: Bool
+}
+
 /// 「相册」Tab：iOS 相册风格 5 列等宽正方形网格、点击原位放大全屏预览（支持左右切换与下拉退场）、
 /// 下拉刷新与按需上拉分页、多选下载写入系统相册及临时目录 AirDrop 分享。
 struct CameraAlbumView: View {
@@ -10,6 +17,13 @@ struct CameraAlbumView: View {
 
     @Binding var showingPairing: Bool
     @Binding var showingDiagnostics: Bool
+
+    /// 相册 Tab 是否处于前台活跃态；Wave 2 由 MainTabView 传入，默认 true 保持既有调用兼容。
+    var isActive: Bool = true
+    /// 监看是否正占用相机会话；为 true 时相册不主动拉取首屏。
+    var isLiveViewOwning: Bool = false
+    /// 等待监看完全停流；避免 playmode/stop-stream 与相册首屏请求竞态。
+    var onWaitLiveViewStopped: (() async -> Void)? = nil
 
     @Namespace private var albumNamespace
     @State private var cellFrameStore = PhotoCellFrameStore()
@@ -79,7 +93,7 @@ struct CameraAlbumView: View {
                         withTransaction(transaction) {
                             isShowingPreview = false
                         }
-                        coordinator.albumService.resumeMainThumbnailPrefetchAfterPreview()
+                        coordinator.albumService.endPrefetchPause(.preview)
                     }
                 )
                 .environmentObject(coordinator)
@@ -87,7 +101,7 @@ struct CameraAlbumView: View {
             }
             .onChange(of: isShowingPreview) { _, showing in
                 if !showing {
-                    coordinator.albumService.resumeMainThumbnailPrefetchAfterPreview()
+                    coordinator.albumService.endPrefetchPause(.preview)
                 }
             }
             .sheet(item: $burstItem) { item in
@@ -199,8 +213,28 @@ struct CameraAlbumView: View {
             statusBanners
                 .padding(.horizontal)
             grid
-                .task(id: coordinator.wifiManager.state) {
-                    // 鉴权成功后自动懒加载首屏最新照片。
+                .task(id: AlbumLoadKey(
+                    isActive: isActive,
+                    isLiveViewOwning: isLiveViewOwning,
+                    isReady: coordinator.wifiManager.state == .ready
+                )) {
+                    // 监看占用相机时绝不能让后台相册抢首屏；等其完全停流后再发 media/gallery 请求。
+                    guard isActive,
+                          coordinator.wifiManager.state == .ready,
+                          !isLiveViewOwning else {
+                        return
+                    }
+                    if let onWaitLiveViewStopped {
+                        await onWaitLiveViewStopped()
+                    }
+                    // await 期间用户可能切回控制页重启监看：此处必须复查全部进入条件，
+                    // 否则会在监看仍占用相机时发出 media/gallery 请求（.task(id:) 不会因 isLiveViewOwning 变化重跑）。
+                    guard !Task.isCancelled,
+                          isActive,
+                          !isLiveViewOwning,
+                          coordinator.wifiManager.state == .ready else {
+                        return
+                    }
                     await coordinator.albumService.loadInitialIfNeeded()
                 }
         case .manualJoinRequired:
@@ -767,7 +801,7 @@ struct CameraAlbumView: View {
         if item.isBurst {
             burstItem = item
         } else {
-            coordinator.albumService.pauseMainThumbnailPrefetchForPreview()
+            coordinator.albumService.beginPrefetchPause(.preview)
             currentPreviewKey = item.selectionKey
             var transaction = Transaction()
             transaction.disablesAnimations = true

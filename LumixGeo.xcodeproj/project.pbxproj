@@ -7,12 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		A000000000000000000000431 /* CameraControlService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000039 /* CameraControlService.swift */; };
-		A000000000000000000000441 /* EventLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000C /* EventLogStore.swift */; };
-		A000000000000000000000451 /* LumixBLEUUIDs.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000002 /* LumixBLEUUIDs.swift */; };
 		A000000000000000000000401 /* LumixControlModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000040 /* LumixControlModels.swift */; };
-		A000000000000000000000411 /* CameraGalleryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003E /* CameraGalleryModels.swift */; };
-		A000000000000000000000421 /* LumixControlModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000040 /* LumixControlModels.swift */; };
 		A000000000000000000000301 /* MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000030 /* MainTabView.swift */; };
 		A000000000000000000000311 /* LocationTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000031 /* LocationTabView.swift */; };
 		A000000000000000000000321 /* LiquidGlassModifiers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000032 /* LiquidGlassModifiers.swift */; };
@@ -45,11 +40,26 @@
 		B1B1B1B1000000000000000C /* EventLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000C /* EventLogStore.swift */; };
 		B1B1B1B1000000000000000D /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000D /* PairingView.swift */; };
 		B1B1B1B1000000000000000E /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000E /* DiagnosticsView.swift */; };
-		B1B1B1B10000000000000011 /* LumixHandshakeCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000003 /* LumixHandshakeCodec.swift */; };
-		B1B1B1B10000000000000012 /* LumixGPSPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000004 /* LumixGPSPacket.swift */; };
-		B1B1B1B10000000000000013 /* LumixTimePacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F10000000000000005 /* LumixTimePacket.swift */; };
 		B1B1B1B10000000000000014 /* LumixCodecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F1F1F1000000000000000F /* LumixCodecTests.swift */; };
+		B2B2B2B20000000000000001 /* LumixLiveViewModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000001 /* LumixLiveViewModels.swift */; };
+		B2B2B2B20000000000000002 /* LumixLiveViewParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000002 /* LumixLiveViewParser.swift */; };
+		B2B2B2B20000000000000003 /* CameraLiveViewTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000003 /* CameraLiveViewTransport.swift */; };
+		B2B2B2B20000000000000004 /* CameraLiveViewService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000004 /* CameraLiveViewService.swift */; };
+		B2B2B2B20000000000000005 /* LiveViewFrameSink.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000005 /* LiveViewFrameSink.swift */; };
+		B2B2B2B20000000000000006 /* LiveViewCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000006 /* LiveViewCard.swift */; };
+		B2B2B2B20000000000000007 /* LiveViewProbeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000007 /* LiveViewProbeView.swift */; };
+		B2B2B2B20000000000000008 /* LumixLiveViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2F2F2F20000000000000008 /* LumixLiveViewTests.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		D2D2D2D20000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A0000000000000000000000D;
+			remoteInfo = LumixGeo;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		A00000000000000000000040 /* LumixControlModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixControlModels.swift; sourceTree = "<group>"; };
@@ -90,6 +100,14 @@
 		F1F1F1F1000000000000000E /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		F1F1F1F1000000000000000F /* LumixCodecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixCodecTests.swift; sourceTree = "<group>"; };
 		F1F1F1F10000000000000010 /* LumixGeoTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LumixGeoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F2F2F2F20000000000000001 /* LumixLiveViewModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixLiveViewModels.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000002 /* LumixLiveViewParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixLiveViewParser.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000003 /* CameraLiveViewTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraLiveViewTransport.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000004 /* CameraLiveViewService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraLiveViewService.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000005 /* LiveViewFrameSink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveViewFrameSink.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000006 /* LiveViewCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveViewCard.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000007 /* LiveViewProbeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveViewProbeView.swift; sourceTree = "<group>"; };
+		F2F2F2F20000000000000008 /* LumixLiveViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LumixLiveViewTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -163,6 +181,7 @@
 				C1C1C1C10000000000000005 /* Theme */,
 				F1F1F1F1000000000000000D /* PairingView.swift */,
 				F1F1F1F1000000000000000E /* DiagnosticsView.swift */,
+				F2F2F2F20000000000000007 /* LiveViewProbeView.swift */,
 			);
 			path = UI;
 			sourceTree = "<group>";
@@ -181,6 +200,8 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000033 /* CameraControlView.swift */,
+				F2F2F2F20000000000000005 /* LiveViewFrameSink.swift */,
+				F2F2F2F20000000000000006 /* LiveViewCard.swift */,
 			);
 			path = Control;
 			sourceTree = "<group>";
@@ -200,6 +221,7 @@
 			children = (
 				A0000000000000000000003D /* CameraHTTPSClient.swift */,
 				A0000000000000000000003E /* CameraGalleryModels.swift */,
+				F2F2F2F20000000000000003 /* CameraLiveViewTransport.swift */,
 			);
 			path = Network;
 			sourceTree = "<group>";
@@ -220,6 +242,8 @@
 				F1F1F1F10000000000000004 /* LumixGPSPacket.swift */,
 				F1F1F1F10000000000000005 /* LumixTimePacket.swift */,
 				A00000000000000000000040 /* LumixControlModels.swift */,
+				F2F2F2F20000000000000001 /* LumixLiveViewModels.swift */,
+				F2F2F2F20000000000000002 /* LumixLiveViewParser.swift */,
 			);
 			path = Protocol;
 			sourceTree = "<group>";
@@ -236,6 +260,7 @@
 				A00000000000000000000039 /* CameraControlService.swift */,
 				A0000000000000000000003A /* CameraWiFiManager.swift */,
 				A0000000000000000000003B /* CameraAlbumService.swift */,
+				F2F2F2F20000000000000004 /* CameraLiveViewService.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -254,6 +279,7 @@
 			isa = PBXGroup;
 			children = (
 				F1F1F1F1000000000000000F /* LumixCodecTests.swift */,
+				F2F2F2F20000000000000008 /* LumixLiveViewTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -289,6 +315,7 @@
 			buildRules = (
 			);
 			dependencies = (
+				D2D2D2D20000000000000002 /* PBXTargetDependency */,
 			);
 			name = LumixGeoTests;
 			productName = LumixGeoTests;
@@ -387,6 +414,13 @@
 				A0000000000000000000003D1 /* CameraHTTPSClient.swift in Sources */,
 				A0000000000000000000003E1 /* CameraGalleryModels.swift in Sources */,
 				A000000000000000000000401 /* LumixControlModels.swift in Sources */,
+				B2B2B2B20000000000000001 /* LumixLiveViewModels.swift in Sources */,
+				B2B2B2B20000000000000002 /* LumixLiveViewParser.swift in Sources */,
+				B2B2B2B20000000000000003 /* CameraLiveViewTransport.swift in Sources */,
+				B2B2B2B20000000000000004 /* CameraLiveViewService.swift in Sources */,
+				B2B2B2B20000000000000005 /* LiveViewFrameSink.swift in Sources */,
+				B2B2B2B20000000000000006 /* LiveViewCard.swift in Sources */,
+				B2B2B2B20000000000000007 /* LiveViewProbeView.swift in Sources */,
 
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -395,19 +429,20 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B1B1B1B10000000000000011 /* LumixHandshakeCodec.swift in Sources */,
-				B1B1B1B10000000000000012 /* LumixGPSPacket.swift in Sources */,
-				B1B1B1B10000000000000013 /* LumixTimePacket.swift in Sources */,
 				B1B1B1B10000000000000014 /* LumixCodecTests.swift in Sources */,
-				A000000000000000000000411 /* CameraGalleryModels.swift in Sources */,
-				A000000000000000000000421 /* LumixControlModels.swift in Sources */,
-				A000000000000000000000431 /* CameraControlService.swift in Sources */,
-				A000000000000000000000441 /* EventLogStore.swift in Sources */,
-				A000000000000000000000451 /* LumixBLEUUIDs.swift in Sources */,
+				B2B2B2B20000000000000008 /* LumixLiveViewTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		D2D2D2D20000000000000002 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A0000000000000000000000D /* LumixGeo */;
+			targetProxy = D2D2D2D20000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A00000000000000000000013 /* Debug */ = {
@@ -507,6 +542,7 @@
 		D1D1D1D10000000000000012 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_TESTING_SEARCH_PATHS = YES;
@@ -527,12 +563,14 @@
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/LumixGeo.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LumixGeo";
 			};
 			name = Debug;
 		};
 		D1D1D1D10000000000000013 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 14;
 				ENABLE_TESTING_SEARCH_PATHS = YES;
@@ -552,6 +590,7 @@
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/LumixGeo.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LumixGeo";
 			};
 			name = Release;
 		};

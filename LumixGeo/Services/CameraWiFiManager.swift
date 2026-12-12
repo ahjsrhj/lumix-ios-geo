@@ -57,6 +57,10 @@ final class CameraWiFiManager: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var requiresManualJoin = false
     @Published private(set) var isAutoReconnecting = false
+    /// 相机 Wi-Fi 会话代次：每次重置 HTTPS 客户端时递增，供监看快照隔离跨会话迟到 401/错误。
+    private(set) var sessionGeneration: UInt64 = 0
+    /// 同步断链 / 重连前置回调：在 `httpClient.reset()` 与状态离态前同步触发，让实时监看立即关闭 UDP socket，不在死链上盲等 HTTP 停流。
+    var onImmediateLinkDrop: (() -> Void)?
 
     /// `ACTION_MODE = 0x01`：拉起相机 Wi-Fi AP。
     private let actionModeEnableWiFi: UInt8 = 0x01
@@ -83,6 +87,8 @@ final class CameraWiFiManager: ObservableObject {
     private var didObserveActionModeFailed = false
     private var linkCheckTask: Task<Void, Never>?
     private var autoReconnectTask: Task<Void, Never>?
+    private var disconnectTask: Task<Void, Never>?
+    private var disconnectTaskToken: UInt64 = 0
     /// 单轮异常只自动重连一次，防止无线循环。
     private var hasAttemptedAutoReconnect = false
     /// 系统网络可达性监听：对应 LUMIX Lab 的 `ConnectivityManager.NetworkCallback`。
@@ -145,7 +151,7 @@ final class CameraWiFiManager: ObservableObject {
         // 建链流程是单向状态机：已完成或正在进行中时必须直接返回。
         // 否则重复点击 / scenePhase 变化会让 requestCameraAP 与探测网关并发跑两遍
         // （真机日志 2026-12-08 22:29 出现过两次「已探测到相机地址」与两次鉴权）。
-        guard state == .idle || isFailedState || isAutoReconnecting else {
+        guard state == .idle || isFailedState || isAutoReconnecting, disconnectTask == nil else {
             eventLog.log(
                 "相册建链已在进行中（当前状态：\(state.displayName)），忽略重复连接请求。",
                 level: .debug,
@@ -165,8 +171,9 @@ final class CameraWiFiManager: ObservableObject {
         linkCheckTask?.cancel()
         linkCheckTask = nil
         stopNetworkMonitoring()
-        // 重新建链前必须清掉上一轮的鉴权令牌与在飞请求，否则会带着失效 token 直接失败。
-        httpClient.reset()
+        // 重新建链前必须先同步通知监看收口并清掉上一轮的鉴权令牌与在飞请求，否则会带着失效 token 直接失败。
+        onImmediateLinkDrop?()
+        resetHTTPClientSession()
         if let ssid = credentials?.ssid {
             NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
         }
@@ -223,6 +230,21 @@ final class CameraWiFiManager: ObservableObject {
 
     /// 断开相册 Wi-Fi 并恢复定位同步。
     func disconnect() {
+        _ = ensureDisconnectTask()
+    }
+
+    /// 防重入异步断开相册 Wi-Fi：等待 `wifioff`（若当前已就绪）与会话复位完成后再返回，
+    /// 供协调器在实时监看停流后按顺序串行执行断链，避免并发重复发送 `wifioff`。
+    func disconnectAndWait() async {
+        let task = ensureDisconnectTask()
+        await task.value
+    }
+
+    private func ensureDisconnectTask() -> Task<Void, Never> {
+        if let existing = disconnectTask {
+            return existing
+        }
+
         let previousState = state
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
@@ -235,9 +257,16 @@ final class CameraWiFiManager: ObservableObject {
         stopNetworkMonitoring()
 
         let ssid = credentials?.ssid
-        Task { [weak self] in
+        disconnectTaskToken &+= 1
+        let token = disconnectTaskToken
+        let task = Task { @MainActor [weak self] in
             guard let self else {
                 return
+            }
+            defer {
+                if self.disconnectTaskToken == token {
+                    self.disconnectTask = nil
+                }
             }
             if previousState == .ready {
                 do {
@@ -253,7 +282,10 @@ final class CameraWiFiManager: ObservableObject {
             } else if Self.shouldReleaseAPOnDisconnect(from: previousState) {
                 self.releaseCameraAP(reason: "用户取消连接相机 Wi-Fi")
             }
-            self.httpClient.reset()
+            guard !Task.isCancelled else {
+                return
+            }
+            self.resetHTTPClientSession()
             if let ssid {
                 NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
             }
@@ -263,6 +295,13 @@ final class CameraWiFiManager: ObservableObject {
             self.state = .idle
             self.sessionManager.endInAppWiFiWorkflow(reason: "用户断开相机 Wi-Fi")
         }
+        disconnectTask = task
+        return task
+    }
+
+    private func resetHTTPClientSession() {
+        sessionGeneration &+= 1
+        httpClient.reset()
     }
 
     // MARK: - 内部流程
@@ -439,6 +478,8 @@ final class CameraWiFiManager: ObservableObject {
         linkCheckTask = nil
         apStateWaitTask?.cancel()
         apStateWaitTask = nil
+        // 在离态与重连清理前先同步通知监看立即关掉 UDP socket，避免死链上触发 2s HTTP 停流等待。
+        onImmediateLinkDrop?()
         gatewayHost = nil
         requiresManualJoin = false
         lastError = nil
@@ -459,7 +500,7 @@ final class CameraWiFiManager: ObservableObject {
             } else if self.sessionManager.isReady {
                 self.releaseCameraAP(reason: "自动重连前复位相机 Wi-Fi AP")
             }
-            self.httpClient.reset()
+            self.resetHTTPClientSession()
             if let ssid {
                 NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
             }
@@ -492,6 +533,8 @@ final class CameraWiFiManager: ObservableObject {
             category: "Wi-Fi"
         )
 
+        // 先同步通知监看立即关掉 UDP socket，避免状态切回 `.idle` 时走慢速 HTTP 停流。
+        onImmediateLinkDrop?()
         gatewayHost = nil
         requiresManualJoin = false
         lastError = reason
@@ -507,7 +550,7 @@ final class CameraWiFiManager: ObservableObject {
             } else if self.sessionManager.isReady {
                 self.releaseCameraAP(reason: "回退初始连接界面复位相机 Wi-Fi AP")
             }
-            self.httpClient.reset()
+            self.resetHTTPClientSession()
             if let ssid {
                 NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
             }
@@ -848,6 +891,8 @@ final class CameraWiFiManager: ObservableObject {
 
     private func fail(_ message: String) {
         let wasAutoReconnecting = isAutoReconnecting
+        disconnectTask?.cancel()
+        disconnectTask = nil
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
         apStateWaitTask?.cancel()
@@ -855,7 +900,8 @@ final class CameraWiFiManager: ObservableObject {
         stopNetworkMonitoring()
         linkCheckTask?.cancel()
         linkCheckTask = nil
-        httpClient.reset()
+        onImmediateLinkDrop?()
+        resetHTTPClientSession()
         if let ssid = credentials?.ssid {
             NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
         }
@@ -939,7 +985,9 @@ extension CameraWiFiManager: LumixBLEEventObserver {
     ) {
         switch state {
         case .idle, .paused, .bluetoothUnavailable:
-            if self.state != .idle || self.autoReconnectTask != nil {
+            if self.state != .idle || self.autoReconnectTask != nil || self.disconnectTask != nil {
+                disconnectTask?.cancel()
+                disconnectTask = nil
                 autoReconnectTask?.cancel()
                 autoReconnectTask = nil
                 hasAttemptedAutoReconnect = false
@@ -949,7 +997,8 @@ extension CameraWiFiManager: LumixBLEEventObserver {
                 linkCheckTask?.cancel()
                 linkCheckTask = nil
                 stopNetworkMonitoring()
-                httpClient.reset()
+                onImmediateLinkDrop?()
+                resetHTTPClientSession()
                 gatewayHost = nil
                 self.state = .idle
                 requiresManualJoin = false

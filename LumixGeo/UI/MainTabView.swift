@@ -8,9 +8,21 @@ struct MainTabView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.scenePhase) private var scenePhase
 
+    @AppStorage(LiveViewFeature.defaultsKey) private var isLiveViewFeatureEnabled = false
     @State private var selectedTab: MainTab = .location
     @State private var showingPairing = false
     @State private var showingDiagnostics = false
+
+    /// 实时监看生命周期唯一真相来源：仅在灰度开启、已绑定相机、停留在「控制」Tab、
+    /// 未弹出配对/诊断 Sheet 且 App 未进入后台时允许运行。
+    private var desiredLiveViewRunning: Bool {
+        isLiveViewFeatureEnabled
+            && coordinator.isPaired
+            && selectedTab == .control
+            && !showingPairing
+            && !showingDiagnostics
+            && scenePhase != .background
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -31,7 +43,12 @@ struct MainTabView: View {
             Tab("相册", systemImage: "photo.on.rectangle.angled", value: MainTab.album) {
                 CameraAlbumView(
                     showingPairing: $showingPairing,
-                    showingDiagnostics: $showingDiagnostics
+                    showingDiagnostics: $showingDiagnostics,
+                    isActive: selectedTab == .album,
+                    isLiveViewOwning: coordinator.isLiveViewOwningSession,
+                    onWaitLiveViewStopped: {
+                        await coordinator.liveViewService.waitUntilStoppedIfNeeded()
+                    }
                 )
             }
         }
@@ -58,6 +75,9 @@ struct MainTabView: View {
             if oldTab == .control && newTab != .control {
                 coordinator.controlService.disarmIfNeeded()
             }
+        }
+        .onChange(of: desiredLiveViewRunning, initial: true) { _, running in
+            coordinator.liveViewService.setDesiredRunning(running)
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active else {

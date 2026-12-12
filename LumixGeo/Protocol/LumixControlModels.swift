@@ -158,14 +158,18 @@ enum WiFiWorkflowState: Equatable {
     ///
     /// - `AP_STATE = 0x01` 表示相机已开启 Wi-Fi；若此时是本 App 主动建链（`connectingInApp` /
     ///   `connectedInApp`），LUMIX Lab 实测 BLE 保持连接不主动断开，因此必须抑制让出。
+    /// - `isInAppSessionAlive` 兜住 BLE 抖动：短暂断连会把 `wifiWorkflow` 重置为 `.idle`，
+    ///   但 App 内 Wi-Fi 会话实际仍存活。此时若按 `.idle` 放行，会在 BLE 恢复后误触发
+    ///   15 分钟让出并拆毁正在使用的 Wi-Fi，因此只要会话存活也必须抑制。
     static func shouldAutoYield(
         wifiWorkflow: WiFiWorkflowState,
         apState: UInt8,
         autoYieldEnabled: Bool,
         syncEnabled: Bool,
-        isAlreadyYielding: Bool
+        isAlreadyYielding: Bool,
+        isInAppSessionAlive: Bool = false
     ) -> Bool {
-        guard !wifiWorkflow.suppressesAutoYield else {
+        guard !wifiWorkflow.suppressesAutoYield, !isInAppSessionAlive else {
             return false
         }
         return apState == 0x01 && autoYieldEnabled && syncEnabled && !isAlreadyYielding

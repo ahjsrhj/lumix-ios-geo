@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      enable_liveview_probe:
+        description: "构建 LIVEVIEW_PROBE 真机探针包（不发布 Release）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -19,6 +24,8 @@ jobs:
     # iOS 26/27 Liquid Glass SDK 需要 macos-26 + Xcode 26/27。
     runs-on: macos-26
     timeout-minutes: 30
+    env:
+      ENABLE_LIVEVIEW_PROBE: ${{ inputs.enable_liveview_probe }}
 
     steps:
       - name: Checkout
@@ -39,6 +46,13 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           fi
+
+          # 探针包只在手动触发并显式勾选时构建，避免普通包误带调试入口。
+          PROBE_SETTING=""
+          if [[ "${ENABLE_LIVEVIEW_PROBE:-false}" == "true" ]]; then
+            PROBE_SETTING="SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) LIVEVIEW_PROBE"
+          fi
+
           xcodebuild archive \
             -project LumixGeo.xcodeproj \
             -scheme LumixGeo \
@@ -46,6 +60,7 @@ jobs:
             -destination "generic/platform=iOS" \
             -archivePath "$ARCHIVE_PATH" \
             ${VERSION:+MARKETING_VERSION="$VERSION"} \
+            ${PROBE_SETTING:+"$PROBE_SETTING"} \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -64,7 +79,14 @@ jobs:
           mkdir -p "$PACKAGE_ROOT/Payload"
           cp -R "$APP_PATH" "$PACKAGE_ROOT/Payload/"
 
-          IPA_NAME="LumixGeo-${GITHUB_REF_NAME}.ipa"
+          # 探针包使用独立文件名，绝不覆盖正式包。
+          PROBE_SUFFIX=""
+          if [[ "${ENABLE_LIVEVIEW_PROBE:-false}" == "true" ]]; then
+            PROBE_SUFFIX="-probe"
+          fi
+          echo "PROBE_SUFFIX=$PROBE_SUFFIX" >> "$GITHUB_ENV"
+
+          IPA_NAME="LumixGeo-${GITHUB_REF_NAME}${PROBE_SUFFIX}.ipa"
           IPA_PATH="$RUNNER_TEMP/$IPA_NAME"
           (
             cd "$PACKAGE_ROOT"
@@ -81,7 +103,7 @@ jobs:
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v7
         with:
-          name: LumixGeo-${{ github.ref_name }}
+          name: LumixGeo-${{ github.ref_name }}${{ env.PROBE_SUFFIX }}
           path: |
             ${{ env.IPA_PATH }}
             ${{ env.IPA_SHA256_PATH }}
@@ -89,7 +111,7 @@ jobs:
           retention-days: 14
 
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && inputs.enable_liveview_probe != true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

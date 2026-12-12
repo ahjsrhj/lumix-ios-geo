@@ -27,6 +27,13 @@ struct PreviewImageResult {
     let source: PreviewImageSource
 }
 
+/// 相册后台预取的暂停原因：预览与监看可同时占用相机，必须用集合记录而不是单个 Bool，
+/// 否则任一方结束时都会误恢复预取，和另一方争抢相机连接。
+enum PrefetchPauseReason: Hashable, Sendable {
+    case preview
+    case liveView
+}
+
 /// 临时目录分享批次（不进入系统相册与本地已导入清单，分享完成后清理）。
 struct PreparedShareBatch: Identifiable, Equatable {
     let id = UUID()
@@ -57,6 +64,11 @@ final class CameraAlbumService: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var isRefreshing = false
     @Published private(set) var isLoadingMore = false
+    /// 是否有相册发起的相机传输 / 交互式网络请求正在进行（供监看服务单向退让）。
+    /// 注意：**不含**后台缩略图预取（`isPrefetchingThumbnails` / `pendingThumbnailCount`）。
+    /// 监看启动前必须先调用 `beginPrefetchPause(.liveView)` 显式暂停缩略图预取，
+    /// 否则会与限流后的缩略图请求争抢脆弱的嵌入式 HTTPS 连接。
+    @Published private(set) var isCameraTransferBusy = false
     /// 列表已返回但缩略图仍在拉取中。
     @Published private(set) var isLoadingThumbnails = false
     @Published private(set) var lastError: String?
@@ -101,8 +113,12 @@ final class CameraAlbumService: ObservableObject {
     private var mainPrefetchTask: Task<Void, Never>?
     private var burstPrefetchTask: Task<Void, Never>?
     private var isBurstPrefetchActive = false
-    /// 大图预览期间暂停主相册后台缩略图预取，避免频繁变更 `readyThumbnailKeys` 触发重绘并与高清图/视频缓冲争抢相机连接。
-    private var isMainPrefetchPausedForPreview = false
+    /// 后台缩略图预取的暂停原因集合：非空时主相册与连拍预取循环都必须让路。
+    private var prefetchPauseReasons: Set<PrefetchPauseReason> = []
+    /// 正在进行的交互式网络请求令牌（原图 / EXIF 文件头 / 视频缓冲 / 连拍帧）。
+    /// 用集合而非计数：`resetSession()` 后旧任务迟到的 `defer` 只能移除自己的 UUID，
+    /// 不会误减 reset 之后新传输的繁忙标记（旧计数方案会把新计数减到 0）。
+    private var activeInteractiveTransferIDs: Set<UUID> = []
     private var cancellables: Set<AnyCancellable> = []
     /// 已上报过的通信中断时间戳：避免同一轮断链被缩略图并发失败重复触发几十次探测。
     private var lastLinkFailureReport: Date?
@@ -189,8 +205,10 @@ final class CameraAlbumService: ObservableObject {
     private func selectSD(_ slot: String) async {
         loadGeneration &+= 1
         isLoading = true
+        refreshCameraTransferBusy()
         defer {
             isLoading = false
+            refreshCameraTransferBusy()
         }
 
         var attempt = 0
@@ -240,10 +258,12 @@ final class CameraAlbumService: ObservableObject {
             attemptedThumbnailKeys.removeAll()
             nextStartIndex = nil
         }
+        refreshCameraTransferBusy()
         defer {
             if generation == loadGeneration {
                 isLoading = false
                 isRefreshing = false
+                refreshCameraTransferBusy()
             }
         }
 
@@ -319,9 +339,11 @@ final class CameraAlbumService: ObservableObject {
         }
         let generation = loadGeneration
         isLoadingMore = true
+        refreshCameraTransferBusy()
         defer {
             if generation == loadGeneration {
                 isLoadingMore = false
+                refreshCameraTransferBusy()
             }
         }
 
@@ -428,26 +450,28 @@ final class CameraAlbumService: ObservableObject {
             var result: [CameraGalleryItem] = []
 
             try await withThumbnailsPaused {
-                while cursor < startIndex + targetCount {
-                    try Task.checkCancellation()
-                    let batchLimit = min(pageLimit, startIndex + targetCount - cursor)
-                    let frames = try await httpClient.fetchBurstInfo(
-                        imageID: item.imageID,
-                        parentMediaType: item.type,
-                        startIndex: cursor,
-                        limit: batchLimit
-                    )
-                    if frames.isEmpty {
-                        break
-                    }
-                    // 连拍帧通常共享同一 `ImageId`，必须按 `selectionKey`（含 `BurstId`）去重，
-                    // 防止整组连拍被误折叠为第 1 帧，同时保证 LazyVGrid ID 唯一。
-                    for frame in frames where seen.insert(frame.selectionKey).inserted {
-                        result.append(frame)
-                    }
-                    cursor += frames.count
-                    if frames.count < batchLimit {
-                        break
+                try await withInteractiveTransfer {
+                    while cursor < startIndex + targetCount {
+                        try Task.checkCancellation()
+                        let batchLimit = min(pageLimit, startIndex + targetCount - cursor)
+                        let frames = try await httpClient.fetchBurstInfo(
+                            imageID: item.imageID,
+                            parentMediaType: item.type,
+                            startIndex: cursor,
+                            limit: batchLimit
+                        )
+                        if frames.isEmpty {
+                            break
+                        }
+                        // 连拍帧通常共享同一 `ImageId`，必须按 `selectionKey`（含 `BurstId`）去重，
+                        // 防止整组连拍被误折叠为第 1 帧，同时保证 LazyVGrid ID 唯一。
+                        for frame in frames where seen.insert(frame.selectionKey).inserted {
+                            result.append(frame)
+                        }
+                        cursor += frames.count
+                        if frames.count < batchLimit {
+                            break
+                        }
                     }
                 }
             }
@@ -493,7 +517,7 @@ final class CameraAlbumService: ObservableObject {
     func startMainThumbnailPrefetch() {
         guard mainPrefetchTask == nil,
               !isBurstPrefetchActive,
-              !isMainPrefetchPausedForPreview,
+              prefetchPauseReasons.isEmpty,
               !items.isEmpty else {
             return
         }
@@ -513,7 +537,7 @@ final class CameraAlbumService: ObservableObject {
             while !Task.isCancelled,
                   self.loadGeneration == generation,
                   !self.isBurstPrefetchActive,
-                  !self.isMainPrefetchPausedForPreview {
+                  self.prefetchPauseReasons.isEmpty {
                 guard index < self.items.count else {
                     break
                 }
@@ -528,7 +552,7 @@ final class CameraAlbumService: ObservableObject {
                 guard !Task.isCancelled,
                       self.loadGeneration == generation,
                       !self.isBurstPrefetchActive,
-                      !self.isMainPrefetchPausedForPreview else {
+                      self.prefetchPauseReasons.isEmpty else {
                     break
                 }
                 // 无论成功还是失败跳过，都标记该条目已完成本轮解析尝试。
@@ -541,7 +565,7 @@ final class CameraAlbumService: ObservableObject {
             if !Task.isCancelled,
                self.loadGeneration == generation,
                !self.isBurstPrefetchActive,
-               !self.isMainPrefetchPausedForPreview,
+               self.prefetchPauseReasons.isEmpty,
                !self.items.isEmpty,
                self.visibleItems.isEmpty {
                 self.wifiManager.handleAlbumLoadFailure(reason: "未能加载任何缩略图")
@@ -549,9 +573,9 @@ final class CameraAlbumService: ObservableObject {
         }
     }
 
-    /// 打开全屏大图预览时暂停主相册后台缩略图预取：既消除每张小图完成时引发的刷新干扰，又把相机带宽留给高清图与视频。
-    func pauseMainThumbnailPrefetchForPreview() {
-        isMainPrefetchPausedForPreview = true
+    /// 暂停后台缩略图预取：预览 / 监看都可能独占相机，集合中任一原因存在都必须让路。
+    func beginPrefetchPause(_ reason: PrefetchPauseReason) {
+        prefetchPauseReasons.insert(reason)
         mainPrefetchTask?.cancel()
         mainPrefetchTask = nil
         if !isBurstPrefetchActive {
@@ -559,12 +583,14 @@ final class CameraAlbumService: ObservableObject {
         }
     }
 
-    /// 关闭全屏大图预览后恢复主相册剩余缩略图预取。
-    func resumeMainThumbnailPrefetchAfterPreview() {
-        guard isMainPrefetchPausedForPreview else {
+    /// 解除某个暂停原因；只有全部原因都解除后才恢复主相册预取，避免预览与监看互相误恢复。
+    func endPrefetchPause(_ reason: PrefetchPauseReason) {
+        guard prefetchPauseReasons.remove(reason) != nil else {
             return
         }
-        isMainPrefetchPausedForPreview = false
+        guard prefetchPauseReasons.isEmpty else {
+            return
+        }
         syncCachedThumbnailReadiness(for: items)
         startMainThumbnailPrefetch()
     }
@@ -592,7 +618,7 @@ final class CameraAlbumService: ObservableObject {
                 }
             }
             for frame in frames {
-                if Task.isCancelled {
+                if Task.isCancelled || !self.prefetchPauseReasons.isEmpty {
                     break
                 }
                 if self.readyThumbnailKeys.contains(frame.selectionKey),
@@ -601,6 +627,9 @@ final class CameraAlbumService: ObservableObject {
                 }
                 if await self.thumbnailImage(for: frame, category: 1, isBurstFrame: true) != nil {
                     self.readyThumbnailKeys.insert(frame.selectionKey)
+                }
+                if !self.prefetchPauseReasons.isEmpty {
+                    break
                 }
             }
         }
@@ -787,12 +816,14 @@ final class CameraAlbumService: ObservableObject {
 
         do {
             let expectedSize = item.expectedDownloadSize(for: request)
-            _ = try await withThumbnailsPaused {
-                try await httpClient.downloadImageToFile(
-                    request,
-                    destination: tempURL,
-                    expectedSize: expectedSize
-                ) { _ in }
+            _ = try await withInteractiveTransfer {
+                try await withThumbnailsPaused {
+                    try await httpClient.downloadImageToFile(
+                        request,
+                        destination: tempURL,
+                        expectedSize: expectedSize
+                    ) { _ in }
+                }
             }
 
             guard !Task.isCancelled else {
@@ -872,8 +903,10 @@ final class CameraAlbumService: ObservableObject {
         var rangeRejected = false
 
         do {
-            let headerData = try await withThumbnailsPaused {
-                try await httpClient.fetchImageHeader(request, maxBytes: probeBytes)
+            let headerData = try await withInteractiveTransfer {
+                try await withThumbnailsPaused {
+                    try await httpClient.fetchImageHeader(request, maxBytes: probeBytes)
+                }
             }
             guard !Task.isCancelled else {
                 return resolvedPhotoMetadata(for: item, fallbackCameraModel: fallbackCameraModel)
@@ -973,14 +1006,16 @@ final class CameraAlbumService: ObservableObject {
 
         do {
             let expectedSize = item.expectedDownloadSize(for: request)
-            _ = try await withThumbnailsPaused {
-                try await httpClient.downloadImageToFile(
-                    request,
-                    destination: partURL,
-                    expectedSize: expectedSize
-                ) { @Sendable progress in
-                    Task { @MainActor in
-                        onProgress(progress)
+            _ = try await withInteractiveTransfer {
+                try await withThumbnailsPaused {
+                    try await httpClient.downloadImageToFile(
+                        request,
+                        destination: partURL,
+                        expectedSize: expectedSize
+                    ) { @Sendable progress in
+                        Task { @MainActor in
+                            onProgress(progress)
+                        }
                     }
                 }
             }
@@ -1084,8 +1119,10 @@ final class CameraAlbumService: ObservableObject {
         burstPrefetchTask?.cancel()
         burstPrefetchTask = nil
         isBurstPrefetchActive = false
-        isMainPrefetchPausedForPreview = false
+        // 会话重置只解除预览暂停；监看仍占用相机时必须保留 `.liveView`，否则相册会立刻抢连接。
+        prefetchPauseReasons.remove(.preview)
         isPrefetchingThumbnails = false
+        activeInteractiveTransferIDs.removeAll()
         lastLinkFailureReport = nil
         clearCaches()
         cleanupOrphanedTempDirectories()
@@ -1107,6 +1144,7 @@ final class CameraAlbumService: ObservableObject {
         readyThumbnailKeys.removeAll()
         attemptedThumbnailKeys.removeAll()
         photoMetadata.removeAll()
+        refreshCameraTransferBusy()
         Task { [thumbnailGate] in
             await thumbnailGate.reset()
         }
@@ -1144,11 +1182,13 @@ final class CameraAlbumService: ObservableObject {
 
         shareProgress = 0
         shareStatusText = "正在准备分享 1/\(jobs.count)…"
+        refreshCameraTransferBusy()
         eventLog.log("开始下载 \(jobs.count) 个文件到临时目录用于分享（不写入相册）。", category: "相册")
 
         defer {
             shareProgress = nil
             shareStatusText = nil
+            refreshCameraTransferBusy()
         }
 
         return await withThumbnailsPaused {
@@ -1263,9 +1303,11 @@ final class CameraAlbumService: ObservableObject {
         let requestID = request.id
         activeDownloads.insert(requestID)
         downloadProgress[requestID] = 0
+        refreshCameraTransferBusy()
         defer {
             activeDownloads.remove(requestID)
             downloadProgress[requestID] = nil
+            refreshCameraTransferBusy()
         }
 
         let fileName = importedStore.makeFileName(
@@ -1381,12 +1423,14 @@ final class CameraAlbumService: ObservableObject {
 
         batchProgress = 0
         batchSummary = nil
+        refreshCameraTransferBusy()
         eventLog.log(
             "开始批量下载 \(orderedItems.count) 项（共 \(jobs.count) 个文件），按选择顺序串行执行。",
             category: "相册"
         )
         defer {
             batchProgress = nil
+            refreshCameraTransferBusy()
         }
 
         let totalJobs = Double(jobs.count)
@@ -1455,9 +1499,38 @@ final class CameraAlbumService: ObservableObject {
     func cancelDownload(_ requestID: String) {
         activeDownloads.remove(requestID)
         downloadProgress[requestID] = nil
+        refreshCameraTransferBusy()
     }
 
     // MARK: - 内部辅助
+
+    /// 包裹一次交互式相机网络请求：仅在真正发起请求期间把相册标记为繁忙，缓存命中不会走到这里。
+    private func withInteractiveTransfer<T>(
+        _ operation: () async throws -> T
+    ) async rethrows -> T {
+        let transferID = UUID()
+        activeInteractiveTransferIDs.insert(transferID)
+        refreshCameraTransferBusy()
+        defer {
+            activeInteractiveTransferIDs.remove(transferID)
+            refreshCameraTransferBusy()
+        }
+        return try await operation()
+    }
+
+    /// 由所有传输来源派生轻量繁忙标记，供监看服务决定是否让出相机会话。
+    private func refreshCameraTransferBusy() {
+        let busy = !activeDownloads.isEmpty
+            || batchProgress != nil
+            || shareProgress != nil
+            || isLoading
+            || isRefreshing
+            || isLoadingMore
+            || !activeInteractiveTransferIDs.isEmpty
+        if isCameraTransferBusy != busy {
+            isCameraTransferBusy = busy
+        }
+    }
 
     private func withThumbnailsPaused<T>(
         _ operation: () async throws -> T

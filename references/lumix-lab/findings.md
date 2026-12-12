@@ -46,10 +46,11 @@
 
 ### 1.4 超时配置
 
-**【静态】** `h6/h.java` 中所有客户端 connect / read / write 超时统一 15 秒，**无重试**：
+**【静态】** `h6/h.java` 中不同客户端超时并不统一（均**无重试**）：
 
-- `h6/h.java:f()` / `i()` / `h()` / `d()` / `j()`：`q0Var.a(15L, SECONDS)` 等。
-- 我方 `timeoutIntervalForRequest = 15` 与之一致。
+- `h6/h.java:f()` / `i()` / `d()` / `j()`（含 `l()` 使用的 `i()`）：connect / read / write 均为 **15 秒**；
+- `h6/h.java:h()`（`:223-258`）及基于它构建的 `c()`（`:79-110`）：connect / read / write 均为 **5 秒**，`e6/C1888c.f()`（`remote/camcmd`，`:469`）走 `h6.h.c()` → **5 秒**；
+- 我方相册默认 `timeoutIntervalForRequest = 15`，控制/监看短超时可对齐 `h()` 的 5 秒策略。
 
 ### 1.5 相机 AP 拉起与等待
 
@@ -194,6 +195,21 @@ Bean 构造处同样印证：网格（`e5/C1782F.java`）**从不调用** `setBu
 | 2026-12-09 | `FriendlyName` 用 `UIDevice.current.name` | 改用 `UIDevice.current.model`（对齐 `Build.MODEL`） | `util/M.java:82`；设备名可能含 emoji 等特殊字符 |
 | 2026-12-10 | `ACTION_MODE_RESULT == 1` 为成功放行门禁 | **`0x01` 为失败弹窗，`0x00` 为无错；实际由 `AP_STATE == 0x01` 触发入网** | `CameraWifiConnectFragment.java:320,539-579`、`z5/C3955p2.java:20-33` |
 | 2026-12-10 | `/auth` 首次被拒即直接失败 | **首次无 `AuthToken` 时等待 5 秒重试一次** | `z5/C4024w2.java:92-138` → `z5/C4014v2.java` |
+| 2026-12-11 | 主路径 `remote/start-stream` 请求体与端口分配为【静态】，证据 `f5/P2.smali` / `f5/Q2.smali` | **降级为【推断】**：`run()` jadx 完全失败，smali 产物已清理，行号不可复核 | `f5/P2.java:26-32`、`f5/Q2.java:26-36`；全仓库 `UDPPortNumber` 仅见 `f5/RunnableC2057r1.java:444`（见 10.2.1） |
+| 2026-12-11 | 上条「降级为【推断】」 | **再次推翻：定向 baksmali 已复核，主路径请求体/端口分配/顺序均恢复为【静态】**：先 `stop-stream`，再 `start-stream`（`{"UDPPortNumber": ...}`），后 `get-lvport`，最后才 bind/connect 收流 | baksmali `Lf5/P2;` 的 startStream case、`Lf5/Q2;` 的收流 case（见 10.2.2） |
+| 2026-12-11 | UDP 加密封装证据为 `ea/v`、`ha/f`（BouncyCastle provider）、`m6/a` | **`ea/v.java` 不存在；`m6/a` 实为丢包模拟器 `m6/C2807a.java`；`ha/f` 是 TLS 密钥调度**。改用 `ea/C1916k0.java:60,62`（DTLS 1.0/1.2 常量）与 `ea/y1.java:20-21` 作证据 | `ha/f.java:4`、`ga/a.java:4`、`m6/C2807a.java:21,24`（见 10.5） |
+| 2026-12-11 | 帧重组「按 `seqno` / `dataflag` / `pts` 重组」 | **补三条遗漏分支**：直通包不重组；首片条件为 `seqno == 0`；丢包后回到「等首片」而非从新帧继续 | `RemoteShootingActivity.java:713-724,735-745,783-788`（见 10.6） |
+| 2026-12-11 | 载荷长度 `totalsize - 32 - exheadersize`（字段表累加为 34） | **34 vs 32 是真实偏差**，Lab 两处硬编码 32；且载荷**从包尾截取**，与 `dataoffset` 无关 | `K5/Q0.java:207-221,396,401`、`RemoteShootingActivity.java:765`（见 10.6） |
+| 2026-12-11 | 推翻上条「34 vs 32 真实偏差」，并补全分片完整帧截取分支 | **固定头就是 32 字节（偏移 0..31 到 `exheadersize`）**，`exheadertype`（偏移 32，2 字节）及后续遥测位于 `exheadersize` 扩展头内，`32 + exheadersize` 完全自洽；此外重组后完整帧（`totaldatasize != ffffffff`）走 `Q0.m()` 从包尾取 **`totaldatasize`** 字节，而非 `Q0.l()` 的 `totalsize - 32 - exheadersize` | `K5/Q0.java:209-221,395-426,886-938,1935-1939`、`RemoteShootingActivity.java:765`（见 10.6） |
+| 2026-12-11 | 字节序与 `C0638l0` 错误码表标为「待真机确认」 | 均为【静态】已证实：多字节字段为 **Big-Endian**（`Q0.a()` 调 `C1559v.c()` 高位在前转 hex）；`K5/C0638l0.java:6-36` 已有完整 `0..28` 错误码表（即第 2.5 节） | `K5/Q0.java:345-353`、`C1559v.java:1380-1399`、`K5/C0638l0.java:6-36`（见 10.6、10.8） |
+| 2026-12-11 | 用 `ea/C1916k0` 常量与 `ea/y1` 的 `28`/`92`（误称 DTLS 记录头）作为 DTLS 证据 | 纠正证据链：`ea/` 是打包的 BouncyCastle TLS 库，`y1` 的 `i10-28`/`i10-92` 是最小/最大 IP+UDP 头开销；**真正【静态】铁证**在业务类 `f5/C1985c3`（`RemoteShootingActivity`）与 `f5/C1974a2`（`RemotePhotostyleActivity`），均覆写 `o()` 返回 `DTLS 1.2..1.0`、`n()` 指定 `util/M.f17893C` 15 个标准证书套件（无 PSK）、`q()` 跳过服务端证书校验 | `f5/C1985c3.java:5-26`、`f5/C1974a2.java:5-26`、`f5/C1980b3.java:5-17`、`util/M.java:91`、`ea/y1.java:16-21`（见 10.5） |
+| 2026-12-11 | 遥控拍摄页快门走 `remote/camctrl`；端口范围 `1235…2048` | 快门/录像实走 **`remote/camcmd`**（`"capture"`/`"capture_cancel"`/`"video_recstart"`/`"video_recstop"`），`remote/camctrl` 仅用于 `"pinch"`/`"touch"`；端口计数器到达 2048 回绕置回 `1234` 后立即发出，实际范围为 **`1234…2048`**（仅首次为 `1235`） | `e6/C1888c.java:464-500`、`f5/X2.java:33825-33877`、`f5/RunnableC2057r1.java:431-445`（见 10.2、10.3） |
+| 2026-12-11 | `Q0.rotate` 是 `W0()` 画面旋转的依据 | **反例**：`Q0.j()`（`rotate` 的 getter）在全仓库没有调用点；`W0()` 的角度来自 `f16934G0.f7985b`，由传感器/UI 偏移更新，不是 `Q0.rotate` | `K5/Q0.java:387`、`K5/K0.java:82`、`f5/X2.java:658-660,863-865`、`RemoteShootingActivity.java:1618`（见 10.6） |
+| 2026-12-11 | 推翻上条「`Q0.rotate` 无调用点」反例，并纠正「两路径端口计数器不同字段」 | `RemoteShootingActivity.Y0(K5.Q0)` 在 jadx 中 `Method not decompiled`（`:1991-1996`）；`baksmali` 证实 `Y0` 确实调用 `Q0.j()` 按 EXIF `3→180° / 6→90° / 8→270°` 写入 `K0.d (f7987d)`，再与传感器/UI 偏移 `f7986c` 相加模 360 写入 `f7985b` 供 `W0()` 绘制；另 smali 的 `util/v;->d:I` 就是 jadx 的 `C1559v.f18183d`，主路径与 Photo Style 共用同一静态计数器 | `baksmali` `RemoteShootingActivity.Y0`（`smali:9110-9195`）、`f5/X2.java:658,863`、`C1559v.java:17`（见 10.2.2、10.6） |
+| 2026-12-12 | 「`ea/v.java` 不存在」且 `m6/C2807a` 仅调试组件 | **推翻**：jadx 因大小写冲突将 `ea.v` 重命名为 `ea/C1936v.java`（`:2-3`），其 `b(AbstractC1895a, m6.C2807a) -> ea.H` 即 BC `DTLSClientProtocol.createClient`，被 `f5/Q2.smali:137` 与 `f5/t1.smali:386` 实际调用（`m6/C2807a` 以 0% 丢包率挂在生产 `ea.y1` 之上）——此为 DTLS 收流最直接【静态】证据；另补充 `M.f17893C` 经 `ea.w1.I()` 运行时能力过滤，表内含 4 个 SHA-1 CBC 与 4 个 DHE_RSA 套件（无 DES/3DES） | `ea/C1936v.java:2-60`、`baksmali` `f5/Q2.smali:128-163` / `f5/t1.smali:360-386`、`ea/w1.java:1458-1551`（见 10.5） |
+| 2026-12-12 | 「Photo Style 未前置 `stop-stream`」与「Lab 退出/暂停时调 `stop-stream`」 | **推翻**：`f5/RunnableC2057r1.java:416-420` 同样先调 `stop-stream` + `recmode`（失败 200ms 重试），两条路径启动序列完全一致；且 `e6/C1888c.j()` 全仓仅在启动前清理调用（3 处），`onPause`/`onDestroy` 均不调 `stop-stream` | `f5/RunnableC2057r1.java:416-420`、`RemoteShootingActivity.java:2726-2795`、`RemotePhotostyleActivity.java:622-633`（见 10.2、10.2.2） |
+| 2026-12-12 | §1.4 称 `h6/h.java` 所有客户端超时统一 15 秒 | **纠正**：`h6/h.java:h()`（`:223-258`）及 `c()`（`:79-110`）实为 **5 秒**，`remote/camcmd`（`e6/C1888c.f():469`）走 `c()` → 5 秒；另补记两个 33ms `scheduleAtFixedRate` 均无 HTTP 轮询 | `h6/h.java:79-110,223-258`、`e6/C1888c.java:469`、`RemoteShootingActivity.java:2801`、`RemotePhotostyleActivity.java:639`（见 1.4、10.2） |
+| 2026-12-12 | §10.2/10.3 称启动前「读/查 `recmode`」，且退出仅写 `onPause`/`onDestroy` 不调 `stop-stream`（漏记 finish 路径） | **推翻并补全**：①`recmode` 并非只读查询，而是 `POST remote/camcmd {"Command":"recmode"}` 模式切换命令（`e6/C1888c.f(token, "recmode")`，走 5 秒客户端 `h6.h.c()`）；②遥控拍摄与 Photo Style 的 **finish 退出路径**会先清指令队列并发送 `POST remote/camcmd {"Command":"playmode"}` 切回回放模式（调用链【静态】，对相册 `media/gallery/*` 的影响【推断】） | `f5/RunnableC2057r1.java:416-420`、`e6/C1888c.java:464-479`、`h6/InterfaceC2329a.java:140-142`、`z5/RunnableC3992t0.java:32,54`、`f5/K2.java:28`、`f5/F2.java:31-42`、`f5/D1.java:255`、`f5/E1.java:30-33`、`f5/D2.java:55`、`N6/c.java:83-97`（见 10.2、10.3） |
 
 ---
 
@@ -376,3 +392,176 @@ beta.10 真机日志确认 `AppInfo` / `Uuid`（32 位）/ `FriendlyName=iPhone`
 - **【静态】** `BurstInfoResponseBean.java:22-70`、`com/panasonic/jp/lumixlab/util/E.java:73-100`：
   - 连拍帧数组位于 `Data.DataList`，其中每个元素包含 `BurstId`、`OriginalFileName`、`Size`、`RawSize`、`Date`、`DateWithMs`、`Orientation`，而 `Type` 位于上层 `Data.Type`；
   - 连拍元素自身**不声明** `ImageId` 字段，由客户端从父级连拍条目继承 `imageId` 与 `type`（`E.java:81-82`），并以 `BurstId` 唯一区分各帧。
+
+---
+
+## 10. 控制页实时监看（Live View）可行性（2026-12-11）
+
+### 10.1 结论
+
+**【静态】可以做，但必须先连相机 Wi-Fi（相机 AP `192.168.54.1`）并完成 HTTPS 鉴权；纯 BLE 不支持实时画面。**
+
+LUMIX Lab 的控制页把「控制」和「监看」放在同一条 Wi-Fi 会话上：
+
+- 控制命令走 `remote/set-setting`、`remote/camctrl`（`"pinch"`/`"touch"` 变焦与触摸对焦）、`remote/camcmd`（`"recmode"`/`"playmode"` 模式切换，以及 `"capture"`/`"capture_cancel"`/`"video_recstart"`/`"video_recstop"` 快门与录像）；
+- 监看先通过 HTTPS 申请 UDP 端口，再接收相机推送的 UDP 媒体包；
+- BLE 只负责配对、拉起/关闭相机 AP、握手与状态遥测，不承载视频帧。
+
+### 10.2 主路径：`RemoteShootingActivity`（遥控拍摄）
+
+| 步骤 | 行为 | 证据位置 |
+| --- | --- | --- |
+| 1 | 连相机 AP，HTTPS 基址为 `https://192.168.54.1/` | `h6/C2330b.java:8` |
+| 2 | 启动前先调 `remote/stop-stream` 清理残留推流（失败忽略），再发 **`POST remote/camcmd {"Command":"recmode"}`**（`e6/C1888c.f(token, "recmode")`，5 秒客户端 `h6.h.c()`）切入拍摄/遥控模式；返回 `-1` 时 200ms 后重试同一 case | `e6/C1888c.java:464-479`、`h6/InterfaceC2329a.java:140-142`、baksmali `Lf5/P2;`（见 10.2.2） |
+| 3 | 端口计数器 `util.v.d` 初值 1234，`<2048` 时 +1，否则回 1234；随后向 `remote/start-stream` 发送 `{"UDPPortNumber": <v.d>}`，校验 `Header`/`Data` 非 null、`Header.ResponseCode == 200`、`Data.Result == 0` | baksmali `f5/P2` startStream case（见 10.2.2） |
+| 4 | 推流成功后调 `remote/get-lvport`（`v0(5)`，6 次尝试），取 `Data.LvPort` 并校验 `0 < port < 65535` | `h6/InterfaceC2329a.java:77-78`、`K5/B.java:7-12`、`K5/C0664z.java:8`、`e6/C1888c.java:37-54`、`RemoteShootingActivity.java:3262-3268`、baksmali `f5/P2`（见 10.2.2） |
+| 5 | 收流线程才创建 `DatagramSocket(v.d)` 绑定本机端口，`connect(192.168.54.1, LvPort)`，再用 DTLS 客户端收包；`LvPort` 作为远端 peer 端口是【静态】，但相机实际发包源端口是否等于它仍需抓包确认 | baksmali `f5/Q2` 收流 case、`ea/y1.java:15-31`（见 10.2.2） |
+| 6 | 从 UDP socket `receive` 收包，按包头序号重组完整帧 | `ea/y1.java:15-31`、`RemoteShootingActivity.java:708-798` |
+| 7 | 重组帧 → `K5.Q0.n()` 解析出 `f8147o0` → `BitmapFactory.decodeByteArray` 解码；`Y0(Q0)` 把 `Q0.rotate`（`3/6/8 → 180/90/270°`）写入 `f7987d`，与传感器/UI 偏移 `f7986c` 相加模 360 得 `f7985b` 供 `W0()` 旋转绘制 | `f5/X2.java:158-171,658,863`、`K5/Q0.java:229,387,428,1935-1939`、`RemoteShootingActivity.java:1609-1678`、baksmali `RemoteShootingActivity.Y0`（见 10.6） |
+| 8 | 退出/暂停时：`RemoteShootingActivity.onPause`/`onDestroy` **不调 `remote/stop-stream`**，仅置标志位并中断收流线程（`remote/stop-stream` 仅在下次启动前清理调用）；但 **finish 退出路径**会清空指令队列并发送 **`POST remote/camcmd {"Command":"playmode"}`**（`e6/C1888c.f(token, "playmode")`）切回回放模式 | `RemoteShootingActivity.java:2726-2795`、`f5/K2.java:28`、`f5/F2.java:31-42`、`f5/D2.java:55`、`N6/c.java:83-97`、`e6/C1888c.java:464-479,527-540`、`K5/Z0.java:4-21` |
+
+`onResume()` 会重新发起 `startStream`（`RemoteShootingActivity.java:2798-2808`），说明监看是进入控制页后按会话启动，而不是常驻 BLE 能力。另注：`RemoteShootingActivity.java:2801` 与 `RemotePhotostyleActivity.java:639` 的 33ms `scheduleAtFixedRate` 仅刷新 UI 图标 / 非 PTP 直接返回，**均无 HTTP 轮询**。
+
+#### 10.2.1 【推断】降级说明（2026-12-11 复核，已被 10.2.2 推翻）
+
+本节初版把步骤 3、4 记为【静态】并引用 `f5/Q2.smali` / `f5/P2.smali` 行号，**该结论不成立**：
+
+- `f5/P2.java:26-32`、`f5/Q2.java:26-36` 的 `run()` 在 jadx 中**完全失败**
+  （`throw new UnsupportedOperationException("Method not decompiled")`）；
+- 对应 smali 为临时产物，**已清理**，行号无法用仓库内现有产物复核；
+- 全仓库 `UDPPortNumber` **只出现在** `f5/RunnableC2057r1.java:444`（Photo Style 路径）；
+  `K5.W0`（`remote/start-stream` 响应）除 `h6/InterfaceC2329a.java:235` 的接口声明外
+  **没有任何 Java 调用点**。
+
+因此**主路径的请求体与端口分配当时没有可核实的静态证据**，只能按 10.3 的 Photo Style 路径类比。
+**该结论已被 10.2.2 的定向 baksmali 复核推翻。**
+复核方式：重跑 baksmali 或真机抓包。
+
+#### 10.2.2 【静态】baksmali 定向复核（2026-12-11，推翻 10.2.1）
+
+`f5/P2`、`f5/Q2` 的 `run()` 虽无法被 jadx 还原，但可对 `classes2.dex` 定向反汇编复核：
+
+```sh
+baksmali d --classes 'Lf5/P2;,Lf5/Q2;' -o <临时目录> \
+  "references/lumix-lab/Panasonic LUMIX Lab_3.1.0.apk/classes2.dex"
+```
+
+复核结论（【静态】）：
+
+- `f5/P2.run()` 的 `startStream` case（`packed-switch` 27，指令特征 `const-string "recmode"` → `invoke-virtual Le6/c;->f(...)I`）顺序为：
+  1. `e6.C1888c.j(authToken)` → `remote/stop-stream`，先清理残留推流（失败忽略）；
+  2. `e6.C1888c.f(authToken, "recmode")` → **`POST remote/camcmd {"Command":"recmode"}`** 切入拍摄模式，返回 `-1` 则 200ms 后重试同一 case；
+  3. `util.v.d` 端口计数器（初值 1234，`<2048` 时 +1，否则回 1234）后，构造 `{"UDPPortNumber": <v.d>}` 调 `remote/start-stream`，校验 `W0.Header`/`W0.Data` 非 null、`Header.ResponseCode == 200`，取 `Data.Result`；
+  4. 仅当 `Result == 0` 才调 `v0(5)` → `remote/get-lvport`（6 次尝试，`0 < port < 65535`）；
+  5. 启动 `Q2` 收流线程。
+- `f5/Q2.run()` 的收流 case（`packed-switch` 1）在 `get-lvport` 之后才 `new DatagramSocket(util.v.d)`，随后 `connect(192.168.54.1, LvPort)`，经 `ea.y1` + `m6.C2807a`（0% 丢包包装）调 `ea.C1936v.b(f5.c3, m6.a)`（BC `DTLSClientProtocol.createClient`）完成 DTLS 握手并循环 `ea.H.a()` 收包。
+- 因此主路径的请求体、端口分配、`start-stream` 先于 `get-lvport` 均为【静态】。`LvPort` 被 `connect` 当作远端 peer 端口使用也是【静态】；但“相机实际发包源端口一定等于 `LvPort`”仍需抓包确认。
+- 与 Photo Style 的对比（2026-12-12 纠正）：**两条路径的启动与退出序列完全一致**——启动均先 `stop-stream` 再发 `camcmd recmode`（`f5/RunnableC2057r1.java:416-420`，失败 200ms 重试），退出 finish 路径均清队列并发 `camcmd playmode`（`f5/F2.java:31-42`、`f5/E1.java:30-33`），唯一差异是启动端点路径（`remote/start-stream` vs `photostyle/start-stream`）；两者共用**同一个全局静态端口计数器**（smali 中的 `util/v;->d:I` 即 jadx 重命名后的 `C1559v.f18183d`）。
+
+### 10.3 第二条路径：`RemotePhotostyleActivity`（Photo Style 页面）
+
+**【静态】** 该页面在 Wi-Fi 模式下启动与退出序列与主路径完全一致，仅启动端点不同：
+
+- 启动前同样先调 `e6.C1888c.j()`（`remote/stop-stream`）并发送 `e6.C1888c.f(token, "recmode")`（`POST remote/camcmd {"Command":"recmode"}`，返回 `-1` 时 200ms 重试，`f5/RunnableC2057r1.java:416-420`）；finish 退出时清队列并发 `e6.C1888c.f(token, "playmode")`（`f5/D1.java:255`、`f5/E1.java:30-33`）；
+- 启动端点：`photostyle/start-stream`（`h6/InterfaceC2329a.java:30-31`）；
+- 发送 `{"UDPPortNumber": ...}`，在 `Header`/`Data` 非 null 且 `Header.ResponseCode == 200` 且 `Data.Result == 0` 后才起收流线程（`f5/RunnableC2057r1.java:417,443-460`）；
+  **注意取端口在推流成功之后**：`l0(5)` 无间隔立即递归重试最多 5 次（共 6 次尝试），且要求 `0 < port < 65535`
+  （`RemotePhotostyleActivity.java:583-590`、`f5/RunnableC2057r1.java:454-459`）；
+- 收包后进入 `RemotePhotostyleActivity.q0(byte[])` 做同样的帧重组（`RemotePhotostyleActivity.java:659-750`）。
+
+**端口计数器（【静态】）**：`C1559v.f18183d` 初值 `1234`（`com/panasonic/jp/lumixlab/util/C1559v.java:17`），
+小于 `2048` 时加 1，达到 `2048` 时置回 `1234`，随后立即发出当前值（`f5/RunnableC2057r1.java:431-445`）。
+因此**实际发出范围是 `1234…2048`（仅首次为 `1235`，回绕后会发出 `1234`）**，且无条件递增、不检测端口占用。
+
+因此「Wi-Fi + UDP」不是遥控拍摄页的特例，而是 Lab 两条监看路径的共同实现。
+
+### 10.4 与 USB/PTP 路径的区分
+
+**【静态】** `K5/C0657v0.java:501-511` 中确实存在 `LumixCtrlLiveView` / `LiveViewStart`，但外层条件是
+`isPtpConnected()`，属于 USB/PTP 通道；不能据此认为 Wi-Fi 监看走 PTP，也不能把两者混为一条链路。
+
+### 10.5 DTLS 封装（【静态】业务类 + `DTLSClientProtocol` 闭环证据，2026-12-12 订正）
+
+`ea/` 包本身是打包进来的 BouncyCastle TLS/DTLS 库（`ea/C1916k0` 即 `ProtocolVersion`、`ea/Y0` 即 `TlsFatalAlert`、`ea/y1` 即 `UDPTransport`），单靠库内类定义不足以证明直播流使用了 DTLS。**真正构成【静态】直接闭环的是业务子类 + 收流线程对 `DTLSClientProtocol` 的实际调用**：
+
+- **【静态】** `ea/C1936v.java:2-60`（`renamed from: ea.v`，此前误判为“不存在”）的 `static b(AbstractC1895a, m6.C2807a) -> ea.H` 即 BouncyCastle `DTLSClientProtocol.createClient`，被两条收流线程直接调用：`f5/Q2.smali:137`（遥控拍摄）与 `f5/t1.smali:386`（Photo Style），随后循环 `ea.H.a()` 读解密后的应用数据喂给 `E0`/`q0`；
+- **【静态】** `f5/C1985c3.java:5-26`（`RemoteShootingActivity`）与 `f5/C1974a2.java:5-26`（`RemotePhotostyleActivity`）均继承 `ea.AbstractC1895a`（BC `DefaultTlsClient`，静态确认客户端发起握手）；
+- **【静态】** 两者均覆写 `o()` 明确返回 **`DTLS 1.2` (`f20329i`) 到 `DTLS 1.0` (`f20328h`)**（`:18-20`，对应 `ea/C1916k0.java:60,62`）；
+- **【静态】** 两者均覆写 `n()` 调用 `ea.w1.I(this.f20258a, M.f17893C, ...)` 按运行环境能力过滤 `com/panasonic/jp/lumixlab/util/M.java:91` 的 15 个候选套件（全部为证书类套件，无 PSK、无 DES/3DES，含 3 个 ChaCha20-POLY1305、4 个 AES-128-GCM（含 `TAG_SCENE_ASSIST = 156 = 0x009C`）、4 个 AES-128-CBC-SHA256 及 4 个较老的 AES-128-CBC-SHA1 套件；按密钥交换分为 8 个 ECDHE、4 个 DHE_RSA 与 3 个静态 RSA 套件 `0x009C`/`0x003C`/`0x002F`）；
+- **【静态】** 两者均覆写 `q()` 返回 `f5/C1980b3.java:5-17` / `f5/Z1.java:4-16`（`TlsAuthentication` 空实现：不发客户端证书，**且 `notifyServerCertificate` 空实现、跳过服务端证书校验**）。
+
+**纠正此前对 `ea/` 及相关类的误读**：
+
+- `ea/C1936v.java` 即原 `ea.v`（因大小写冲突被 jadx 改名），此前「`ea/v.java` 不存在」系误判；
+- `m6/C2807a.java` 是 BC `UnreliableDatagramTransport`，在 Lab 生产收流路径中被以 **0% 丢包率**包装在 `ea.y1` 之上（`f5/Q2.smali:128-132`），属收流链路一环但不改变传输语义；
+- `ea/y1.java:20-21` 在构造器中将 `f20504b = i10 - 28`、`f20505c = i10 - 92` 赋值（`c()`/`d()` 只是 getter），这是 BouncyCastle `UDPTransport` 的最小/最大 IP+UDP 头开销（`20+8` / `84+8`），**不是**「再扣 DTLS 记录头」；`:16-18` 仅断言 socket **已 bind 且已 connect**，未断言二者先后顺序；
+- `D0/I.java` 是 Media3 / ExoPlayer 的 `UdpDataSource`（与相机直播无关）；`ha/f` 是 TLS 密钥调度实现。
+
+### 10.6 包头解析与分片重组（【静态】，2026-12-11 二次复核订正）
+
+**固定头就是 32 字节（纠正此前「34 vs 32 真实偏差」的误判）**：
+
+- 字段表（`K5/L0.f8012a`，`K5/Q0.java:209-221, 886-938`）中，偏移 `0..31`（`totalsize` 到 `exheadersize`）恰好为 **32 字节固定头**；
+- 偏移 `32` 起的 `exheadertype`（2 字节）以及紧随其后的 `crntzoomval`、`camstatus` 等遥测字段属于扩展区；需注意 `Q0.n()` 是按固定字段表 `K5/L0.f8012a` + 4 个变长子表（schema 驱动）逐项累加偏移，**不是**按 `exheadersize` 字节切片，`exheadersize` 主要用于 `Q0.l()` 载荷长度计算（`totalsize - 32 - exheadersize`）与末片头拷贝（`exheadersize + 32`）。
+
+**字节序为 Big-Endian**：`K5/Q0.a()`（`:345-353`）调 `C1559v.c(byte[])`（`C1559v.java:1380-1399`）按原字节顺序（高位在前）转十六进制字符串，再经 `Integer.parseInt(..., 16)` 解析。因此所有多字节整数字段均为**大端序**（另注意 Java `Integer.parseInt` 有 31 位有符号上限，我方 Swift 侧直接按无符号 `UInt32` 解码更安全）。
+
+**载荷从包尾截取，且分「单片 / 直通包」与「重组后完整帧」两条分支**（均与 `dataoffset` 无关）：
+
+- **单片截取 / 直通包（`totaldatasize == "ffffffff"`）**：走 `Q0.l(bArr)`（`K5/Q0.java:395-408, 1935-1936`），从包尾取 **`totalsize - 32 - exheadersize`** 字节；
+- **分片重组后的完整帧（`totaldatasize != "ffffffff"`）**：走 `Q0.m(bArr, totaldatasize, exheadersize)`（`K5/Q0.java:410-426, 1937-1939`），从包尾取 **`totaldatasize`** 字节（末片拼接出的包头里 2 字节 `totalsize` 仅代表最后一片长度，4 字节 `totaldatasize` 才是完整帧长度）。
+
+**重组分支**（`RemoteShootingActivity.java:708-798`，初版只记了「按序号重组」，遗漏三处）：
+
+- **直通分支**：`seqno == ffffffff && dataflag == 00` 时**不重组**，整包直接入队（`:713-724`）；
+- **首片条件**是 `seqno == 0 && (dataflag & 1) == 1`（`:783-788`），不是任意包都可开始累积；
+- `pts` 不符或 `seqno` 不连续时是**清空缓冲区并回到「等首片」**（`:735-745`），
+  **不是**「从新帧重新开始」——丢包恢复行为不同；
+- 末片拼上 `exheadersize + 32` 字节包头（`:765-774`），**结果不是纯图像**，
+  必须再经 `K5.Q0.n()`（`K5/Q0.java:428`）解析出 `f8147o0`（`:1936-1939`）才能解码；
+- **画面旋转链路（【静态】，`baksmali` 推翻此前误判）**：`RemoteShootingActivity.Y0(K5.Q0)` 在 jadx 中 `Method not decompiled`（`:1991-1996`），直接搜 Java 会漏掉 `Q0.j()` 调用点；经 `baksmali` 反汇编 `RemoteShootingActivity.Y0`（`smali:9110-9195`）实证：`Y0` 调用 `Q0.j()`（`rotate`）按 EXIF 朝向码映射为角度（`3 → 180°`、`6 → 90°`、`8 → 270°`、其余 `0°`）写入 `K0.d`（`f7987d`），再由 `f5/X2.java:658,863` 与传感器/UI 偏移 `f7986c` 相加模 360 写入 `f7985b` 供 `W0()`（`:1618-1678`）旋转绘制。因此相机侧画面朝向确实来自 `Q0.rotate`（与手机传感器偏移叠加）。
+
+**缓冲区参数与反例**：`ByteBuffer.allocate(1048576)`（1 MiB 重组缓冲上限）+ `LinkedBlockingDeque(1)`（`f16988h1`，帧消费队列，`RemoteShootingActivity.java:302,306`）；另 `f5/Q2.smali:121-123,144` 中 `0x100000`（1 MiB）也分别用作 `ea.y1` 最大传输尺寸与单次收包缓冲。
+另注意 `RemoteShootingActivity.java:299` 还有一个 `LinkedBlockingDeque(100)`（`f16978c1`），
+生产者为 `c0(L, Runnable)`（`:2249-2268`）、消费者在 `f5/P2.smali:134-138,280-282`（`pollFirst`/`clear`），它是 **HTTPS 控制命令的去重串行队列**，不是 UDP 收包缓冲。
+
+### 10.7 包头附带的相机遥测（【静态】，可复用）
+
+同一个包头里还解析出机身状态，Lab 用 `F0()` 画对焦框、用 `camstatus` 判断状态：
+
+- 曝光与画幅：`Av_*` / `Tv_*` / `Sv_*` / `currentexposure` / `crntfocaldist`（`K5/Q0.java:235-254`）、
+  `whitebalance`（`:306`）；
+- 机身状态：`camstatus` / `recmode`（`K5/Q0.java:230-231`）、`Shut_state`（`:260`）、
+  `shootNum` / `shootTime` / `battery` / `sdIcon*`（`:287-291`）；
+- 对焦框：`focusframeleft/top/right/bottom` + 颜色 + 形状（`K5/Q0.java:272-281`）；
+- 设置项：`numSettingValue` / `numIconCont2`（`K5/Q0.java:269-270`），
+  解析结果落在 `settingValueList` / `iconContList` / `iconCont2List`（`:1943` 的 `toString()` 可证字段存在）；
+- `liveviewsize` 既是推下来的状态字段（`K5/Q0.java:319`），也有响应模型（`K5/C0620c0.java:76`）
+  与候选表（`C1559v.java:680` 的 `liveviewsize_list.json`）。
+
+**并发注意**：`f5/X2.java:160-165` 显示 `camstatus == "1c"` 时 Lab 会清空 gallery info / paging /
+filter 三张 map。
+
+### 10.8 判定细节与坑（【静态】）
+
+- `e6/C1888c.java:41` 要求 `Header` 与 `Data` **均非 null** 且 `ResponseCode == 200`；
+  `catch` 块只做 `synchronized (G0.class)` 空转，**异常被完全静默吞掉**（`:47-49`），
+  失败统一返回 `-1`（`:51-53`）。
+- `K5/U0.java:8`、`K5/X0.java:8`、`K5/R0.java:8` 的 `Result` **默认值是 `-1`**，
+  缺字段时解码得到 `-1` 而非 `0`，**不能把「字段缺失」当成功**；而 `K5/C0664z.java:8-9` 的 `LvPort` 无初始值（Java `int` 默认 `0`）。
+- `photostyle/start-stream` 非 0 时走 `K5.C0644o0.f8346n` 错误码表（`f5/RunnableC2057r1.java:461-463`），
+  `K5/C0644o0.java:8` 实例化的是 `K5/C0638l0.java:6-36`，**完整 `0..28` 错误码表已静态明确**（见第 2.5 节，如 `3=err_busy`、`4=err_retry`、`10=err_already_connected`、`12=err_reject`）；真机仅需观察推流失败时实际落到哪些码值子集。
+- `remote/get-lvport` 与 `remote/stop-stream` 在 `h6/InterfaceC2329a.java:77-78, 149-150` 中均为**无 `@Body` 的 `@POST`**（0 字节 body），不同于带 JSON 请求体的端点。
+
+### 10.9 实现判断与未验证项
+
+- **【推断】** 重组后的帧交给 `BitmapFactory.decodeByteArray`，表现上接近 JPEG/MJPEG 单帧；具体编码、`dataflag` 其余位含义与扩展头实际载荷需抓包确认。
+- **【推断】** Lab 已静态证实使用 DTLS 1.0/1.2 + 15 个标准证书套件（无 PSK）且跳过服务端证书校验；iOS 侧优先验证 `Network.framework` DTLS 1.2 握手与自签证书 Pinning 兼容性。
+- **【推断】** 监看会与相册下载/缩略图预取/控制命令争抢相机嵌入式服务的带宽；实现时应串行化高优先级命令、暂停相册后台缩略图预取，并给 UDP 接收单独队列。
+- **【未验证】** `camcmd recmode` / `playmode` 在 DC-S9 真机上的具体效果：不发 `recmode` 直接 `start-stream` 的返回码、退出时发与不发 `playmode` 对相册 `media/gallery/*` 与机身画面的影响。
+- **【未验证】** `LvPort` 对应的相机实际发包源端口是否与它一致；主路径 `start-stream`/`get-lvport` 顺序与请求体已由 10.2.2 静态确认。
+- **【未验证】** `liveviewsize`（低/标准/精细）对分辨率与带宽的影响。
+- **【未验证】** `Q0.rotate` 在 DC-S9 真机横/竖拍时下发的具体码值（静态映射已由 `Y0` 证实为 `3/6/8 → 180/90/270°`，见 10.6）。
+- **【未验证】** Wi-Fi 推流期间 BLE 快门控制（`SHUTTER_ACTION_COMMAND`）是否仍可用或与推流互斥（Lab 遥控拍摄页快门走 HTTPS `remote/camcmd` `"capture"` 等，未与 BLE 快门并发）。
+
+> 以上均为 LUMIX Lab 3.1.0 静态反编译结论，尚未在 DC-S9 真机上验证。

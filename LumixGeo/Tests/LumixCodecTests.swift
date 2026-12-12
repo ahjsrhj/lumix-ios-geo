@@ -1,6 +1,7 @@
 import CoreGraphics
 import ImageIO
 import XCTest
+@testable import LumixGeo
 
 final class LumixCodecTests: XCTestCase {
     func testPadProducesLengthPrefixedFFBlock() {
@@ -255,7 +256,8 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x01,
                 autoYieldEnabled: true,
                 syncEnabled: true,
-                isAlreadyYielding: false
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
             )
         )
         // App 内建链 / 已连接期间必须抑制 15 分钟自动让出。
@@ -265,7 +267,8 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x01,
                 autoYieldEnabled: true,
                 syncEnabled: true,
-                isAlreadyYielding: false
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
             )
         )
         XCTAssertFalse(
@@ -274,7 +277,8 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x01,
                 autoYieldEnabled: true,
                 syncEnabled: true,
-                isAlreadyYielding: false
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
             )
         )
         // 其他 AP_STATE / 关闭开关 / 已在让出中均不重复触发。
@@ -284,7 +288,8 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x05,
                 autoYieldEnabled: true,
                 syncEnabled: true,
-                isAlreadyYielding: false
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
             )
         )
         XCTAssertFalse(
@@ -293,7 +298,8 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x01,
                 autoYieldEnabled: false,
                 syncEnabled: true,
-                isAlreadyYielding: false
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
             )
         )
         XCTAssertFalse(
@@ -302,7 +308,8 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x01,
                 autoYieldEnabled: true,
                 syncEnabled: true,
-                isAlreadyYielding: true
+                isAlreadyYielding: true,
+                isInAppSessionAlive: false
             )
         )
     }
@@ -320,7 +327,8 @@ final class LumixCodecTests: XCTestCase {
                         apState: apState,
                         autoYieldEnabled: true,
                         syncEnabled: true,
-                        isAlreadyYielding: false
+                        isAlreadyYielding: false,
+                        isInAppSessionAlive: false
                     ),
                     "\(workflow) 下 AP_STATE=0x\(String(format: "%02X", apState)) 不应触发让出"
                 )
@@ -336,8 +344,36 @@ final class LumixCodecTests: XCTestCase {
                 apState: 0x01,
                 autoYieldEnabled: true,
                 syncEnabled: true,
-                isAlreadyYielding: false
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
             )
+        )
+    }
+
+    /// 回归防护：BLE 短暂抖动会把 `wifiWorkflow` 重置为 `.idle`，但 App 内 Wi-Fi 会话仍存活。
+    /// 此时收到 `AP_STATE=0x01` 不得触发 15 分钟自动让出；会话结束后仍按原策略让出。
+    func testAliveInAppSessionSuppressesAutoYieldAfterBLEJitter() {
+        XCTAssertFalse(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false,
+                isInAppSessionAlive: true
+            ),
+            "BLE 抖动导致 .idle 但 App 内 Wi-Fi 会话存活时不应触发自动让出"
+        )
+        XCTAssertTrue(
+            WiFiWorkflowState.shouldAutoYield(
+                wifiWorkflow: .idle,
+                apState: 0x01,
+                autoYieldEnabled: true,
+                syncEnabled: true,
+                isAlreadyYielding: false,
+                isInAppSessionAlive: false
+            ),
+            "App 内 Wi-Fi 会话已结束时应恢复原有自动让出策略"
         )
     }
 

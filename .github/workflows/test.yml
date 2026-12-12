@@ -1,0 +1,98 @@
+name: Unit Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: LumixGeoTests (iOS Simulator)
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Validate Xcode project
+        run: xcodebuild -list -project LumixGeo.xcodeproj
+
+      - name: Select iOS 26+ iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          SIMULATOR_ID="$(python3 - <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          devices_by_runtime = json.loads(
+              subprocess.check_output(
+                  ["xcrun", "simctl", "list", "-j", "devices", "available"],
+                  text=True,
+              )
+          )["devices"]
+
+          candidates = []
+          for runtime, devices in devices_by_runtime.items():
+              match = re.search(r"iOS-(\d+)(?:-(\d+))?", runtime)
+              if not match:
+                  continue
+              version = (int(match.group(1)), int(match.group(2) or 0))
+              if version < (26, 0):
+                  continue
+              for device in devices:
+                  if not device.get("isAvailable", True):
+                      continue
+                  if not device.get("name", "").startswith("iPhone"):
+                      continue
+                  candidates.append((version, device["name"], device["udid"]))
+
+          if not candidates:
+              print("未找到 runtime >= iOS 26.0 的可用 iPhone Simulator", file=sys.stderr)
+              sys.exit(1)
+
+          candidates.sort(reverse=True)
+          version, name, udid = candidates[0]
+          print(f"选择 {name} (iOS {version[0]}.{version[1]}, {udid})", file=sys.stderr)
+          print(udid)
+          PY
+          )"
+          echo "id=$SIMULATOR_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        id: test
+        env:
+          RESULT_BUNDLE_PATH: ${{ runner.temp }}/LumixGeoTests.xcresult
+        run: |
+          set -euo pipefail
+          rm -rf "$RESULT_BUNDLE_PATH"
+          xcodebuild test \
+            -project LumixGeo.xcodeproj \
+            -scheme LumixGeo \
+            -destination "platform=iOS Simulator,id=${{ steps.simulator.outputs.id }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            -resultBundlePath "$RESULT_BUNDLE_PATH"
+
+      - name: Upload xcresult on failure
+        if: failure() && steps.test.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: LumixGeoTests-xcresult-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/LumixGeoTests.xcresult
+          if-no-files-found: warn
+          retention-days: 14

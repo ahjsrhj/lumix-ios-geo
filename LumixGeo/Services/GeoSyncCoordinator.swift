@@ -47,6 +47,7 @@ final class GeoSyncCoordinator: ObservableObject {
     let wifiManager: CameraWiFiManager
     let albumService: CameraAlbumService
     let importedStore: ImportedAssetStore
+    let liveViewService: CameraLiveViewService
 
     @Published private(set) var pairedCamera: PairedCamera?
     @Published private(set) var syncEnabled: Bool
@@ -72,6 +73,8 @@ final class GeoSyncCoordinator: ObservableObject {
     @Published private(set) var discoveredCameras: [LumixDiscoveredCamera] = []
     @Published private(set) var lastError: String?
     @Published private(set) var yieldResumeDate: Date?
+    @Published private(set) var isLiveViewOwningSession = false
+    @Published private(set) var isDisconnectingCameraWiFi = false
 
     private var hasStarted = false
     private var pendingWriteTask: Task<Void, Never>?
@@ -92,6 +95,7 @@ final class GeoSyncCoordinator: ObservableObject {
     private var cameraRequestedGPSOff = false
     private var appInitiatedGPSStopDeadline: Date?
     private var isRemovingCamera = false
+    private var disconnectWiFiTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
     init() {
@@ -118,6 +122,12 @@ final class GeoSyncCoordinator: ObservableObject {
             httpClient: wifiManager.httpClient,
             wifiManager: wifiManager,
             importedStore: importedStore,
+            eventLog: eventLog
+        )
+        liveViewService = CameraLiveViewService(
+            wifiManager: wifiManager,
+            albumService: albumService,
+            controlService: controlService,
             eventLog: eventLog
         )
 
@@ -154,6 +164,16 @@ final class GeoSyncCoordinator: ObservableObject {
         locationService.isConnectionActive = { [weak self] in
             self?.bleManager.isConnected == true
         }
+        // 低频同步监看会话归属给相册页，避免把高频帧或监看状态塞进全局 objectWillChange。
+        liveViewService.onOwnershipChanged = { [weak self] owning in
+            self?.isLiveViewOwningSession = owning
+        }
+        // Wi-Fi 断链时同步通知监看立即关停 UDP，避免在已死链路上盲等 HTTP stop-stream。
+        wifiManager.onImmediateLinkDrop = { [weak self] in
+            self?.liveViewService.handleImmediateLinkDrop()
+        }
+        // 严禁把 liveViewService.objectWillChange 加入 forwardChanges：
+        // 监看状态由 LiveViewCard 局部观察，高频视频帧直写 CALayer，绝不触发全局重绘。
         forwardChanges(from: [
             sessionManager.objectWillChange,
             wifiManager.objectWillChange,
@@ -337,10 +357,18 @@ final class GeoSyncCoordinator: ObservableObject {
         bleManager.setYieldUntil(nil, reason: "让出时间结束或用户恢复")
     }
 
-    // MARK: - App 内相册 Wi-Fi 工作流
+    // MARK: - App 内相机 Wi-Fi 工作流
+
+    /// 连接相机 Wi-Fi（控制页实时监看与相册页共用同一建链流程）。
+    func connectCameraWiFi() {
+        connectCameraAlbum()
+    }
 
     /// 连接相机相册（BLE 触发相机 Wi-Fi -> 入网 -> HTTPS 鉴权）。
     func connectCameraAlbum() {
+        guard !isDisconnectingCameraWiFi else {
+            return
+        }
         guard pairedCamera != nil else {
             lastError = "尚未绑定相机。"
             return
@@ -352,13 +380,27 @@ final class GeoSyncCoordinator: ObservableObject {
         wifiManager.connect()
     }
 
-    /// 断开相册 Wi-Fi 并自动恢复 BLE 定位同步。
+    /// 断开相机 Wi-Fi 并自动恢复 BLE 定位同步（单飞异步收口：先停监看再拆 Wi-Fi）。
     func disconnectCameraAlbum() {
-        controlService.disarmIfNeeded()
-        wifiManager.disconnect()
-        albumService.resetSession()
-        if syncEnabled, bleManager.isReady {
-            startSyncing(reason: "相册 Wi-Fi 已断开，恢复定位同步")
+        guard !isDisconnectingCameraWiFi, disconnectWiFiTask == nil else {
+            return
+        }
+        isDisconnectingCameraWiFi = true
+        disconnectWiFiTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                self.isDisconnectingCameraWiFi = false
+                self.disconnectWiFiTask = nil
+            }
+            await self.liveViewService.stopForUserDisconnect()
+            self.controlService.disarmIfNeeded()
+            await self.wifiManager.disconnectAndWait()
+            self.albumService.resetSession()
+            if self.syncEnabled, self.bleManager.isReady {
+                self.startSyncing(reason: "相册 Wi-Fi 已断开，恢复定位同步")
+            }
         }
     }
 
@@ -1181,7 +1223,11 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
 
         switch state {
         case .ready:
-            break
+            // BLE 短暂抖动时 CameraSessionManager 会清空 wifiWorkflowState；
+            // 若 App 内相机 Wi-Fi 仍存活，蓝牙恢复后必须重新上锁，防止后续 AP_STATE=0x01 误触发自动让出。
+            if wifiManager.isReady {
+                sessionManager.markInAppWiFiConnected(reason: "蓝牙重连恢复，续锁已就绪的相机 Wi-Fi")
+            }
 
         case .discoveringServices, .discoveringCharacteristics, .handshaking:
             cancelFallbackStart()
@@ -1291,11 +1337,13 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
             apState: state,
             autoYieldEnabled: autoYieldOnWiFiEnabled,
             syncEnabled: syncEnabled,
-            isAlreadyYielding: isYieldingConnection
+            isAlreadyYielding: isYieldingConnection,
+            isInAppSessionAlive: wifiManager.isReady
         ) else {
-            if sessionManager.wifiWorkflowState.suppressesAutoYield {
+            if sessionManager.wifiWorkflowState.suppressesAutoYield || wifiManager.isReady {
                 eventLog.log(
-                    "App 内 Wi-Fi 工作流进行中（\(sessionManager.wifiWorkflowState.displayName)），"
+                    "App 内 Wi-Fi 会话进行中（工作流：\(sessionManager.wifiWorkflowState.displayName)，"
+                        + "Wi-Fi：\(wifiManager.state.displayName)），"
                         + "保持蓝牙连接，忽略 AP_STATE=\(String(format: "0x%02X", state)) 自动让出。",
                     category: "BLE"
                 )
