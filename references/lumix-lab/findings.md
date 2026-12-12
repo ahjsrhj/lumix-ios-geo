@@ -567,7 +567,10 @@ filter 三张 map。
   - **推翻上一版「单拍不发 `capture_cancel`」的误判（【实测】DC-S9 `1.0.0-beta.23` + 【静态】`RunnableC2083w2.java:120-124`）**：`H0.f7890T` 实为 `selftimer`（`"0x0000"` = 自拍定时关闭），而非单拍/连拍标记；常规拍摄时 Lab 在 `ACTION_DOWN` 发 `"capture"` 后，会在 `ACTION_UP` 紧跟发 `"capture_cancel"` 释放虚拟快门。DC-S9 `1.0.0-beta.23` 真机实测只发 `"capture"` 不发 `"capture_cancel"` 时，相机会视为快门持续按下并连续拍出多张照片；因此单拍必须串行发 `"capture"` → `"capture_cancel"`。
 - **对焦与半按快门能力核查（【静态】）**：
   - LUMIX Lab 3.1.0 在 BLE（`0x01`..`0x07`）与 Wi-Fi `remote/camcmd`（`util/L.java` 全表）中**均无独立半按快门（`half_shutter` / `oneshot_af`）命令**；
-  - 仅对焦不拍照的官方通道是 **`POST remote/camctrl` 触摸对焦**（`RemoteShootingActivity.java:427-430`、`f5/Y2.java:38-45`、`f5/Z2.java:73,87`、`e6/C1888c.java:481-490`）：归一化坐标 `0...1000`（`int(x/width*1000)/int(y/height*1000)`），先发 `{"Type":"touch","Value":"<x>/<y>","Value2":"on"}`，约 50ms 后发 `{"Type":"touch","Value":"<x>/<y>","Value2":"off"}`；取消触摸对焦框走 `POST remote/camcmd {"Command":"touchafrelease"}`（`f5/X2.java:146`）。
+  - 仅对焦不拍照的官方通道是 **`POST remote/camctrl` 触摸对焦**（`RemoteShootingActivity.java:427-430`、`f5/Y2.java:38-45`、`f5/Z2.java:73,87`、`e6/C1888c.java:481-490`）：归一化坐标 `0...1000`（`int(x/width*1000)/int(y/height*1000)`），先发 `{"Type":"touch","Value":"<x>/<y>","Value2":"on"}`，约 50ms 后发 `{"Type":"touch","Value":"<x>/<y>","Value2":"off"}`；取消触摸对焦框走 `POST remote/camcmd {"Command":"touchafrelease"}`（`f5/X2.java:146`）。DC-S9 `1.0.0-beta.24` 真机实测点击画面触摸对焦、`touchafrelease` 复位与 `capture → capture_cancel` 单拍全部正常。
+- **主动断开 Wi-Fi 后的 `AP_STATE=0x01` 尾包与 BLE 随机地址轮换（【实测】DC-S9 FW 2.01 `1.0.0-beta.24`）**：
+  - 主动发 `wifioff` 后约 330 ms，相机在关闭热点过程中（`AP_STATE 03 → 01 → 00`）仍会通过 BLE 推送一条 `AP_STATE=0x01`；若断开时立刻恢复自动让出，会把该尾包误判为“相机主动开启 Wi-Fi”，触发 15 分钟自动让出并断开蓝牙；需在 `endInAppWiFiWorkflow` 后保留 10 秒关闭宽限期（收到 `AP_STATE=0x00` 可提前结束）。
+  - 蓝牙断开进入让出后，DC-S9 会在 ~200 ms 内轮换新的 BLE 随机地址并广播；让出期间被动扫描发现匹配设备时须更新 `targetPeripheralID`，并在结束让出时先停再启被动扫描以清空 CoreBluetooth 去重缓存，否则手动恢复连接会卡在旧地址直到相机休眠唤醒再次换址。
 - **仍待真机观察项**：
   - 退出时发与不发 `camcmd playmode` 对相册 `media/gallery/*` 的实测差异；
   - `liveviewsize`（低/标准/精细）对分辨率与带宽的影响；

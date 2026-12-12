@@ -1346,19 +1346,25 @@ extension GeoSyncCoordinator: LumixBLEManagerDelegate {
         //
         // 但 LUMIX Lab 使用 App 内部 Wi-Fi 连接相机时 BLE 保持连接不主动断开，
         // 因此 App 内相册工作流期间必须抑制自动让出，避免「自己建链」与「自动让出」自相残杀。
+        let inAppSessionOrGrace = wifiManager.isReady || sessionManager.isWithinPostWiFiTeardownGrace
         guard WiFiWorkflowState.shouldAutoYield(
             wifiWorkflow: sessionManager.wifiWorkflowState,
             apState: state,
             autoYieldEnabled: autoYieldOnWiFiEnabled,
             syncEnabled: syncEnabled,
             isAlreadyYielding: isYieldingConnection,
-            isInAppSessionAlive: wifiManager.isReady
+            isInAppSessionAlive: inAppSessionOrGrace
         ) else {
             if sessionManager.wifiWorkflowState.suppressesAutoYield || wifiManager.isReady {
                 eventLog.log(
                     "App 内 Wi-Fi 会话进行中（工作流：\(sessionManager.wifiWorkflowState.displayName)，"
                         + "Wi-Fi：\(wifiManager.state.displayName)），"
                         + "保持蓝牙连接，忽略 AP_STATE=\(String(format: "0x%02X", state)) 自动让出。",
+                    category: "BLE"
+                )
+            } else if sessionManager.isWithinPostWiFiTeardownGrace {
+                eventLog.log(
+                    "相机 Wi-Fi 刚断开处于 AP 关闭过渡宽限期，保持蓝牙连接，忽略尾包 AP_STATE=\(String(format: "0x%02X", state))。",
                     category: "BLE"
                 )
             } else {

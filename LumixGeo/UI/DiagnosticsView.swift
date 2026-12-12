@@ -14,11 +14,10 @@ struct DiagnosticsView: View {
     @State private var showingClearCacheConfirmation = false
     @State private var thumbnailCacheBytes: UInt64 = 0
     @State private var isClearingCache = false
-    @State private var liveViewFeatureEnabled = LiveViewFeature.isEnabled
     #if DEBUG || LIVEVIEW_PROBE
     @State private var showingLiveViewProbe = false
-    #endif
     @State private var showingLiveViewWiFiWarning = false
+    #endif
     /// 缓存筛选结果：避免 header / isEmpty / ForEach 各求值一次造成重复过滤。
     @State private var visibleEntries: [EventLogEntry] = []
 
@@ -33,7 +32,9 @@ struct DiagnosticsView: View {
                         sessionCard
                         packetCard
                         actionCard
-                        liveViewDebugCard
+                        #if DEBUG || LIVEVIEW_PROBE
+                        liveViewProbeCard
+                        #endif
                         filterCard
                         logCard
                     }
@@ -85,11 +86,7 @@ struct DiagnosticsView: View {
             .animation(.snappy, value: selectedCategory)
             .animation(.snappy, value: minimumLevel)
             .onAppear {
-                liveViewFeatureEnabled = LiveViewFeature.isEnabled
                 refreshEntries()
-            }
-            .onChange(of: liveViewFeatureEnabled) { _, newValue in
-                LiveViewFeature.isEnabled = newValue
             }
             .task {
                 await refreshThumbnailCacheSize()
@@ -114,12 +111,12 @@ struct DiagnosticsView: View {
                 LiveViewProbeView()
                     .environmentObject(coordinator)
             }
-            #endif
             .alert("相机 Wi-Fi 未就绪", isPresented: $showingLiveViewWiFiWarning) {
                 Button("好", role: .cancel) {}
             } message: {
                 Text("请先回到控制页连接相机热点并完成鉴权，再运行 Live View 协议探针。")
             }
+            #endif
         }
     }
 
@@ -395,23 +392,12 @@ struct DiagnosticsView: View {
         .disabled(coordinator.connectionState != .ready)
     }
 
-    // MARK: - 实时监看实验开关 / 协议探针
+    #if DEBUG || LIVEVIEW_PROBE
+    // MARK: - 实时监看协议探针（仅 DEBUG / LIVEVIEW_PROBE 构建可见）
 
-    private var liveViewDebugCard: some View {
+    private var liveViewProbeCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            GlassCardHeader("实时监看实验", systemImage: "video.badge.waveform")
-
-            Toggle(isOn: $liveViewFeatureEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("启用实验性实时监看")
-                    Text("Release 默认关闭；Phase 0/5 DC-S9 真机验收通过后再切换默认值。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            #if DEBUG || LIVEVIEW_PROBE
-            Divider()
+            GlassCardHeader("实时监看协议探针", systemImage: "video.badge.waveform")
 
             Button {
                 if coordinator.wifiManager.state == .ready {
@@ -435,11 +421,11 @@ struct DiagnosticsView: View {
                 .foregroundStyle(.orange)
                 .fixedSize(horizontal: false, vertical: true)
             }
-            #endif
         }
         .padding()
         .liquidGlassCard()
     }
+    #endif
 
     // MARK: - 玻璃胶囊日志筛选
 

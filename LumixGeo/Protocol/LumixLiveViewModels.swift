@@ -1,15 +1,15 @@
 import Foundation
 
-/// 控制页实时监看（Live View）灰度开关。
-///
-/// Release 默认关闭（`false`），待 DC-S9 真机完成 DTLS 1.2 / 证书指纹 / 模式切换验收后再切为开启；
-/// 诊断页可通过 `UserDefaults` 切换开关进行真机验证。
+/// 控制页实时监看（Live View）特性开关（已完成 DC-S9 真机验收，默认开启）。
 enum LiveViewFeature {
     static let defaultsKey = "lumix.liveView.enabled"
 
     static var isEnabled: Bool {
         get {
-            UserDefaults.standard.bool(forKey: defaultsKey)
+            guard UserDefaults.standard.object(forKey: defaultsKey) != nil else {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: defaultsKey)
         }
         set {
             UserDefaults.standard.set(newValue, forKey: defaultsKey)

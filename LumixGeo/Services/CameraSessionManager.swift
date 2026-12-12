@@ -15,6 +15,21 @@ final class CameraSessionManager: ObservableObject {
     @Published private(set) var wifiCredentials: LumixWiFiCredentials?
     @Published private(set) var lastCameraOperateNotification: Data?
 
+    /// 主动断开相机 Wi-Fi（`wifioff`）后的 AP 关机过渡宽限截止时间。
+    ///
+    /// DC-S9 真机实测：发完 `wifioff` 后约 330ms，相机关热点过程会依次推送 `AP_STATE 03 → 01 → 00`；
+    /// 若 `endInAppWiFiWorkflow` 立刻恢复自动让出，会把关机尾包 `AP_STATE=0x01` 误判为“相机主动开热点”，
+    /// 导致刚断开 Wi-Fi 就把蓝牙踢进 15 分钟自动让出。
+    private var postWiFiTeardownGraceUntil: Date?
+    private let postWiFiTeardownGraceInterval: TimeInterval = 10
+
+    var isWithinPostWiFiTeardownGrace: Bool {
+        guard let until = postWiFiTeardownGraceUntil else {
+            return false
+        }
+        return Date() < until
+    }
+
     var isReady: Bool { bleManager.isReady }
     var isConnected: Bool { bleManager.isConnected }
     var connectionState: LumixBLEConnectionState { bleManager.connectionState }
@@ -45,6 +60,7 @@ final class CameraSessionManager: ObservableObject {
     // MARK: - Wi-Fi 工作流锁
 
     func beginInAppWiFiWorkflow(reason: String) {
+        postWiFiTeardownGraceUntil = nil
         guard wifiWorkflowState != .connectingInApp else {
             return
         }
@@ -56,6 +72,7 @@ final class CameraSessionManager: ObservableObject {
     }
 
     func markInAppWiFiConnected(reason: String) {
+        postWiFiTeardownGraceUntil = nil
         guard wifiWorkflowState != .connectedInApp else {
             return
         }
@@ -63,13 +80,18 @@ final class CameraSessionManager: ObservableObject {
         eventLog.log("相机 Wi-Fi 已就绪（\(reason)）。", category: "会话")
     }
 
-    func endInAppWiFiWorkflow(reason: String) {
+    func endInAppWiFiWorkflow(reason: String, startGraceWindow: Bool = true) {
         guard wifiWorkflowState != .idle else {
             return
         }
         wifiWorkflowState = .idle
+        if startGraceWindow {
+            postWiFiTeardownGraceUntil = Date().addingTimeInterval(postWiFiTeardownGraceInterval)
+        } else {
+            postWiFiTeardownGraceUntil = nil
+        }
         eventLog.log(
-            "已结束 App 内 Wi-Fi 工作流（\(reason)），恢复相机 Wi-Fi 自动让出策略。",
+            "已结束 App 内 Wi-Fi 工作流（\(reason)），\(startGraceWindow ? "10 秒 AP 关闭宽限后" : "")恢复相机 Wi-Fi 自动让出策略。",
             category: "会话"
         )
     }
@@ -132,7 +154,7 @@ extension CameraSessionManager: LumixBLEEventObserver {
             apState = nil
             wifiCredentials = nil
             if wifiWorkflowState != .idle {
-                endInAppWiFiWorkflow(reason: "蓝牙连接已中断")
+                endInAppWiFiWorkflow(reason: "蓝牙连接已中断", startGraceWindow: false)
             }
         default:
             break
@@ -141,6 +163,10 @@ extension CameraSessionManager: LumixBLEEventObserver {
 
     func bleManager(_ manager: LumixBLEManager, didReceiveAPState state: UInt8) {
         apState = state
+        if state == 0x00 {
+            // 相机确认 Wi-Fi AP 已完全关闭，可提前结束关机过渡宽限期。
+            postWiFiTeardownGraceUntil = nil
+        }
     }
 
     func bleManager(

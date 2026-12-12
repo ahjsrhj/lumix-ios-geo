@@ -438,6 +438,9 @@ final class LumixBLEManager: NSObject, ObservableObject {
                 return
             }
             if hadYield {
+                // 让出期间被动扫描已收到过相机的新随机地址，CoreBluetooth 默认去重不会重复回调；
+                // 恢复连接前主动停掉旧扫描，确保 `refreshConnection()` 重启扫描以清空去重缓存。
+                stopStandbyScan()
                 if let reason, !reason.isEmpty {
                     log("已结束让出并恢复蓝牙自动连接（\(reason)）。")
                 } else {
@@ -1736,8 +1739,25 @@ final class LumixBLEManager: NSObject, ObservableObject {
             return
         }
 
+        let discoveredToken = panasonicInfo.addressToken
         if let until = yieldUntil {
             if Date() < until {
+                // 让出期间不发起连接，但仍同步更新相机轮换后的最新随机地址，
+                // 避免用户手动恢复连接或让出到期时对着旧地址空等。
+                if let discoveredToken, targetAddressToken != discoveredToken {
+                    targetAddressToken = discoveredToken
+                }
+                if !matchedByID || discoveredToken != nil {
+                    targetPeripheralID = peripheral.identifier
+                    delegate?.bleManager(
+                        self,
+                        didResolvePeripheralID: peripheral.identifier,
+                        addressToken: discoveredToken
+                    )
+                    if !matchedByID {
+                        log("让出期间已记录相机新随机地址，恢复连接时将直接重连。")
+                    }
+                }
                 return
             }
             yieldUntil = nil
@@ -1749,7 +1769,6 @@ final class LumixBLEManager: NSObject, ObservableObject {
         if let previous = self.peripheral, previous.identifier != peripheral.identifier {
             central.cancelPeripheralConnection(previous)
         }
-        let discoveredToken = panasonicInfo.addressToken
         if let discoveredToken, targetAddressToken != discoveredToken {
             targetAddressToken = discoveredToken
         }

@@ -776,13 +776,13 @@ final class LumixLiveViewTests: XCTestCase {
         }
 
         defaults.removeObject(forKey: LiveViewFeature.defaultsKey)
-        XCTAssertFalse(LiveViewFeature.isEnabled)
-
-        LiveViewFeature.isEnabled = true
         XCTAssertTrue(LiveViewFeature.isEnabled)
 
         LiveViewFeature.isEnabled = false
         XCTAssertFalse(LiveViewFeature.isEnabled)
+
+        LiveViewFeature.isEnabled = true
+        XCTAssertTrue(LiveViewFeature.isEnabled)
     }
 
     // MARK: - 测试构造辅助

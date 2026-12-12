@@ -5,7 +5,6 @@ import UIKit
 struct CameraControlView: View {
     @EnvironmentObject private var coordinator: GeoSyncCoordinator
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(LiveViewFeature.defaultsKey) private var isLiveViewFeatureEnabled = false
 
     @Binding var showingPairing: Bool
     @Binding var showingDiagnostics: Bool
@@ -34,7 +33,7 @@ struct CameraControlView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         // 方案 A：独立挂载在顶层 VStack，保证 BLE 短暂抖动切到 waitingCard 时不销毁 LiveViewCard 与画布。
-                        if coordinator.isPaired && isLiveViewFeatureEnabled {
+                        if coordinator.isPaired {
                             LiveViewCard(service: coordinator.liveViewService)
                         }
 
