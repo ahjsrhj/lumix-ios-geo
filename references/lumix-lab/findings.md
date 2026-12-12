@@ -553,15 +553,19 @@ filter 三张 map。
   `K5/C0644o0.java:8` 实例化的是 `K5/C0638l0.java:6-36`，**完整 `0..28` 错误码表已静态明确**（见第 2.5 节，如 `3=err_busy`、`4=err_retry`、`10=err_already_connected`、`12=err_reject`）；真机仅需观察推流失败时实际落到哪些码值子集。
 - `remote/get-lvport` 与 `remote/stop-stream` 在 `h6/InterfaceC2329a.java:77-78, 149-150` 中均为**无 `@Body` 的 `@POST`**（0 字节 body），不同于带 JSON 请求体的端点。
 
-### 10.9 实现判断与未验证项
+### 10.9 DC-S9 真机实测结论与剩余未验证项
 
-- **【推断】** 重组后的帧交给 `BitmapFactory.decodeByteArray`，表现上接近 JPEG/MJPEG 单帧；具体编码、`dataflag` 其余位含义与扩展头实际载荷需抓包确认。
-- **【推断】** Lab 已静态证实使用 DTLS 1.0/1.2 + 15 个标准证书套件（无 PSK）且跳过服务端证书校验；iOS 侧优先验证 `Network.framework` DTLS 1.2 握手与自签证书 Pinning 兼容性。
-- **【推断】** 监看会与相册下载/缩略图预取/控制命令争抢相机嵌入式服务的带宽；实现时应串行化高优先级命令、暂停相册后台缩略图预取，并给 UDP 接收单独队列。
-- **【未验证】** `camcmd recmode` / `playmode` 在 DC-S9 真机上的具体效果：不发 `recmode` 直接 `start-stream` 的返回码、退出时发与不发 `playmode` 对相册 `media/gallery/*` 与机身画面的影响。
-- **【未验证】** `LvPort` 对应的相机实际发包源端口是否与它一致；主路径 `start-stream`/`get-lvport` 顺序与请求体已由 10.2.2 静态确认。
-- **【未验证】** `liveviewsize`（低/标准/精细）对分辨率与带宽的影响。
-- **【未验证】** `Q0.rotate` 在 DC-S9 真机横/竖拍时下发的具体码值（静态映射已由 `Y0` 证实为 `3/6/8 → 180/90/270°`，见 10.6）。
-- **【未验证】** Wi-Fi 推流期间 BLE 快门控制（`SHUTTER_ACTION_COMMAND`）是否仍可用或与推流互斥（Lab 遥控拍摄页快门走 HTTPS `remote/camcmd` `"capture"` 等，未与 BLE 快门并发）。
+**【实测】DC-S9（2026-12-12，LumixGeo `1.0.0-beta.22`）**：
 
-> 以上均为 LUMIX Lab 3.1.0 静态反编译结论，尚未在 DC-S9 真机上验证。
+- **Wi-Fi + DTLS 1.2 原生 `Network.framework` 直接跑通**：
+  - 建链后控制握手 `stop-stream`（无流时返回 `ResponseCode=403 / err_critical`，忽略并继续）→ `camcmd recmode` → `start-stream`（本地端口 `1235`）→ `get-lvport`（相机返回高位动态端口，如 `49754`）约 1.26 秒完成；
+  - `NWConnection` 客户端 DTLS 1.2 握手仅耗时 **55 ms** 直接成功，**且 DTLS 服务端叶证书 SHA-256 指纹与 BLE 下发的 HTTPS `pinnedFingerprint` 完全一致**，同时直接证实相机发包源端口等于 `LvPort`；
+  - DTLS 就绪后 **21 ms** 收到首帧并正常渲染画面，`Authorization` 头格式为 `'Bearer <token>'`（带单引号）。
+- **Wi-Fi 监看与 BLE 快门互斥（实测证实 + 静态闭环）**：
+  - 监看推流期间（相机处于 Wi-Fi `recmode`），BLE 写入 `SHUTTER_ACTION_COMMAND` `0x04`（按下）/ `0x05`（松开）虽然 GATT 层全部返回确认，但**DC-S9 机身完全忽略 BLE 快门**；
+  - 静态反编译 `Lf5/G2;->onTouch`（`baksmali` 复核）、`f5/ViewOnClickListenerC2093y2.java:86-98`、`f5/X2.java:33825-33877` 与 `e6/C1888c.java:464-478` 证实：LUMIX Lab 遥控拍摄页的快门/连拍/Bulb/录像全部走 **HTTPS `POST remote/camcmd`**，命令值为 `"capture"`（单拍 / 开始连拍或 Bulb）、`"capture_cancel"`（停止连拍或 Bulb）、`"video_recstart"`（开始录像）、`"video_recstop"`（停止录像）；且单拍只发 `"capture"`、不跟 `"capture_cancel"`。
+- **仍待真机观察项**：
+  - 退出时发与不发 `camcmd playmode` 对相册 `media/gallery/*` 的实测差异；
+  - `liveviewsize`（低/标准/精细）对分辨率与带宽的影响；
+  - 横/竖拍 `Q0.rotate` 实际码值与画面朝向一致性；
+  - Wi-Fi 监看期间 HTTPS `"capture"` / `"capture_cancel"` / `"video_recstart"` / `"video_recstop"` 实机验证。

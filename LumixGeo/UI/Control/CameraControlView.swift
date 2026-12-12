@@ -99,10 +99,22 @@ struct CameraControlView: View {
 
     // MARK: - 快门主控区
 
+    private var canOperateShutter: Bool {
+        coordinator.controlService.state.isArmed || coordinator.isWiFiRemoteControlReady
+    }
+
+    private var shutterStatusTitle: String {
+        let service = coordinator.controlService
+        if coordinator.isWiFiRemoteControlReady && !service.isBulbLocked && !service.isShutterHeld {
+            return "Wi-Fi 遥控就绪"
+        }
+        return service.state.displayName
+    }
+
     private var shutterCard: some View {
         VStack(alignment: .leading, spacing: 18) {
             GlassCardHeader("遥控快门", systemImage: "camera.shutter.button") {
-                Text(coordinator.controlService.state.displayName)
+                Text(shutterStatusTitle)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(shutterStateTint)
                     .lineLimit(1)
@@ -110,7 +122,7 @@ struct CameraControlView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(shutterStateTint.opacity(0.18), in: .capsule)
-                    .accessibilityLabel("遥控状态：\(coordinator.controlService.state.displayName)")
+                    .accessibilityLabel("遥控状态：\(shutterStatusTitle)")
             }
 
             // 保持录像 - 快门 - 锁槽水平排列，确保向右拖入锁槽方向始终与布局一致。
@@ -190,11 +202,11 @@ struct CameraControlView: View {
         .liquidGlassCircle(
             tint: service.isBulbLocked ? .orange : nil,
             clear: true,
-            interactive: service.state.isArmed
+            interactive: canOperateShutter
         )
         .glassEffectID("shutter", in: shutterNamespace)
         .offset(x: shutterDragOffset)
-        .opacity(service.state.isArmed ? 1 : 0.52)
+        .opacity(canOperateShutter ? 1 : 0.52)
         .contentShape(Circle())
         .onTapGesture {
             triggerSingleShot()
@@ -202,7 +214,7 @@ struct CameraControlView: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: dragEngageThreshold)
                 .onChanged { value in
-                    guard service.state.isArmed else {
+                    guard canOperateShutter else {
                         shutterGestureYielded = true
                         return
                     }
@@ -288,13 +300,13 @@ struct CameraControlView: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!service.state.isArmed)
+        .disabled(!canOperateShutter)
         .liquidGlassCircle(
             tint: service.isBulbLocked ? .orange : nil,
-            interactive: service.state.isArmed
+            interactive: canOperateShutter
         )
         .glassEffectID("bulbLock", in: shutterNamespace)
-        .opacity(service.state.isArmed ? 1 : 0.5)
+        .opacity(canOperateShutter ? 1 : 0.5)
         .accessibilityLabel("Bulb 锁定槽")
         .accessibilityValue(service.isBulbLocked ? "已锁定" : "未锁定")
         .accessibilityHint(service.isBulbLocked ? "点此解除长曝光" : "点此锁定 Bulb 长曝光")
@@ -320,13 +332,13 @@ struct CameraControlView: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!service.state.isArmed)
+        .disabled(!canOperateShutter)
         .liquidGlassCircle(
             tint: service.isRecording ? .red : nil,
-            interactive: service.state.isArmed
+            interactive: canOperateShutter
         )
         .glassEffectID("video", in: shutterNamespace)
-        .opacity(service.state.isArmed ? 1 : 0.5)
+        .opacity(canOperateShutter ? 1 : 0.5)
         .accessibilityLabel(service.isRecording ? "停止录像" : "开始录像")
         .accessibilityValue(service.isRecording ? "录制中" : "未录制")
     }
@@ -554,25 +566,13 @@ struct CameraControlView: View {
     // MARK: - 辅助
 
     private func triggerSingleShot() {
-        let service = coordinator.controlService
-        guard service.state.isArmed else {
-            service.arm()
-            return
-        }
-        if service.isBulbLocked {
-            service.unlockBulb()
-            return
-        }
-        service.pressShutter()
-        if service.isShutterHeld {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(60))
-                service.releaseShutter()
-            }
-        }
+        coordinator.controlService.triggerSingleShot()
     }
 
     private var shutterStateTint: Color {
+        if coordinator.isWiFiRemoteControlReady && !coordinator.controlService.isBulbLocked {
+            return .green
+        }
         switch coordinator.controlService.state {
         case .armed, .pressingShutter:
             return .green

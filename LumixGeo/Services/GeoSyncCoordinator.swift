@@ -74,6 +74,7 @@ final class GeoSyncCoordinator: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var yieldResumeDate: Date?
     @Published private(set) var isLiveViewOwningSession = false
+    @Published private(set) var isWiFiRemoteControlReady = false
     @Published private(set) var isDisconnectingCameraWiFi = false
 
     private var hasStarted = false
@@ -167,6 +168,19 @@ final class GeoSyncCoordinator: ObservableObject {
         // 低频同步监看会话归属给相册页，避免把高频帧或监看状态塞进全局 objectWillChange。
         liveViewService.onOwnershipChanged = { [weak self] owning in
             self?.isLiveViewOwningSession = owning
+        }
+        liveViewService.onRemoteControlAvailabilityChanged = { [weak self] ready in
+            self?.isWiFiRemoteControlReady = ready
+        }
+        // Wi-Fi 监看活跃期间，DC-S9 忽略 BLE 快门指令；将遥控快门/Bulb/录像自动切到 HTTPS remote/camcmd。
+        controlService.isWiFiRemoteControlActive = { [weak self] in
+            self?.liveViewService.isActiveForRemoteCommands == true
+        }
+        controlService.wiFiRemoteCommandHandler = { [weak self] command in
+            guard let self else {
+                return false
+            }
+            return await self.liveViewService.sendRemoteCommand(command)
         }
         // Wi-Fi 断链时同步通知监看立即关停 UDP，避免在已死链路上盲等 HTTP stop-stream。
         wifiManager.onImmediateLinkDrop = { [weak self] in

@@ -49,8 +49,26 @@ final class CameraLiveViewService: ObservableObject {
         state.ownsCameraSession
     }
 
+    /// 当前实时监看是否处于可走 HTTPS `remote/camcmd` 遥控拍摄的活跃态。
+    ///
+    /// DC-S9 真机实测在 Wi-Fi `recmode` 推流期间会忽略 BLE 快门，此时快门/录像必须切到 HTTPS 通道。
+    var isActiveForRemoteCommands: Bool {
+        guard activeSnapshot != nil else {
+            return false
+        }
+        switch state {
+        case .receiving, .stalled:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// 当 `ownsCameraSession` 发生翻转时同步回调，供协调器与相册页低频同步。
     var onOwnershipChanged: ((Bool) -> Void)?
+    /// 当 Wi-Fi HTTPS 遥控快门可用态（`.receiving` / `.stalled` 且持快照）发生翻转时低频回调。
+    var onRemoteControlAvailabilityChanged: ((Bool) -> Void)?
+    private var lastReportedRemoteControlReady = false
 
     private var desiredRunning = false
     /// 用户主动断开 Wi-Fi 时抑制同一轮 Wi-Fi 会话内自动重启，待 Wi-Fi 离开 `.ready` 后自动解除。
@@ -275,6 +293,58 @@ final class CameraLiveViewService: ObservableObject {
     func waitUntilStoppedIfNeeded() async {
         while let task = currentStopWaitTask() {
             await task.value
+        }
+    }
+
+    /// 监看活跃期间通过当前鉴权快照发送 HTTPS `POST remote/camcmd`（拍照、停止连拍/Bulb、录像启停）。
+    ///
+    /// 该路径不进入启停串行队列，保证快门响应及时；失败仅记诊断日志，绝不误判为整条 Wi-Fi 断链。
+    func sendRemoteCommand(_ command: LiveViewCameraCommand) async -> Bool {
+        guard isActiveForRemoteCommands, let snapshot = activeSnapshot else {
+            eventLog.log(
+                "Wi-Fi 遥控指令 \(command.rawValue) 未发送：当前监看未处于活跃态。",
+                level: .warning,
+                category: "控制"
+            )
+            return false
+        }
+
+        eventLog.log(
+            "通过 Wi-Fi 发送遥控指令 remote/camcmd：\(command.rawValue)。",
+            level: .debug,
+            category: "控制"
+        )
+
+        do {
+            let response = try await wifiManager.httpClient.sendLiveViewCommand(
+                command,
+                snapshot: snapshot,
+                timeout: 5,
+                mutatesLiveAuthState: true
+            )
+            guard response.isSuccess else {
+                eventLog.log(
+                    "Wi-Fi 遥控指令 \(command.rawValue) 被相机拒绝（Result=\(response.data?.result ?? -1)）。",
+                    level: .warning,
+                    category: "控制"
+                )
+                return false
+            }
+            eventLog.log(
+                "Wi-Fi 遥控指令 \(command.rawValue) 已确认。",
+                level: .debug,
+                category: "控制"
+            )
+            return true
+        } catch {
+            if !CameraHTTPSClient.isCancellation(error) {
+                eventLog.log(
+                    "Wi-Fi 遥控指令 \(command.rawValue) 失败：\(error.localizedDescription)",
+                    level: .warning,
+                    category: "控制"
+                )
+            }
+            return false
         }
     }
 
@@ -1164,6 +1234,11 @@ final class CameraLiveViewService: ObservableObject {
         let newOwns = newState.ownsCameraSession
         if previousOwns != newOwns {
             onOwnershipChanged?(newOwns)
+        }
+        let remoteReady = isActiveForRemoteCommands
+        if lastReportedRemoteControlReady != remoteReady {
+            lastReportedRemoteControlReady = remoteReady
+            onRemoteControlAvailabilityChanged?(remoteReady)
         }
     }
 

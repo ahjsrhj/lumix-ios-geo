@@ -10,6 +10,11 @@ final class CameraControlService: ObservableObject {
     /// 指令传输层（生产环境为 `LumixBLEManager`，测试可注入 Mock）。
     private let transport: ShutterCommandTransport
 
+    /// 当相机处于 Wi-Fi 实时监看（`recmode`）态时，DC-S9 固件会忽略 BLE `SHUTTER_ACTION_COMMAND`；
+    /// 此时由协调器注入 Wi-Fi 通道，将快门/Bulb/录像路由至 HTTPS `POST remote/camcmd`。
+    var isWiFiRemoteControlActive: (() -> Bool)?
+    var wiFiRemoteCommandHandler: ((LiveViewCameraCommand) async -> Bool)?
+
     @Published private(set) var state: ShutterRemoteState = .idle
     @Published private(set) var lastError: String?
     @Published private(set) var isShutterHeld = false
@@ -20,6 +25,17 @@ final class CameraControlService: ObservableObject {
     @Published private(set) var isVideoHeld = false
     /// 录像按键点击后的录制状态估算（每次完整按下+松开切换一次）。
     @Published private(set) var isRecording = false
+
+    /// 本次快门按住/Bulb 是否通过 Wi-Fi HTTPS `capture` 发起（释放时需发 `capture_cancel`）。
+    private var isWiFiShutterHeld = false
+    /// Wi-Fi 快门临时进入 `.pressingShutter`/`.bulbLocked` 前的 BLE 武装状态，便于释放后无损还原。
+    private var stateBeforeWiFiShutter: ShutterRemoteState = .idle
+    private var wiFiVideoCommandInFlight = false
+
+    /// 当前是否可通过 Wi-Fi 实时监看通道发送快门/录像指令。
+    var isWiFiRemoteReady: Bool {
+        isWiFiRemoteControlActive?() == true && wiFiRemoteCommandHandler != nil
+    }
 
     /// 触控高频节流：同一指令最小发送间隔。
     private let minimumCommandInterval: TimeInterval = 0.08
@@ -97,6 +113,18 @@ final class CameraControlService: ObservableObject {
         // 遥控被解除时录像状态一并复位，避免回到页面后按钮与真实状态脱节。
         isRecording = false
 
+        if isWiFiShutterHeld || (isBulbLocked && isWiFiRemoteReady) {
+            isWiFiShutterHeld = false
+            isShutterHeld = false
+            isBulbLocked = false
+            bulbLockedSince = nil
+            if let handler = wiFiRemoteCommandHandler {
+                Task { @MainActor in
+                    _ = await handler(.captureCancel)
+                }
+            }
+        }
+
         guard state.isArmed || state == .armingStep1 || state == .armingStep2 else {
             if state != .idle {
                 eventLog.log(
@@ -145,7 +173,83 @@ final class CameraControlService: ObservableObject {
 
     // MARK: - 快门 / Bulb / 录像
 
+    /// 单点快门拍照：
+    /// - Wi-Fi 实时监看活跃时直接发 HTTPS `POST remote/camcmd {"Command":"capture"}`（不发 `capture_cancel`，
+    ///   对齐 LUMIX Lab `Lf5/G2;->onTouch` 单拍逻辑，避免提前打断对焦/快门）；
+    /// - 未开 Wi-Fi 监看时走既有 BLE `[0x04]` + 60ms 后 `[0x05]` 路径。
+    func triggerSingleShot() {
+        if isBulbLocked {
+            unlockBulb()
+            return
+        }
+
+        if isWiFiRemoteReady, let handler = wiFiRemoteCommandHandler {
+            guard !isThrottled(.shutterPress) else {
+                return
+            }
+            lastError = nil
+            isShutterHeld = true
+            Self.hapticImpact(.medium)
+            Task { @MainActor [weak self] in
+                let ok = await handler(.capture)
+                try? await Task.sleep(for: .milliseconds(80))
+                guard let self else {
+                    return
+                }
+                if !self.isWiFiShutterHeld && !self.isBulbLocked {
+                    self.isShutterHeld = false
+                }
+                if !ok {
+                    self.lastError = "Wi-Fi 触发快门失败，请确认相机处于拍摄模式。"
+                }
+            }
+            return
+        }
+
+        guard state.isArmed else {
+            arm()
+            return
+        }
+        pressShutter()
+        if isShutterHeld {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(60))
+                self?.releaseShutter()
+            }
+        }
+    }
+
     func pressShutter() {
+        if isWiFiRemoteReady, let handler = wiFiRemoteCommandHandler {
+            guard !isShutterHeld else {
+                return
+            }
+            guard !isThrottled(.shutterPress) else {
+                return
+            }
+            lastError = nil
+            stateBeforeWiFiShutter = state
+            isWiFiShutterHeld = true
+            isShutterHeld = true
+            state = .pressingShutter
+            Self.hapticImpact(.medium)
+            Task { @MainActor [weak self] in
+                let ok = await handler(.capture)
+                guard let self else {
+                    return
+                }
+                if !ok, self.isWiFiShutterHeld {
+                    self.isWiFiShutterHeld = false
+                    self.isShutterHeld = false
+                    self.isBulbLocked = false
+                    self.bulbLockedSince = nil
+                    self.state = self.stateBeforeWiFiShutter
+                    self.lastError = "Wi-Fi 按下快门失败。"
+                }
+            }
+            return
+        }
+
         guard state.isArmed else {
             arm()
             return
@@ -178,6 +282,19 @@ final class CameraControlService: ObservableObject {
         guard isShutterHeld else {
             return
         }
+        if isWiFiShutterHeld {
+            isWiFiShutterHeld = false
+            isShutterHeld = false
+            isBulbLocked = false
+            bulbLockedSince = nil
+            state = stateBeforeWiFiShutter
+            if let handler = wiFiRemoteCommandHandler {
+                Task { @MainActor in
+                    _ = await handler(.captureCancel)
+                }
+            }
+            return
+        }
         isShutterHeld = false
         isBulbLocked = false
         bulbLockedSince = nil
@@ -185,9 +302,9 @@ final class CameraControlService: ObservableObject {
         send(.shutterRelease) { _ in }
     }
 
-    /// 下滑进入 Bulb 锁定槽：保持 `[0x04]` 不释放。
+    /// 下滑进入 Bulb 锁定槽：保持 `[0x04]` 或 Wi-Fi `capture` 不释放。
     func lockBulb() {
-        guard state == .pressingShutter || (state == .armed && isShutterHeld) else {
+        guard state == .pressingShutter || (state == .armed && isShutterHeld) || isWiFiShutterHeld else {
             return
         }
         guard !isBulbLocked else {
@@ -200,9 +317,23 @@ final class CameraControlService: ObservableObject {
         Self.hapticImpact(.rigid)
     }
 
-    /// 解锁 / 上滑：先发 `[0x05]` 再回到武装态。
+    /// 解锁 / 上滑：先发 `[0x05]` 或 Wi-Fi `capture_cancel` 再回到就绪态。
     func unlockBulb() {
         guard isBulbLocked else {
+            return
+        }
+        if isWiFiShutterHeld {
+            isWiFiShutterHeld = false
+            isBulbLocked = false
+            isShutterHeld = false
+            bulbLockedSince = nil
+            state = stateBeforeWiFiShutter
+            if let handler = wiFiRemoteCommandHandler {
+                Task { @MainActor in
+                    _ = await handler(.captureCancel)
+                }
+            }
+            eventLog.log("Bulb 长曝光已解锁（Wi-Fi capture_cancel）。", category: "控制")
             return
         }
         isBulbLocked = false
@@ -252,8 +383,37 @@ final class CameraControlService: ObservableObject {
         }
     }
 
-    /// 单击录像键：依次触发按下（`[0x06]`）与松开（`[0x07]`），避免录像键一直卡在按下态。
+    /// 单击录像键：
+    /// - Wi-Fi 实时监看活跃时走 HTTPS `remote/camcmd`（`video_recstart` / `video_recstop`）；
+    /// - 否则走 BLE `[0x06]` + `[0x07]` 瞬时按键周期。
     func toggleVideo() {
+        if isWiFiRemoteReady, let handler = wiFiRemoteCommandHandler {
+            guard !wiFiVideoCommandInFlight else {
+                return
+            }
+            wiFiVideoCommandInFlight = true
+            let command: LiveViewCameraCommand = isRecording ? .videoRecStop : .videoRecStart
+            lastError = nil
+            Self.hapticImpact(.medium)
+            Task { @MainActor [weak self] in
+                defer {
+                    self?.wiFiVideoCommandInFlight = false
+                }
+                let ok = await handler(command)
+                guard let self else {
+                    return
+                }
+                if ok {
+                    self.isRecording = (command == .videoRecStart)
+                } else {
+                    self.lastError = command == .videoRecStart
+                        ? "Wi-Fi 启动录像失败。"
+                        : "Wi-Fi 停止录像失败。"
+                }
+            }
+            return
+        }
+
         guard state.isArmed else {
             arm()
             return

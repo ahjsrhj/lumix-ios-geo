@@ -17,13 +17,19 @@ enum LiveViewFeature {
     }
 }
 
-/// 实时监看生命周期依赖的 `POST remote/camcmd` 模式切换命令。
+/// 实时监看与 Wi-Fi 遥控拍摄使用的 `POST remote/camcmd` 指令。
 ///
-/// 对齐 LUMIX Lab 3.1.0（`e6/C1888c.f`、`f5/P2`、`f5/F2`）：
-/// 启动推流前切入 `recmode`，正常退出时发 `playmode` 恢复相册 `media/gallery/*` 可用性。
+/// 对齐 LUMIX Lab 3.1.0（`e6/C1888c.f`、`f5/P2`、`f5/F2`、`Lf5/G2;->onTouch`、`f5/X2.java:33825-33877`）：
+/// - 启动推流前切入 `recmode`，正常退出时发 `playmode` 恢复相册 `media/gallery/*` 可用性；
+/// - 处于 Wi-Fi `recmode` / 监看期间，DC-S9 会忽略 BLE `SHUTTER_ACTION_COMMAND`，
+///   快门拍照、Bulb/连拍停止与录像启停必须走 HTTPS `remote/camcmd`。
 enum LiveViewCameraCommand: String, Sendable, Equatable {
     case recmode
     case playmode
+    case capture
+    case captureCancel = "capture_cancel"
+    case videoRecStart = "video_recstart"
+    case videoRecStop = "video_recstop"
 }
 
 /// `Authorization` 请求头格式（会话级学习结果会拷贝进快照，避免与相册并发互相覆写）。
