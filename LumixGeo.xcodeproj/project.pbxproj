@@ -22,6 +22,9 @@
 		A0000000000000000000003A1 /* CameraWiFiManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003A /* CameraWiFiManager.swift */; };
 		A0000000000000000000003B1 /* CameraAlbumService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003B /* CameraAlbumService.swift */; };
 		A0000000000000000000003C1 /* ImportedAssetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003C /* ImportedAssetStore.swift */; };
+		A000000000000000000000431 /* LivePhotoComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000043 /* LivePhotoComposer.swift */; };
+		A000000000000000000000441 /* LivePhotoEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000044 /* LivePhotoEditorView.swift */; };
+		A000000000000000000000451 /* LivePhotoComposerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000045 /* LivePhotoComposerTests.swift */; };
 		A0000000000000000000003D1 /* CameraHTTPSClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003D /* CameraHTTPSClient.swift */; };
 		A0000000000000000000003E1 /* CameraGalleryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000003E /* CameraGalleryModels.swift */; };
 		A00000000000000000000017 /* LumixGeoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000000000A /* LumixGeoApp.swift */; };
@@ -77,6 +80,9 @@
 		A0000000000000000000003A /* CameraWiFiManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraWiFiManager.swift; sourceTree = "<group>"; };
 		A0000000000000000000003B /* CameraAlbumService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraAlbumService.swift; sourceTree = "<group>"; };
 		A0000000000000000000003C /* ImportedAssetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportedAssetStore.swift; sourceTree = "<group>"; };
+		A00000000000000000000043 /* LivePhotoComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePhotoComposer.swift; sourceTree = "<group>"; };
+		A00000000000000000000044 /* LivePhotoEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePhotoEditorView.swift; sourceTree = "<group>"; };
+		A00000000000000000000045 /* LivePhotoComposerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePhotoComposerTests.swift; sourceTree = "<group>"; };
 		A0000000000000000000003D /* CameraHTTPSClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraHTTPSClient.swift; sourceTree = "<group>"; };
 		A0000000000000000000003E /* CameraGalleryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraGalleryModels.swift; sourceTree = "<group>"; };
 		A0000000000000000000003F /* LumixGeo.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LumixGeo.entitlements; sourceTree = "<group>"; };
@@ -212,6 +218,7 @@
 				A00000000000000000000034 /* CameraAlbumView.swift */,
 				A00000000000000000000035 /* PhotoPreviewView.swift */,
 				A00000000000000000000036 /* BurstGroupView.swift */,
+				A00000000000000000000044 /* LivePhotoEditorView.swift */,
 			);
 			path = Album;
 			sourceTree = "<group>";
@@ -260,6 +267,7 @@
 				A00000000000000000000039 /* CameraControlService.swift */,
 				A0000000000000000000003A /* CameraWiFiManager.swift */,
 				A0000000000000000000003B /* CameraAlbumService.swift */,
+				A00000000000000000000043 /* LivePhotoComposer.swift */,
 				F2F2F2F20000000000000004 /* CameraLiveViewService.swift */,
 			);
 			path = Services;
@@ -280,6 +288,7 @@
 			children = (
 				F1F1F1F1000000000000000F /* LumixCodecTests.swift */,
 				F2F2F2F20000000000000008 /* LumixLiveViewTests.swift */,
+				A00000000000000000000045 /* LivePhotoComposerTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -411,6 +420,8 @@
 				A0000000000000000000003A1 /* CameraWiFiManager.swift in Sources */,
 				A0000000000000000000003B1 /* CameraAlbumService.swift in Sources */,
 				A0000000000000000000003C1 /* ImportedAssetStore.swift in Sources */,
+				A000000000000000000000431 /* LivePhotoComposer.swift in Sources */,
+				A000000000000000000000441 /* LivePhotoEditorView.swift in Sources */,
 				A0000000000000000000003D1 /* CameraHTTPSClient.swift in Sources */,
 				A0000000000000000000003E1 /* CameraGalleryModels.swift in Sources */,
 				A000000000000000000000401 /* LumixControlModels.swift in Sources */,
@@ -431,6 +442,7 @@
 			files = (
 				B1B1B1B10000000000000014 /* LumixCodecTests.swift in Sources */,
 				B2B2B2B20000000000000008 /* LumixLiveViewTests.swift in Sources */,
+				A000000000000000000000451 /* LivePhotoComposerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

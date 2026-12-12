@@ -60,6 +60,8 @@ struct PhotoPreviewView: View {
     var isBurstFrame: Bool = false
     /// 滑近当前列表末尾时的自动翻页回调。
     var onReachNearEnd: (() -> Void)? = nil
+    /// 退场缩放落回目标方格后、卸载容器前的源单元格恢复可见回调。
+    var onRevealSourceCell: (() -> Void)? = nil
     /// 退场动画完全结束后的收尾回调（由宿主无动画关闭 `.fullScreenCover`）。
     let onDismissComplete: () -> Void
 
@@ -67,9 +69,11 @@ struct PhotoPreviewView: View {
         case opening
         case interactive
         case closing
+        case dismissed
     }
 
     @Namespace private var previewNamespace
+    @State private var modalHostAnchor = ModalHostAnchor()
     @State private var scrolledKey: String?
     @State private var phase: TransitionPhase = .opening
     @State private var didStartOpening = false
@@ -110,6 +114,7 @@ struct PhotoPreviewView: View {
         preferLightShare: Bool = true,
         isBurstFrame: Bool = false,
         onReachNearEnd: (() -> Void)? = nil,
+        onRevealSourceCell: (() -> Void)? = nil,
         onDismissComplete: @escaping () -> Void
     ) {
         self.items = items
@@ -120,6 +125,7 @@ struct PhotoPreviewView: View {
         self.preferLightShare = preferLightShare
         self.isBurstFrame = isBurstFrame
         self.onReachNearEnd = onReachNearEnd
+        self.onRevealSourceCell = onRevealSourceCell
         self.onDismissComplete = onDismissComplete
         self._scrolledKey = State(initialValue: currentKey.wrappedValue)
     }
@@ -139,7 +145,7 @@ struct PhotoPreviewView: View {
     /// 底部栏仅随进退场、显示开关与「下拉关闭照片」做透明度动画，打开 Info 面板时保持常驻悬浮在底部。
     private var bottomBarOpacity: Double {
         guard hudVisibleForTransition,
-              phase != .closing,
+              phase == .opening || phase == .interactive,
               !isDraggingToDismiss else {
             return 0
         }
@@ -149,7 +155,7 @@ struct PhotoPreviewView: View {
     /// 顶栏在展开 Info 面板时平滑淡出，让上移后的照片画面保持与 iOS 相册一致的纯粹观感。
     private var topBarOpacity: Double {
         guard hudVisibleForTransition,
-              phase != .closing,
+              phase == .opening || phase == .interactive,
               areControlsVisible,
               !isDraggingToDismiss else {
             return 0
@@ -190,7 +196,8 @@ struct PhotoPreviewView: View {
                                         item: item,
                                         isBurstFrame: isBurstFrame,
                                         isActive: isActive,
-                                        isClosing: phase == .closing,
+                                        isClosing: phase == .closing || phase == .dismissed,
+                                        isControlsVisible: areControlsVisible,
                                         isInfoPresented: isShowingInfo || infoProgress > 0.05,
                                         isDraggingToDismiss: isDraggingToDismiss,
                                         originalRequestToken: originalRequestToken[item.selectionKey] ?? 0,
@@ -289,8 +296,9 @@ struct PhotoPreviewView: View {
                         .opacity(min(1, Double(infoProgress) * 1.4))
                     }
 
-                    // 进场与退场阶段仅对照片本体做网格方格 <-> 全屏的无缝裁剪与弹簧缩放。
-                    if phase != .interactive,
+                    // 进场与退场阶段仅对照片本体做网格方格 <-> 全屏的无缝裁剪与弹簧缩放；
+                    // 一旦进入 .dismissed 立即移出视图树，杜绝容器卸载期间残留任何可见照片图层。
+                    if phase == .opening || phase == .closing,
                        let activeHeroImage = heroImage ?? currentDisplayImage() {
                         let displayRect = heroRect
                             ?? initialOpeningRect(
@@ -345,6 +353,11 @@ struct PhotoPreviewView: View {
                 }
             }
         }
+        .background {
+            ModalHostBridgeView(anchor: modalHostAnchor)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        }
         .environment(\.colorScheme, .dark)
         .statusBarHidden(
             !areControlsVisible && !isShowingInfo && phase == .interactive && !isDraggingToDismiss
@@ -367,7 +380,7 @@ struct PhotoPreviewView: View {
         }
         .onChange(of: items.isEmpty) { _, isEmpty in
             if isEmpty {
-                onDismissComplete()
+                finishDismissImmediately()
             }
         }
         .onDisappear {
@@ -640,7 +653,7 @@ struct PhotoPreviewView: View {
         containerSize: CGSize,
         containerOrigin: CGPoint
     ) {
-        guard phase != .closing else {
+        guard phase != .closing, phase != .dismissed else {
             return
         }
         let drawerHeight = infoDrawerHeight(for: containerSize.height)
@@ -654,7 +667,7 @@ struct PhotoPreviewView: View {
                 infoProgress = 0
                 isShowingInfo = false
             } completion: {
-                onDismissComplete()
+                finishDismissImmediately()
             }
             return
         }
@@ -703,8 +716,45 @@ struct PhotoPreviewView: View {
                 heroOpacity = 0
             }
         } completion: {
+            if destinationLocal != nil {
+                completeDismissTransition()
+            } else {
+                finishDismissImmediately()
+            }
+        }
+    }
+
+    /// 退场缩放落回目标网格方格后的无缝交接：
+    /// 1. 先恢复底层网格单元格可见（此时 hero 图层仍以相同像素矩形覆盖其上，无闪烁）；
+    /// 2. 等下一帧底层单元格完成上屏后，立即移除 hero 并通过 UIKit `dismiss(animated: false)` 关闭模态容器，
+    ///    防止 iOS 18/26 上 `.fullScreenCover` 回退到默认下滑动画，把刚落位的照片方格拖向屏幕底部。
+    private func completeDismissTransition() {
+        guard phase != .dismissed else {
+            return
+        }
+        onRevealSourceCell?()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            finishDismissImmediately()
+        }
+    }
+
+    private func finishDismissImmediately() {
+        guard phase != .dismissed else {
+            return
+        }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            phase = .dismissed
+            heroOpacity = 0
+            heroImage = nil
+            backdropOpacity = 0
+            hudVisibleForTransition = false
+            onRevealSourceCell?()
             onDismissComplete()
         }
+        // 在 SwiftUI 下一帧提交默认下滑退场前直接由 UIKit 无动画卸载当前 fullScreenCover。
+        modalHostAnchor.dismissWithoutAnimation()
     }
 
     // MARK: - 顶栏与底栏
@@ -934,6 +984,51 @@ struct PhotoPreviewView: View {
             )
             isDownloading = false
         }
+    }
+}
+
+/// 持有当前 `.fullScreenCover` 宿主 `UIViewController` 的弱引用，
+/// 用于在自定义缩放退场完成后以 `animated: false` 直接卸载模态容器，避免系统回退到默认下拉退场动效。
+@MainActor
+private final class ModalHostAnchor {
+    weak var childViewController: UIViewController?
+
+    private var modalContainerViewController: UIViewController? {
+        guard var controller = childViewController else {
+            return nil
+        }
+        while let parent = controller.parent {
+            controller = parent
+        }
+        return controller
+    }
+
+    /// 仅当 `presenter.presentedViewController === modalVC` 时才执行关闭，
+    /// 确保在连拍组 `.sheet` 内叠加 `.fullScreenCover` 时绝不会误关外层连拍 Sheet。
+    func dismissWithoutAnimation() {
+        guard let modalVC = modalContainerViewController,
+              let presenter = modalVC.presentingViewController,
+              presenter.presentedViewController === modalVC,
+              !modalVC.isBeingDismissed else {
+            return
+        }
+        presenter.dismiss(animated: false, completion: nil)
+    }
+}
+
+private struct ModalHostBridgeView: UIViewControllerRepresentable {
+    let anchor: ModalHostAnchor
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let controller = UIViewController()
+        controller.view.backgroundColor = .clear
+        controller.view.isUserInteractionEnabled = false
+        anchor.childViewController = controller
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        anchor.childViewController = uiViewController
     }
 }
 
@@ -1293,13 +1388,15 @@ private struct PhotoInfoPanelView: View {
 /// 单页全屏媒体容器：
 /// - 不直接订阅 `GeoSyncCoordinator`，避免定位/蓝牙/列表后台更新触发预览页无效重绘与闪烁；
 /// - 静态照片支持首帧秒出缩略图并按需升级高清预览/原图；
-/// - MP4 / MOV 视频支持封面居中播放按钮、带进度与取消的本地缓冲及 `AVKit` 原生全屏播放。
+/// - MP4 / MOV 视频支持封面居中播放按钮、带进度与取消的本地缓冲及 `AVKit` 原生全屏播放；
+/// - 视频页提供「转实况」入口，进入片段与封面帧编辑页。
 private struct PreviewPhotoPageView: View {
     let albumService: CameraAlbumService
     let item: CameraGalleryItem
     let isBurstFrame: Bool
     let isActive: Bool
     let isClosing: Bool
+    let isControlsVisible: Bool
     let isInfoPresented: Bool
     let isDraggingToDismiss: Bool
     let originalRequestToken: Int
@@ -1321,6 +1418,7 @@ private struct PreviewPhotoPageView: View {
     @State private var isBufferingVideo = false
     @State private var videoBufferProgress: Double = 0
     @State private var videoLoadTask: Task<Void, Never>?
+    @State private var isShowingLivePhotoEditor = false
 
     private var isVideo: Bool {
         item.mediaType?.isVideo == true
@@ -1378,6 +1476,42 @@ private struct PreviewPhotoPageView: View {
                 videoPlayOverlay
                     .offset(dragOffset)
             }
+
+            if isVideo,
+               isControlsVisible,
+               !isInfoPresented,
+               !isDraggingToDismiss,
+               !isClosing {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            beginLivePhotoEditing()
+                        } label: {
+                            Label("转实况", systemImage: "livephoto")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 42)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .liquidGlassClearCapsule(
+                            tint: .accentColor,
+                            interactive: true
+                        )
+                        .accessibilityLabel("将视频转为实况照片")
+                        .accessibilityHint("选择片段起止位置和封面帧")
+                    }
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 92)
+                }
+                .transition(.opacity)
+            }
+        }
+        .fullScreenCover(isPresented: $isShowingLivePhotoEditor) {
+            LivePhotoEditorView(albumService: albumService, item: item)
         }
         .task(id: isActive) {
             if !isActive {
@@ -1394,6 +1528,7 @@ private struct PreviewPhotoPageView: View {
         }
         .onChange(of: isClosing) { _, closing in
             if closing {
+                isShowingLivePhotoEditor = false
                 stopVideoPlayback(cancelBuffering: true)
             }
         }
@@ -1490,6 +1625,11 @@ private struct PreviewPhotoPageView: View {
                 }
             }
         }
+    }
+
+    private func beginLivePhotoEditing() {
+        stopVideoPlayback(cancelBuffering: true)
+        isShowingLivePhotoEditor = true
     }
 
     private func presentVideoPlayer(url: URL) {

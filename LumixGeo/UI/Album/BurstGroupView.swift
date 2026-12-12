@@ -17,6 +17,8 @@ struct BurstGroupView: View {
     /// 多选结果，按用户点选顺序保存，保证下载与分享顺序与选择顺序一致。
     @State private var selection: [String] = []
     @State private var isShowingPreview = false
+    /// 单独控制连拍网格源单元格的隐身状态：退场落位后先恢复源单元格再卸载全屏容器，避免闪屏或残留动画。
+    @State private var isHidingPreviewSourceCell = false
     @State private var currentPreviewKey = ""
     @State private var isLoading = true
     @State private var loadFailed = false
@@ -87,7 +89,7 @@ struct BurstGroupView: View {
                                             isBurstFrame: true
                                         )
                                         .id(frame.selectionKey)
-                                        .opacity(isShowingPreview && currentPreviewKey == frame.selectionKey ? 0 : 1)
+                                        .opacity(isHidingPreviewSourceCell && currentPreviewKey == frame.selectionKey ? 0 : 1)
                                         .onGeometryChange(for: CGRect.self) { proxy in
                                             proxy.frame(in: .global)
                                         } action: { newFrame in
@@ -102,9 +104,10 @@ struct BurstGroupView: View {
                                                 // 与 CameraAlbumView 的预览路径保持一致。
                                                 coordinator.albumService.beginPrefetchPause(.preview)
                                                 currentPreviewKey = frame.selectionKey
-                                                var transaction = Transaction()
+                                                var transaction = Transaction(animation: nil)
                                                 transaction.disablesAnimations = true
                                                 withTransaction(transaction) {
+                                                    isHidingPreviewSourceCell = true
                                                     isShowingPreview = true
                                                 }
                                             } label: {
@@ -185,13 +188,20 @@ struct BurstGroupView: View {
                     saveToPhotoLibrary: saveToPhotoLibrary,
                     preferLightShare: preferLightShare,
                     isBurstFrame: true,
-                    onDismissComplete: {
-                        var transaction = Transaction()
+                    onRevealSourceCell: {
+                        var transaction = Transaction(animation: nil)
                         transaction.disablesAnimations = true
                         withTransaction(transaction) {
+                            isHidingPreviewSourceCell = false
+                        }
+                    },
+                    onDismissComplete: {
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            isHidingPreviewSourceCell = false
                             isShowingPreview = false
                         }
-                        coordinator.albumService.endPrefetchPause(.preview)
                     }
                 )
                 .environmentObject(coordinator)
@@ -203,6 +213,7 @@ struct BurstGroupView: View {
             }
             .onChange(of: isShowingPreview) { _, showing in
                 if !showing {
+                    isHidingPreviewSourceCell = false
                     coordinator.albumService.endPrefetchPause(.preview)
                 }
             }

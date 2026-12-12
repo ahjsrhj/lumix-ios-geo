@@ -35,9 +35,9 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于通过相机 Wi-Fi 访问本机局域网内的照片与控制服务。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>用于将从 LUMIX 相机下载的照片和视频保存到系统相册。</string>
+	<string>用于将从 LUMIX 相机下载的照片、视频和生成的实况照片保存到系统相册。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>用于读取相册授权状态并避免重复保存已导入的照片。</string>
+	<string>用于读取相册授权状态、创建「松下相机」相簿，并避免重复保存已导入的照片。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

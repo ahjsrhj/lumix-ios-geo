@@ -202,6 +202,55 @@ final class ImportedAssetStore: ObservableObject {
         markSavedToPhotoLibrary(asset)
     }
 
+    /// 把第三方生成的静态图 + 配对 MOV 作为一个 Live Photo 写入系统相册。
+    ///
+    /// 必须在同一个 `PHAssetCreationRequest` 中同时添加 `.photo` 与 `.pairedVideo`，
+    /// 否则 Photos 会把它们当成两个独立资源。图片和视频仍需共享 asset identifier。
+    func saveLivePhotoToPhotoLibrary(
+        imageURL: URL,
+        videoURL: URL
+    ) async throws {
+        guard fileManager.fileExists(atPath: imageURL.path),
+              fileManager.fileExists(atPath: videoURL.path) else {
+            throw ImportedAssetError.fileMissing
+        }
+
+        let resourceTypes: [NSNumber] = [
+            NSNumber(value: PHAssetResourceType.photo.rawValue),
+            NSNumber(value: PHAssetResourceType.pairedVideo.rawValue)
+        ]
+        guard PHAssetCreationRequest.supportsAssetResourceTypes(resourceTypes) else {
+            throw ImportedAssetError.unsupportedLivePhoto
+        }
+
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            throw ImportedAssetError.photoLibraryDenied
+        }
+
+        let album: PHAssetCollection?
+        if status == .authorized {
+            album = try? await fetchOrCreateAlbum(named: Self.photoLibraryAlbumName)
+        } else {
+            album = nil
+        }
+
+        try await PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            let options = PHAssetResourceCreationOptions()
+            // 编辑器退出时才统一清理临时文件，因此这里保留源文件供再次分享。
+            options.shouldMoveFile = false
+            request.addResource(with: .photo, fileURL: imageURL, options: options)
+            request.addResource(with: .pairedVideo, fileURL: videoURL, options: options)
+
+            if let album,
+               let placeholder = request.placeholderForCreatedAsset,
+               let albumChangeRequest = PHAssetCollectionChangeRequest(for: album) {
+                albumChangeRequest.addAssets([placeholder] as NSArray)
+            }
+        }
+    }
+
     /// 查找或创建指定名称的相簿。
     private func fetchOrCreateAlbum(named name: String) async throws -> PHAssetCollection {
         let options = PHFetchOptions()
@@ -502,6 +551,7 @@ enum ImportedAssetError: LocalizedError {
     case fileMissing
     case photoLibraryDenied
     case photoLibrarySaveFailed
+    case unsupportedLivePhoto
 
     var errorDescription: String? {
         switch self {
@@ -511,6 +561,8 @@ enum ImportedAssetError: LocalizedError {
             return "尚未授予相册写入权限。"
         case .photoLibrarySaveFailed:
             return "写入系统相册失败。"
+        case .unsupportedLivePhoto:
+            return "当前系统不支持把这两个文件组合为实况照片。"
         }
     }
 }

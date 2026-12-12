@@ -33,6 +33,8 @@ struct CameraAlbumView: View {
     @State private var isSelecting = false
 
     @State private var isShowingPreview = false
+    /// 单独控制网格源单元格的隐身状态：退场缩放落位后先恢复源单元格可见，再卸载全屏容器，实现零闪烁无缝交接。
+    @State private var isHidingPreviewSourceCell = false
     @State private var currentPreviewKey = ""
     @State private var burstItem: CameraGalleryItem?
     @State private var shareBatch: PreparedShareBatch?
@@ -87,13 +89,20 @@ struct CameraAlbumView: View {
                             )
                         }
                     },
-                    onDismissComplete: {
-                        var transaction = Transaction()
+                    onRevealSourceCell: {
+                        var transaction = Transaction(animation: nil)
                         transaction.disablesAnimations = true
                         withTransaction(transaction) {
+                            isHidingPreviewSourceCell = false
+                        }
+                    },
+                    onDismissComplete: {
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            isHidingPreviewSourceCell = false
                             isShowingPreview = false
                         }
-                        coordinator.albumService.endPrefetchPause(.preview)
                     }
                 )
                 .environmentObject(coordinator)
@@ -101,6 +110,7 @@ struct CameraAlbumView: View {
             }
             .onChange(of: isShowingPreview) { _, showing in
                 if !showing {
+                    isHidingPreviewSourceCell = false
                     coordinator.albumService.endPrefetchPause(.preview)
                 }
             }
@@ -574,7 +584,7 @@ struct CameraAlbumView: View {
                         isSelecting: isSelecting
                     )
                     .id(item.selectionKey)
-                    .opacity(isShowingPreview && currentPreviewKey == item.selectionKey ? 0 : 1)
+                    .opacity(isHidingPreviewSourceCell && currentPreviewKey == item.selectionKey ? 0 : 1)
                     .onGeometryChange(for: CGRect.self) { proxy in
                         proxy.frame(in: .global)
                     } action: { newFrame in
@@ -803,9 +813,10 @@ struct CameraAlbumView: View {
         } else {
             coordinator.albumService.beginPrefetchPause(.preview)
             currentPreviewKey = item.selectionKey
-            var transaction = Transaction()
+            var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) {
+                isHidingPreviewSourceCell = true
                 isShowingPreview = true
             }
         }
