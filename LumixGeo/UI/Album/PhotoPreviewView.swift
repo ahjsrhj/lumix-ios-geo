@@ -104,6 +104,7 @@ struct PhotoPreviewView: View {
     @State private var isPreparingShare = false
     @State private var shareBatch: PreparedShareBatch?
     @State private var shareTask: Task<Void, Never>?
+    @State private var livePhotoEditorItem: CameraGalleryItem?
 
     init(
         items: [CameraGalleryItem],
@@ -249,6 +250,9 @@ struct PhotoPreviewView: View {
                                                 containerSize: size,
                                                 containerOrigin: origin
                                             )
+                                        },
+                                        onOpenLivePhotoEditor: { target in
+                                            livePhotoEditorItem = target
                                         }
                                     )
                                     .frame(width: size.width, height: size.height)
@@ -379,9 +383,23 @@ struct PhotoPreviewView: View {
             }
         }
         .onChange(of: items.isEmpty) { _, isEmpty in
-            if isEmpty {
+            // 实况编辑页打开期间不因相册列表重置而被迫关闭，交由用户手动退出后再收尾。
+            if isEmpty && livePhotoEditorItem == nil {
                 finishDismissImmediately()
             }
+        }
+        .fullScreenCover(
+            item: $livePhotoEditorItem,
+            onDismiss: {
+                if items.isEmpty {
+                    finishDismissImmediately()
+                }
+            }
+        ) { target in
+            LivePhotoEditorView(
+                albumService: coordinator.albumService,
+                item: target
+            )
         }
         .onDisappear {
             shareTask?.cancel()
@@ -1408,6 +1426,7 @@ private struct PreviewPhotoPageView: View {
     let onUpgradingChanged: (Bool) -> Void
     let onVerticalPanChanged: (PhotoVerticalPanMode, CGSize) -> Void
     let onVerticalPanEnded: (PhotoVerticalPanMode, CGSize, CGPoint) -> Void
+    let onOpenLivePhotoEditor: (CameraGalleryItem) -> Void
 
     @State private var image: UIImage?
     @State private var imageSource: PreviewImageSource = .thumbnail
@@ -1418,7 +1437,6 @@ private struct PreviewPhotoPageView: View {
     @State private var isBufferingVideo = false
     @State private var videoBufferProgress: Double = 0
     @State private var videoLoadTask: Task<Void, Never>?
-    @State private var isShowingLivePhotoEditor = false
 
     private var isVideo: Bool {
         item.mediaType?.isVideo == true
@@ -1510,9 +1528,6 @@ private struct PreviewPhotoPageView: View {
                 .transition(.opacity)
             }
         }
-        .fullScreenCover(isPresented: $isShowingLivePhotoEditor) {
-            LivePhotoEditorView(albumService: albumService, item: item)
-        }
         .task(id: isActive) {
             if !isActive {
                 stopVideoPlayback(cancelBuffering: true)
@@ -1528,7 +1543,6 @@ private struct PreviewPhotoPageView: View {
         }
         .onChange(of: isClosing) { _, closing in
             if closing {
-                isShowingLivePhotoEditor = false
                 stopVideoPlayback(cancelBuffering: true)
             }
         }
@@ -1629,7 +1643,7 @@ private struct PreviewPhotoPageView: View {
 
     private func beginLivePhotoEditing() {
         stopVideoPlayback(cancelBuffering: true)
-        isShowingLivePhotoEditor = true
+        onOpenLivePhotoEditor(item)
     }
 
     private func presentVideoPlayer(url: URL) {

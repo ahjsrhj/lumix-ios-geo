@@ -298,6 +298,74 @@ final class LivePhotoComposer {
         try? fileManager.removeItem(at: workingDirectory)
     }
 
+    /// 为 AirDrop 等基于文件的分享通道组装 `.pvt` 实况包目录（`com.apple.live-photo-bundle`）。
+    /// 优先硬链接已生成的封面图与配对 MOV（零额外拷贝），随 `workingDirectory` 一并清理。
+    func makeLivePhotoBundle(from prepared: PreparedLivePhoto) -> URL? {
+        let bundleURL = workingDirectory
+            .appendingPathComponent("IMG_\(prepared.assetIdentifier).pvt", isDirectory: true)
+        if fileManager.fileExists(atPath: bundleURL.path) {
+            return bundleURL
+        }
+        do {
+            try fileManager.createDirectory(at: bundleURL, withIntermediateDirectories: true)
+            let destImageURL = bundleURL.appendingPathComponent(prepared.imageURL.lastPathComponent)
+            let destVideoURL = bundleURL.appendingPathComponent(prepared.videoURL.lastPathComponent)
+            try linkOrCopyItem(from: prepared.imageURL, to: destImageURL)
+            try linkOrCopyItem(from: prepared.videoURL, to: destVideoURL)
+
+            let metadata: [String: Any] = [
+                "PFVideoComplementMetadataVersionKey": "1"
+            ]
+            let plistData = try PropertyListSerialization.data(
+                fromPropertyList: metadata,
+                format: .xml,
+                options: 0
+            )
+            try plistData.write(
+                to: bundleURL.appendingPathComponent("metadata.plist"),
+                options: .atomic
+            )
+            return bundleURL
+        } catch {
+            try? fileManager.removeItem(at: bundleURL)
+            return nil
+        }
+    }
+
+    /// 从封面文件生成轻量缩略图，供系统分享弹窗顶部 `LPLinkMetadata` 立即展示真实画面，
+    /// 避免把 4K HEIC 全尺寸解码进内存或显示空白占位图。
+    static func makeCoverPreviewImage(
+        from imageURL: URL,
+        maxPixel: CGFloat = 512
+    ) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+            source,
+            0,
+            options as CFDictionary
+        ) else {
+            return UIImage(contentsOfFile: imageURL.path)
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private func linkOrCopyItem(from source: URL, to destination: URL) throws {
+        try? fileManager.removeItem(at: destination)
+        do {
+            try fileManager.linkItem(at: source, to: destination)
+        } catch {
+            try fileManager.copyItem(at: source, to: destination)
+        }
+    }
+
     static func videoInfo(for url: URL) async throws -> LivePhotoVideoInfo {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration)

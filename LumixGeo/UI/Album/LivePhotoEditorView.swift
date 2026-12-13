@@ -1,9 +1,11 @@
 import AVFoundation
 import Combine
+import LinkPresentation
 import Photos
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 视频转实况照片编辑页（参考 iOS 相册视频 / 实况编辑体验）：
 /// - 全屏暗黑工作台，画面居中无遮挡展示，无需上下滚动；
@@ -52,7 +54,9 @@ struct LivePhotoEditorView: View {
 
     @State private var isSaving = false
     @State private var didSave = false
-    @State private var shareItem: LivePhotoShareItem?
+    @State private var saveFeedbackMessage: String?
+    @State private var saveFeedbackTask: Task<Void, Never>?
+    @State private var sharePresenterAnchor = LivePhotoSharePresenterAnchor()
 
     private var isBusy: Bool {
         isGenerating || isPreparingLivePhoto || isSaving
@@ -108,13 +112,17 @@ struct LivePhotoEditorView: View {
         .onChange(of: filmstripReloadToken) { _, _ in
             reloadFilmstripThumbnails()
         }
-        .sheet(item: $shareItem) { item in
-            LivePhotoShareSheet(livePhoto: item.livePhoto) {
-                shareItem = nil
-            }
+        // 使用 UIKit 原生直出 UIActivityViewController，避免 SwiftUI .sheet 嵌套在
+        // .fullScreenCover 之上时，分享/保存完成后的双重 dismiss 误关整个实况编辑页。
+        .background {
+            LivePhotoSharePresenterBridge(anchor: sharePresenterAnchor)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
         }
         .interactiveDismissDisabled(isGenerating || isSaving)
         .onDisappear {
+            saveFeedbackTask?.cancel()
+            saveFeedbackTask = nil
             filmstripTask?.cancel()
             filmstripTask = nil
 
@@ -269,9 +277,15 @@ struct LivePhotoEditorView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let saveFeedbackMessage {
+                floatingSuccessBanner(saveFeedbackMessage)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: generationError)
+        .animation(.easeInOut(duration: 0.2), value: saveFeedbackMessage)
     }
 
     private var loadingStage: some View {
@@ -495,6 +509,27 @@ struct LivePhotoEditorView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(.orange.opacity(0.38), lineWidth: 0.75)
         }
+    }
+
+    private func floatingSuccessBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            Text(message)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            Color(red: 0.05, green: 0.16, blue: 0.09).opacity(0.94),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule()
+                .stroke(.green.opacity(0.38), lineWidth: 0.75)
+        }
+        .allowsHitTesting(false)
     }
 
     // MARK: - Bottom Editor Dock
@@ -727,7 +762,7 @@ struct LivePhotoEditorView: View {
                     guard let livePhoto else {
                         return
                     }
-                    shareItem = LivePhotoShareItem(livePhoto: livePhoto)
+                    presentShareSheet(for: prepared, livePhoto: livePhoto)
                 } label: {
                     HStack(spacing: 7) {
                         if isPreparingLivePhoto {
@@ -920,6 +955,9 @@ struct LivePhotoEditorView: View {
         composer?.cleanup()
         composer = nil
         didSave = false
+        saveFeedbackTask?.cancel()
+        saveFeedbackTask = nil
+        saveFeedbackMessage = nil
         generationError = nil
         generationProgress = 0
         generationStatus = ""
@@ -1066,6 +1104,7 @@ struct LivePhotoEditorView: View {
                     return
                 }
                 didSave = true
+                showSaveFeedback("已保存到系统相册")
                 albumService.eventLog.log(
                     "实况照片已写入系统相册。",
                     level: .debug,
@@ -1083,6 +1122,60 @@ struct LivePhotoEditorView: View {
                 }
             }
             isSaving = false
+        }
+    }
+
+    @MainActor
+    private func presentShareSheet(
+        for prepared: PreparedLivePhoto,
+        livePhoto: PHLivePhoto
+    ) {
+        let previewImage = LivePhotoComposer.makeCoverPreviewImage(
+            from: prepared.imageURL,
+            maxPixel: 512
+        )
+        let bundleURL = composer?.makeLivePhotoBundle(from: prepared)
+        let shareTitle: String = {
+            if let fileName = item.fileName, !fileName.isEmpty {
+                let stem = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+                if !stem.isEmpty {
+                    return "\(stem) · 实况照片"
+                }
+            }
+            return "实况照片"
+        }()
+
+        let itemSource = LivePhotoShareActivitySource(
+            livePhoto: livePhoto,
+            imageURL: prepared.imageURL,
+            bundleURL: bundleURL,
+            previewImage: previewImage,
+            title: shareTitle
+        )
+        sharePresenterAnchor.present(activityItems: [itemSource]) { activityType, completed in
+            guard completed else {
+                return
+            }
+            if activityType == .saveToCameraRoll {
+                didSave = true
+                showSaveFeedback("已保存到系统相册")
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            }
+        }
+    }
+
+    @MainActor
+    private func showSaveFeedback(_ message: String) {
+        saveFeedbackTask?.cancel()
+        saveFeedbackMessage = message
+        saveFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            guard !Task.isCancelled else {
+                return
+            }
+            if saveFeedbackMessage == message {
+                saveFeedbackMessage = nil
+            }
         }
     }
 
@@ -1928,30 +2021,135 @@ private struct LivePhotoPreviewView: UIViewRepresentable {
     }
 }
 
-private struct LivePhotoShareItem: Identifiable {
-    let id = UUID()
+/// 实况照片分享数据源：
+/// - `placeholderItem` 提供本地图片文件 URL，使系统分享面板展示「隔空投送（AirDrop）」及全部常规分享目标；
+/// - `activityViewControllerLinkMetadata` 显式提供封面缩略图与标题，避免顶部出现空白占位图标；
+/// - 隔空投送时交付 `.pvt` 实况包（`com.apple.live-photo-bundle`），其余通道交付 `PHLivePhoto` 本体。
+private final class LivePhotoShareActivitySource: NSObject, UIActivityItemSource {
     let livePhoto: PHLivePhoto
+    let imageURL: URL
+    let bundleURL: URL?
+    let previewImage: UIImage?
+    let title: String
+
+    init(
+        livePhoto: PHLivePhoto,
+        imageURL: URL,
+        bundleURL: URL?,
+        previewImage: UIImage?,
+        title: String
+    ) {
+        self.livePhoto = livePhoto
+        self.imageURL = imageURL
+        self.bundleURL = bundleURL
+        self.previewImage = previewImage
+        self.title = title
+        super.init()
+    }
+
+    func activityViewControllerPlaceholderItem(
+        _ activityViewController: UIActivityViewController
+    ) -> Any {
+        imageURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        if activityType == .airDrop {
+            return bundleURL ?? imageURL
+        }
+        return livePhoto
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        dataTypeIdentifierForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        if activityType == .airDrop, bundleURL != nil {
+            return "com.apple.live-photo-bundle"
+        }
+        if activityType == nil {
+            return UTType(filenameExtension: imageURL.pathExtension)?.identifier
+                ?? UTType.image.identifier
+        }
+        return UTType.livePhoto.identifier
+    }
+
+    func activityViewControllerLinkMetadata(
+        _ activityViewController: UIActivityViewController
+    ) -> LPLinkMetadata? {
+        let metadata = LPLinkMetadata()
+        metadata.title = title
+        if let previewImage {
+            let provider = NSItemProvider(object: previewImage)
+            metadata.imageProvider = provider
+            metadata.iconProvider = provider
+        }
+        return metadata
+    }
 }
 
-private struct LivePhotoShareSheet: UIViewControllerRepresentable {
-    let livePhoto: PHLivePhoto
-    let onComplete: () -> Void
+/// 持有当前实况编辑页宿主 `UIViewController` 引用，直接由 UIKit 弹出 `UIActivityViewController`，
+/// 避免 SwiftUI `.sheet` 与 `.fullScreenCover` 嵌套时分享/保存完成把实况展示页一并关闭。
+@MainActor
+private final class LivePhotoSharePresenterAnchor {
+    weak var childViewController: UIViewController?
 
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(
-            activityItems: [livePhoto],
-            applicationActivities: nil
-        )
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async {
-                onComplete()
-            }
+    private var hostViewController: UIViewController? {
+        guard var controller = childViewController else {
+            return nil
+        }
+        while let parent = controller.parent {
+            controller = parent
         }
         return controller
     }
 
-    func updateUIViewController(
-        _ uiViewController: UIActivityViewController,
-        context: Context
-    ) {}
+    func present(
+        activityItems: [Any],
+        onComplete: @escaping @MainActor (UIActivity.ActivityType?, Bool) -> Void
+    ) {
+        guard let host = hostViewController,
+              host.presentedViewController == nil else {
+            return
+        }
+        let controller = UIActivityViewController(
+            activityItems: activityItems,
+            applicationActivities: nil
+        )
+        if let popover = controller.popoverPresentationController {
+            popover.sourceView = host.view
+            popover.sourceRect = CGRect(
+                x: host.view.bounds.midX,
+                y: host.view.bounds.maxY - 60,
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = []
+        }
+        controller.completionWithItemsHandler = { activityType, completed, _, _ in
+            Task { @MainActor in
+                onComplete(activityType, completed)
+            }
+        }
+        host.present(controller, animated: true)
+    }
+}
+
+private struct LivePhotoSharePresenterBridge: UIViewControllerRepresentable {
+    let anchor: LivePhotoSharePresenterAnchor
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let controller = UIViewController()
+        controller.view.backgroundColor = .clear
+        controller.view.isUserInteractionEnabled = false
+        anchor.childViewController = controller
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        anchor.childViewController = uiViewController
+    }
 }
