@@ -297,28 +297,21 @@ com.apple.quicktime.content.identifier
 
 它位于 QuickTime 的 `mdta` key space，值为与静态图 `"17"` 相同的 asset identifier 字符串。
 
-推荐用 `AVMutableMetadataItem` 写：
-
-```swift
-let item = AVMutableMetadataItem()
-item.identifier = .quickTimeMetadataContentIdentifier
-item.value = assetIdentifier as NSString
-item.dataType = "com.apple.metadata.datatype.UTF-8"
-```
-
-也可以显式写 key / keySpace：
+推荐用 `AVMutableMetadataItem` 写，并让 `identifier` 与 `key` / `keySpace` 指向同一个 `mdta/<key>`：
 
 ```swift
 let item = AVMutableMetadataItem()
 item.key = "com.apple.quicktime.content.identifier" as NSString
 item.keySpace = .quickTimeMetadata
+item.identifier = .quickTimeMetadataContentIdentifier
 item.value = assetIdentifier as NSString
 item.dataType = "com.apple.metadata.datatype.UTF-8"
 ```
 
 注意：
 
-- 使用 `identifier` 时不要再同时设置 `key` / `keySpace`，二者是互斥的表达方式。
+- `identifier` 在语义上等价于 `keySpace/key`，但 `AVAssetWriter` 的不同写入路径会分别读取这两套字段。社区已验证的写法是三者同时设置，且值完全一致；只设置一套在部分 iOS 版本可能触发 `NSInvalidArgumentException`。
+- 定时元数据轨的 item 也应同时设置 `identifier = "mdta/com.apple.quicktime.still-image-time"`、`key` 与 `keySpace`，否则 `AVAssetWriterInputMetadataAdaptor` 可能因 item 不在 format hint 中而抛异常。
 - 若用 `AVAssetWriter` 重封装，通常把 movie-level metadata 挂到 `AVAssetWriter.metadata`；具体写入位置仍需用工具检查是否为 `mdta`。
 - 若用 ffmpeg，普通 `-metadata` 不一定写入正确的 `mdta` key space；必须检查输出文件的 metadata 结构，不能只看命令成功。
 

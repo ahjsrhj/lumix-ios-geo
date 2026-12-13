@@ -239,7 +239,7 @@
 3. **Paired MOV 封装（Remux）**：
    - 参考 `shoal-rat/Lively` 的 `LivePhotoAssembler.swift`：用 `AVAssetReader` + `AVAssetWriter` 对视频轨与音轨做 `outputSettings: nil` 无损直通拷贝，保留 `preferredTransform` 与原音轨；
    - 写入容器级 `mdta/com.apple.quicktime.content.identifier`（UTF-8）与定时元数据轨 `mdta/com.apple.quicktime.still-image-time`（`int8`）；
-   - `AVMutableMetadataItem` 只设置 `identifier`（其 raw value 已含 `mdta/` 前缀），不要同时设置 `key` / `keySpace`；
+   - `AVMutableMetadataItem` 写入时同时设置 `identifier` 与 `key` / `keySpace`，三者指向同一个 `mdta/<key>`；只设置其中一套在部分 iOS 版本可能触发 AVFoundation 的 Objective-C 异常；
    - **关键改进**：将定时元数据轨的 `AVTimedMetadataGroup.timeRange.start` 设为**用户选定的封面帧在截取后片段中的相对时间 `coverOffset`**（而非写死中点或 `0`），保证系统相册长按动画与「设为主要照片」行为一致。
 4. **预览与写入系统相册**：
    - 预览：通过 `PHLivePhoto.request(withResourceFileURLs: [pairedPhotoURL, pairedVideoURL], ...)` 构造内存 `PHLivePhoto`（注意过滤 `PHLivePhotoInfoIsDegradedKey == true` 的中间回调），并用 `UIViewRepresentable` 包装 `PHLivePhotoView` 展示长按预览；

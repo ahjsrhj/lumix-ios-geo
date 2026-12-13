@@ -88,8 +88,8 @@ Apple 在 WWDC 2016 对 Live Photo 的进一步描述中，也将其称为“名
 说明：
 
 - 这些 key 是 Apple 生态长期使用的事实标准，但并非都有公开头文件中的具名常量。实现中集中封装，后续 iOS 大版本升级必须真机回归。
-- 视频内容标识优先使用 Apple 公开常量 `AVMetadataIdentifier.quickTimeMetadataContentIdentifier` 对应的 `mdta` 语义；`still-image-time` 没有公开具名常量。
-- `AVMutableMetadataItem` 只设置 `identifier`，不再同时设置 `key` / `keySpace`，避免两套表达方式在不同 iOS 版本上互相覆盖。
+- 视频内容标识写入 `mdta` key space 的 `com.apple.quicktime.content.identifier`；`still-image-time` 没有公开具名常量。
+- `AVMutableMetadataItem` 写入时同时设置 `identifier` 与 `key` / `keySpace`，且三者都指向同一个 `mdta/<key>`。只设置其中一套在部分 iOS 版本可能让 `AVAssetWriter` 或 `AVAssetWriterInputMetadataAdaptor` 因格式描述不匹配抛出 Objective-C 异常。
 - `still-image-time` 采用定时元数据轨（`AVAssetWriterInputMetadataAdaptor`），而不是资源级 float 元数据，兼容系统相册的“设为主要照片”与长按播放定位。
 - 图片与视频使用相同文件名主干（`IMG_<uuid>.heic/jpg` 与 `IMG_<uuid>.mov`），降低第三方接收端只按文件名配对时的兼容风险。
 
@@ -198,6 +198,7 @@ Apple 在 WWDC 2016 对 Live Photo 的进一步描述中，也将其称为“名
   - `appliesPreferredTrackTransform = true`
   - `requestedTimeToleranceBefore/After = .zero`
   - `dynamicRangePolicy = .matchSource`（iOS 18+ 公开 API，工程最低 iOS 26）
+  - `maximumSize = 4096 × 4096`：避免 6K / Open Gate 素材抽全尺寸 HDR 帧时瞬时占用数百 MB 内存导致 jetsam；视频轨仍保留原分辨率
 - 优先写 HEIC；若设备或 ImageIO 不支持，回退 JPEG。
 - 写入：
   - `kCGImagePropertyMakerAppleDictionary["17"] = identifier`
@@ -330,6 +331,8 @@ git diff --check
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
 | `still-image-time` 等 key 未公开文档化 | 未来 iOS 可能改变识别规则 | 集中封装、生成后校验、每次 iOS 大版本真机回归 |
+| metadata item 只设置 `identifier` 或只设置 `key/keySpace` | AVFoundation 可能抛 Objective-C 异常，表现为点击生成后闪退 | 三者同时设置；metadata adaptor append 前等待 ready；CI 增加完整封装集成测试 |
+| 6K / Open Gate HDR 封面抽帧内存峰值 | 可能被系统 jetsam 终止 | 封面长边限制 4096；视频轨仍保持原分辨率 |
 | Passthrough 裁剪不按帧精确 | 片段可能多/少少量帧 | 最终 remux 再次以 3.0 秒为上限裁剪；UI 严格限制 |
 | HDR / 10-bit 色彩被降级 | 封面与系统相册观感不一致 | HEIC + `OptimizeColorForSharing=false` + `dynamicRangePolicy=.matchSource`；后续按真机样本补充色彩配置 |
 | 相机源视频旋转/像素比例异常 | 预览或封面方向错误 | 统一使用 `preferredTransform`；封面生成开启 `appliesPreferredTrackTransform` |
@@ -359,6 +362,8 @@ git diff --check
 - 视频预览页新增「转实况」入口。
 - `ImportedAssetStore` 新增 `.photo + .pairedVideo` 同请求保存。
 - 新增纯时间模型测试 `LivePhotoComposerTests`。
+- 新增模拟器集成测试：现场生成短视频并完整跑通裁剪、封面、配对 MOV 与元数据校验。
+- 针对真机「点击生成实况后闪退」补强：metadata item 同时写 `identifier` / `key` / `keySpace`；adaptor 改为 input 挂载 writer 后再创建并等待 ready；`PHLivePhoto.request` 增加加锁防二次 resume 与 30 秒超时；封面长边限制 4096。
 - 新增文件已登记进 `LumixGeo.xcodeproj/project.pbxproj` 的 App / Tests target。
 
 已执行：
@@ -371,3 +376,4 @@ git diff --check
 
 - 本机无 Xcode / iOS SDK，未做 Swift 类型检查、单元测试、Archive 或真机编译。
 - 需依赖 `macos-26` CI 与真机完成第 8.3 节验收，重点确认 HEIC/HDR、Passthrough 裁剪精度、`still-image-time` 定位、保存与分享。
+- 真机反馈「点击生成实况后闪退」时尚未取得 `.ips` 崩溃日志；本轮修复基于 AVFoundation 元数据路径静态分析，需重新构建复测。若仍复现，优先抓取 `Exception Type` 与 `Last Exception Backtrace`，或导出诊断页「实况」分类日志。

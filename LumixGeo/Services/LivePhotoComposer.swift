@@ -99,6 +99,81 @@ struct LivePhotoSelection: Equatable {
         )
     }
 
+    /// 拖动左裁切手柄：向右收缩时停在 `end - minimumSpan` 不误推终点；
+    /// 向左拉出 3 秒窗口时让终点同步左移，保证窗口顺滑平移且始终不超过 3 秒。
+    func trimmingStart(_ value: TimeInterval) -> LivePhotoSelection {
+        guard isUsable else {
+            return self
+        }
+        let minimumSpan = Self.minimumSpan(for: sourceDuration)
+        let maxStart = max(0, end - minimumSpan)
+        let safeStart = Self.clamp(
+            Self.finite(value, fallback: start),
+            lower: 0,
+            upper: maxStart
+        )
+        let nextEnd = min(end, safeStart + Self.maximumDuration)
+        return LivePhotoSelection(
+            sourceDuration: sourceDuration,
+            start: safeStart,
+            end: nextEnd,
+            cover: cover
+        )
+    }
+
+    /// 拖动右裁切手柄：向左收缩时停在 `start + minimumSpan` 不误推起点；
+    /// 向右拉出 3 秒窗口时让起点同步右移，便于在长视频中直接向后平移片段。
+    func trimmingEnd(_ value: TimeInterval) -> LivePhotoSelection {
+        guard isUsable else {
+            return self
+        }
+        let minimumSpan = Self.minimumSpan(for: sourceDuration)
+        let minEnd = min(sourceDuration, start + minimumSpan)
+        let safeEnd = Self.clamp(
+            Self.finite(value, fallback: end),
+            lower: minEnd,
+            upper: sourceDuration
+        )
+        let nextStart = max(start, safeEnd - Self.maximumDuration)
+        return LivePhotoSelection(
+            sourceDuration: sourceDuration,
+            start: nextStart,
+            end: safeEnd,
+            cover: cover
+        )
+    }
+
+    /// 将当前时长的裁切窗口整体平移到以 `center` 为中心，并把封面帧同步定位到点击处。
+    func movingWindow(centeredAt center: TimeInterval) -> LivePhotoSelection {
+        guard isUsable else {
+            return self
+        }
+        let minimumSpan = Self.minimumSpan(for: sourceDuration)
+        let span = Self.clamp(
+            duration,
+            lower: minimumSpan,
+            upper: min(sourceDuration, Self.maximumDuration)
+        )
+        let safeCenter = Self.clamp(
+            Self.finite(center, fallback: cover),
+            lower: 0,
+            upper: sourceDuration
+        )
+        let nextStart = Self.clamp(
+            safeCenter - span / 2,
+            lower: 0,
+            upper: max(0, sourceDuration - span)
+        )
+        let nextEnd = min(sourceDuration, nextStart + span)
+        let nextCover = Self.clamp(safeCenter, lower: nextStart, upper: nextEnd)
+        return LivePhotoSelection(
+            sourceDuration: sourceDuration,
+            start: nextStart,
+            end: nextEnd,
+            cover: nextCover
+        )
+    }
+
     var isUsable: Bool {
         sourceDuration > 0 && duration > 0
     }
@@ -267,6 +342,58 @@ final class LivePhotoComposer {
         return UIImage(cgImage: cgImage)
     }
 
+    /// 批量生成时间轴缩略图条：复用同一个 `AVAssetImageGenerator` 并放宽关键帧容差，
+    /// 避免为底部小图解码完整 4K/6K HEVC GOP 导致卡顿或内存飙升。
+    static func filmstripThumbnails(
+        for url: URL,
+        in range: ClosedRange<TimeInterval>,
+        count: Int,
+        maxPixel: CGFloat = 180,
+        onFrame: @escaping @MainActor (Int, UIImage) -> Void
+    ) async {
+        let span = range.upperBound - range.lowerBound
+        guard count > 0, span.isFinite, span > 0 else {
+            return
+        }
+        let asset = AVURLAsset(url: url)
+        let duration = (try? await asset.load(.duration))?.seconds
+        guard !Task.isCancelled else {
+            return
+        }
+        let safeMaxTime = max(
+            0,
+            (duration.flatMap { $0.isFinite ? $0 : nil } ?? range.upperBound) - (1.0 / 30.0)
+        )
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+        let step = span / Double(count)
+        let toleranceSeconds = min(0.25, max(0.05, step * 0.4))
+        let tolerance = CMTime(seconds: toleranceSeconds, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+
+        for index in 0..<count {
+            guard !Task.isCancelled else {
+                return
+            }
+            let fraction = (Double(index) + 0.5) / Double(count)
+            let target = min(
+                max(0, range.lowerBound + fraction * span),
+                safeMaxTime
+            )
+            let time = CMTime(seconds: target, preferredTimescale: 600)
+            guard let cgImage = try? await generator.image(at: time).image else {
+                continue
+            }
+            guard !Task.isCancelled else {
+                return
+            }
+            await onFrame(index, UIImage(cgImage: cgImage))
+        }
+    }
+
     func prepare(
         sourceURL: URL,
         selection: LivePhotoSelection,
@@ -350,24 +477,67 @@ final class LivePhotoComposer {
 
     func makeLivePhoto(from prepared: PreparedLivePhoto) async throws -> PHLivePhoto {
         try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
             var hasResumed = false
-            _ = PHLivePhoto.request(
+            @discardableResult
+            func finish(_ result: Result<PHLivePhoto, Error>) -> Bool {
+                lock.lock()
+                guard !hasResumed else {
+                    lock.unlock()
+                    return false
+                }
+                hasResumed = true
+                lock.unlock()
+
+                switch result {
+                case .success(let livePhoto):
+                    continuation.resume(returning: livePhoto)
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
+                return true
+            }
+
+            let requestID = PHLivePhoto.request(
                 withResourceFileURLs: [prepared.imageURL, prepared.videoURL],
                 placeholderImage: nil,
                 targetSize: .zero,
                 contentMode: .aspectFit
             ) { livePhoto, info in
-                let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? NSNumber)?.boolValue ?? false
-                guard !isDegraded, !hasResumed else {
+                let isDegraded = (info[PHLivePhotoInfoIsDegradedKey] as? Bool)
+                    ?? (info[PHLivePhotoInfoIsDegradedKey] as? NSNumber)?.boolValue
+                    ?? false
+                let requestError = info[PHLivePhotoInfoErrorKey] as? Error
+
+                // 错误回调可能和 degraded / final 回调交错到达；先处理错误，
+                // 再过滤 degraded，避免任务永远不返回。
+                if let requestError {
+                    finish(.failure(requestError))
                     return
                 }
-                hasResumed = true
+                guard !isDegraded else {
+                    return
+                }
+
+                // PHLivePhoto.request 的 final 回调在部分系统版本会重复投递；
+                // CheckedContinuation 二次 resume 会直接触发运行时崩溃。
                 if let livePhoto {
-                    continuation.resume(returning: livePhoto)
+                    finish(.success(livePhoto))
                 } else {
-                    continuation.resume(
-                        throwing: LivePhotoComposerError.livePhotoAssemblyFailed
+                    finish(
+                        .failure(LivePhotoComposerError.livePhotoAssemblyFailed)
                     )
+                }
+            }
+
+            // PHLivePhoto 在损坏容器上可能既不回调 final，也不回调 error。
+            // 超时后主动取消请求，避免生成任务和临时目录永久悬挂。
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) {
+                let didTimeout = finish(
+                    .failure(LivePhotoComposerError.livePhotoAssemblyFailed)
+                )
+                if didTimeout {
+                    PHLivePhoto.cancelRequest(withRequestID: requestID)
                 }
             }
         }
@@ -429,6 +599,9 @@ final class LivePhotoComposer {
         guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
             throw LivePhotoComposerError.exportFailed("无法创建导出会话。")
         }
+        guard session.supportedFileTypes.contains(.mov) else {
+            throw LivePhotoComposerError.exportFailed("导出会话不支持 MOV 容器。")
+        }
         try? fileManager.removeItem(at: outputURL)
         session.outputURL = outputURL
         session.outputFileType = .mov
@@ -478,6 +651,10 @@ final class LivePhotoComposer {
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         generator.dynamicRangePolicy = .matchSource
+        // 相机 6K / Open Gate 视频直接解出全尺寸帧时，CGImage + HEIC
+        // 编码会瞬时占用数百 MB；Live Photo 静态图本身通常约 12MP，
+        // 因此限制长边并保持视频轨原始分辨率，优先避免 jetsam 闪退。
+        generator.maximumSize = CGSize(width: 4096, height: 4096)
 
         let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         let cgImage: CGImage
@@ -628,21 +805,25 @@ final class LivePhotoComposer {
             }
         }
 
-        let metadataAdaptor = try Self.makeStillImageTimeAdaptor()
-        guard writer.canAdd(metadataAdaptor.assetWriterInput) else {
+        let metadataInput = try Self.makeStillImageTimeInput()
+        guard writer.canAdd(metadataInput) else {
             throw LivePhotoComposerError.videoWriteFailed("实况元数据轨道无法写入。")
         }
-        writer.add(metadataAdaptor.assetWriterInput)
+        writer.add(metadataInput)
+        // 部分 iOS 版本要求 adaptor 的 input 已经挂到 writer，再创建 adaptor。
+        let metadataAdaptor = AVAssetWriterInputMetadataAdaptor(
+            assetWriterInput: metadataInput
+        )
 
-        guard reader.startReading() else {
-            throw LivePhotoComposerError.videoWriteFailed(
-                reader.error?.localizedDescription ?? "读取无法开始。"
-            )
-        }
         guard writer.startWriting() else {
-            reader.cancelReading()
             throw LivePhotoComposerError.videoWriteFailed(
                 writer.error?.localizedDescription ?? "写入无法开始。"
+            )
+        }
+        guard reader.startReading() else {
+            writer.cancelWriting()
+            throw LivePhotoComposerError.videoWriteFailed(
+                reader.error?.localizedDescription ?? "读取无法开始。"
             )
         }
         writer.startSession(atSourceTime: .zero)
@@ -659,6 +840,11 @@ final class LivePhotoComposer {
                 duration: CMTime(value: 1, timescale: 30)
             )
         )
+        try await waitUntilReady(
+            metadataAdaptor.assetWriterInput,
+            writer: writer,
+            label: "实况元数据轨"
+        )
         guard metadataAdaptor.append(markerGroup) else {
             reader.cancelReading()
             writer.cancelWriting()
@@ -673,6 +859,7 @@ final class LivePhotoComposer {
                 await self.copySamples(
                     from: videoOutput,
                     to: videoInput,
+                    writer: writer,
                     queueLabel: "com.lumixgeo.livephoto.video"
                 )
             }
@@ -681,6 +868,7 @@ final class LivePhotoComposer {
                     await self.copySamples(
                         from: audioPair.output,
                         to: audioPair.input,
+                        writer: writer,
                         queueLabel: "com.lumixgeo.livephoto.audio"
                     )
                 }
@@ -712,6 +900,7 @@ final class LivePhotoComposer {
     private func copySamples(
         from output: AVAssetReaderOutput,
         to input: AVAssetWriterInput,
+        writer: AVAssetWriter,
         queueLabel: String
     ) async {
         await withCheckedContinuation { continuation in
@@ -722,6 +911,12 @@ final class LivePhotoComposer {
                     return
                 }
                 while input.isReadyForMoreMediaData {
+                    guard writer.status == .writing else {
+                        finished = true
+                        input.markAsFinished()
+                        continuation.resume()
+                        return
+                    }
                     guard let sample = output.copyNextSampleBuffer() else {
                         finished = true
                         input.markAsFinished()
@@ -739,10 +934,36 @@ final class LivePhotoComposer {
         }
     }
 
+    /// 元数据 adaptor 在 writer 刚启动时可能尚未 ready；直接 append 在部分
+    /// iOS 版本会触发 AVFoundation 内部断言。这里等待 ready，并保留超时，
+    /// 避免异常输入把生成流程永久挂住。
+    private func waitUntilReady(
+        _ input: AVAssetWriterInput,
+        writer: AVAssetWriter,
+        label: String
+    ) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !input.isReadyForMoreMediaData {
+            guard writer.status == .writing else {
+                throw LivePhotoComposerError.videoWriteFailed(
+                    "\(label)写入前视频封装已失败：\(writer.error?.localizedDescription ?? "未知错误")"
+                )
+            }
+            guard Date() < deadline else {
+                throw LivePhotoComposerError.videoWriteFailed("\(label)等待写入超时。")
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
+
     private static func contentIdentifierItem(_ identifier: String) -> AVMetadataItem {
         let item = AVMutableMetadataItem()
-        // identifier 已包含 mdta key space 与 key，不能再同时设置 key/keySpace，
-        // 否则不同 iOS 版本可能按其中一组值覆盖另一组。
+        // AVAssetWriter 的不同写入路径可能分别读取 key/keySpace 与
+        // identifier。只设置其中一套在部分 iOS 版本会触发 Objective-C
+        // 异常；这里与已验证的 Lively 实现保持一致，三套字段都指向同一个
+        // mdta key。
+        item.keySpace = .quickTimeMetadata
+        item.key = "com.apple.quicktime.content.identifier" as NSString
         item.identifier = .quickTimeMetadataContentIdentifier
         item.dataType = kCMMetadataBaseDataType_UTF8 as String
         item.value = identifier as NSString
@@ -751,7 +972,11 @@ final class LivePhotoComposer {
 
     private static func stillImageTimeItem() -> AVMetadataItem {
         let item = AVMutableMetadataItem()
-        // 该 key 没有公开具名常量，但 identifier 本身已携带 mdta 前缀。
+        // still-image-time 没有公开具名常量。元数据轨的 format hint 是按
+        // mdta/<key> 注册的，item 必须同时带 key/keySpace 与 identifier，
+        // 否则 AVAssetWriterInputMetadataAdaptor 可能因格式不匹配抛异常。
+        item.keySpace = .quickTimeMetadata
+        item.key = "com.apple.quicktime.still-image-time" as NSString
         item.identifier = AVMetadataIdentifier(
             rawValue: "mdta/com.apple.quicktime.still-image-time"
         )
@@ -760,7 +985,7 @@ final class LivePhotoComposer {
         return item
     }
 
-    private static func makeStillImageTimeAdaptor() throws -> AVAssetWriterInputMetadataAdaptor {
+    private static func makeStillImageTimeInput() throws -> AVAssetWriterInput {
         let specification: [CFString: Any] = [
             kCMMetadataFormatDescriptionMetadataSpecificationKey_Identifier:
                 "mdta/com.apple.quicktime.still-image-time",
@@ -783,7 +1008,7 @@ final class LivePhotoComposer {
             sourceFormatHint: formatDescription
         )
         input.expectsMediaDataInRealTime = false
-        return AVAssetWriterInputMetadataAdaptor(assetWriterInput: input)
+        return input
     }
 
     // MARK: - 结果校验
