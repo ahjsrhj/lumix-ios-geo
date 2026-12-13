@@ -637,6 +637,9 @@ struct LivePhotoEditorView: View {
                     playback.scrub(to: finalTime, exact: true)
                 }
             )
+            // 横向抵消底部容器 16pt 边距，让左右手柄外侧黑边也纳入命中区，
+            // 避免屏幕边缘单手拖尾柄时落点偏外 2~3pt 就失手。
+            .padding(.horizontal, -16)
             .zIndex(2)
 
             // 超过 12 秒的长视频：附带全片定位概览条，便于快速切到任意时段
@@ -1158,9 +1161,14 @@ private struct LivePhotoFilmstripTrimmer: View {
     @State private var lastScrubTime: TimeInterval?
     @State private var didTriggerLimitHaptic = false
 
+    private let horizontalInset: CGFloat = 16
     private let handleWidth = LivePhotoEditorLayout.handleWidth
     private let filmstripHeight = LivePhotoEditorLayout.filmstripHeight
     private let trimYellow = LivePhotoEditorLayout.trimYellow
+
+    private var sideMargin: CGFloat {
+        horizontalInset + handleWidth
+    }
 
     private var viewportSpan: TimeInterval {
         max(0.001, viewportRange.upperBound - viewportRange.lowerBound)
@@ -1168,8 +1176,8 @@ private struct LivePhotoFilmstripTrimmer: View {
 
     var body: some View {
         GeometryReader { geo in
-            let totalWidth = max(handleWidth * 2 + 1, geo.size.width)
-            let innerWidth = max(1, totalWidth - handleWidth * 2)
+            let totalWidth = max(sideMargin * 2 + 1, geo.size.width)
+            let innerWidth = max(1, totalWidth - sideMargin * 2)
             let startX = xForTime(selection.start, innerWidth: innerWidth)
             let endX = xForTime(selection.end, innerWidth: innerWidth)
             let coverX = xForTime(selection.cover, innerWidth: innerWidth)
@@ -1181,17 +1189,17 @@ private struct LivePhotoFilmstripTrimmer: View {
                 && abs(clampedPlayheadTime - selection.cover) <= 0.04
 
             ZStack(alignment: .topLeading) {
-                // 1. 底层缩略图胶片条（左右各留出 handleWidth，保证首尾手柄永不被裁切）
+                // 1. 底层缩略图胶片条（左右各留出 sideMargin，保证首尾手柄永不被裁切）
                 thumbnailStrip(innerWidth: innerWidth)
                     .frame(width: innerWidth, height: filmstripHeight)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .offset(x: handleWidth, y: 5)
+                    .offset(x: sideMargin, y: 5)
 
                 // 2. 选中范围之外的暗色遮罩
-                if startX > handleWidth {
+                if startX > sideMargin {
                     Rectangle()
                         .fill(Color.black.opacity(0.64))
-                        .frame(width: max(0, startX - handleWidth), height: filmstripHeight)
+                        .frame(width: max(0, startX - sideMargin), height: filmstripHeight)
                         .clipShape(
                             UnevenRoundedRectangle(
                                 topLeadingRadius: 6,
@@ -1201,15 +1209,15 @@ private struct LivePhotoFilmstripTrimmer: View {
                                 style: .continuous
                             )
                         )
-                        .offset(x: handleWidth, y: 5)
+                        .offset(x: sideMargin, y: 5)
                         .allowsHitTesting(false)
                 }
 
-                if endX < handleWidth + innerWidth {
+                if endX < sideMargin + innerWidth {
                     Rectangle()
                         .fill(Color.black.opacity(0.64))
                         .frame(
-                            width: max(0, handleWidth + innerWidth - endX),
+                            width: max(0, sideMargin + innerWidth - endX),
                             height: filmstripHeight
                         )
                         .clipShape(
@@ -1293,7 +1301,10 @@ private struct LivePhotoFilmstripTrimmer: View {
                             return coverX
                         }
                     }()
-                    let clampedCenterX = min(max(anchorX, 68), totalWidth - 68)
+                    let clampedCenterX = min(
+                        max(anchorX, horizontalInset + 64),
+                        totalWidth - horizontalInset - 64
+                    )
 
                     scrubCallout(text: calloutText, mode: activeMode)
                         .position(x: clampedCenterX, y: -22)
@@ -1301,6 +1312,10 @@ private struct LivePhotoFilmstripTrimmer: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
+            // 显式铺满 GeometryReader 的完整宽高度：内部子视图均为 .offset 定位，
+            // 若不显式设置 frame，ZStack 布局尺寸会收缩为 innerWidth，导致右侧尾柄
+            // 整体落在 contentShape 之外而完全无法响应触摸。
+            .frame(width: totalWidth, height: filmstripHeight + 18, alignment: .topLeading)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .local)
@@ -1416,11 +1431,11 @@ private struct LivePhotoFilmstripTrimmer: View {
     private func xForTime(_ time: TimeInterval, innerWidth: CGFloat) -> CGFloat {
         let fraction = (time - viewportRange.lowerBound) / viewportSpan
         let clamped = min(max(fraction, 0), 1)
-        return handleWidth + CGFloat(clamped) * innerWidth
+        return sideMargin + CGFloat(clamped) * innerWidth
     }
 
     private func timeForX(_ x: CGFloat, innerWidth: CGFloat) -> TimeInterval {
-        let fraction = Double(min(max((x - handleWidth) / innerWidth, 0), 1))
+        let fraction = Double(min(max((x - sideMargin) / innerWidth, 0), 1))
         return viewportRange.lowerBound + fraction * viewportSpan
     }
 
@@ -1596,7 +1611,7 @@ private struct LivePhotoOverviewLocator: View {
                         .frame(width: segWidth, height: 6)
                         .offset(x: segX)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .frame(width: width, height: geo.size.height, alignment: .leading)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .local)

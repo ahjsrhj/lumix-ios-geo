@@ -826,6 +826,17 @@ final class LivePhotoComposer {
                 reader.error?.localizedDescription ?? "读取无法开始。"
             )
         }
+        var didCompleteWriting = false
+        defer {
+            if !didCompleteWriting {
+                if reader.status == .reading {
+                    reader.cancelReading()
+                }
+                if writer.status == .writing {
+                    writer.cancelWriting()
+                }
+            }
+        }
         writer.startSession(atSourceTime: .zero)
 
         let safeCoverOffset = min(
@@ -894,6 +905,7 @@ final class LivePhotoComposer {
                 writer.error?.localizedDescription ?? "完成写入失败。"
             )
         }
+        didCompleteWriting = true
         return safeCoverOffset
     }
 
@@ -913,19 +925,22 @@ final class LivePhotoComposer {
                 while input.isReadyForMoreMediaData {
                     guard writer.status == .writing else {
                         finished = true
-                        input.markAsFinished()
                         continuation.resume()
                         return
                     }
                     guard let sample = output.copyNextSampleBuffer() else {
                         finished = true
-                        input.markAsFinished()
+                        if writer.status == .writing {
+                            input.markAsFinished()
+                        }
                         continuation.resume()
                         return
                     }
                     guard input.append(sample) else {
                         finished = true
-                        input.markAsFinished()
+                        if writer.status == .writing {
+                            input.markAsFinished()
+                        }
                         continuation.resume()
                         return
                     }
@@ -1030,7 +1045,9 @@ final class LivePhotoComposer {
             item.identifier == .quickTimeMetadataContentIdentifier
                 || (item.key as? String) == "com.apple.quicktime.content.identifier"
         }
-        let videoIdentifier = (contentIdentifier?.value as? NSString) as String?
+        let loadedIdentifier = try? await contentIdentifier?.load(.stringValue)
+        let videoIdentifier = loadedIdentifier
+            ?? ((contentIdentifier?.value as? NSString) as String?)
         guard videoIdentifier == identifier else {
             throw LivePhotoComposerError.validationFailed("视频配对标识缺失或不一致。")
         }
@@ -1076,18 +1093,21 @@ final class LivePhotoComposer {
             throw LivePhotoComposerError.validationFailed("无法读取封面时间元数据轨。")
         }
         reader.add(output)
+        // AVAssetReaderOutputMetadataAdaptor 必须在 reader.startReading() 之前创建；
+        // 否则 AVFoundation 会直接抛出未捕获的 NSInvalidArgumentException 导致闪退。
+        let adaptor = AVAssetReaderOutputMetadataAdaptor(
+            assetReaderTrackOutput: output
+        )
         guard reader.startReading() else {
             throw LivePhotoComposerError.validationFailed(
                 reader.error?.localizedDescription ?? "封面时间元数据读取失败。"
             )
         }
         defer {
-            reader.cancelReading()
+            if reader.status == .reading {
+                reader.cancelReading()
+            }
         }
-
-        let adaptor = AVAssetReaderOutputMetadataAdaptor(
-            assetReaderTrackOutput: output
-        )
         let expectedIdentifier = AVMetadataIdentifier(
             rawValue: "mdta/com.apple.quicktime.still-image-time"
         )
