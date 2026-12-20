@@ -465,6 +465,7 @@ final class LivePhotoComposer {
     func prepare(
         sourceURL: URL,
         selection: LivePhotoSelection,
+        includeAudio: Bool = true,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> PreparedLivePhoto {
         try Task.checkCancellation()
@@ -519,6 +520,7 @@ final class LivePhotoComposer {
             identifier: identifier,
             coverOffset: actualCoverOffset,
             maximumDuration: normalized.duration,
+            includeAudio: includeAudio,
             to: videoURL
         )
         try Task.checkCancellation()
@@ -529,7 +531,8 @@ final class LivePhotoComposer {
             videoURL: videoURL,
             identifier: identifier,
             expectedMaximumDuration: normalized.duration,
-            expectedCoverOffset: markerOffset
+            expectedCoverOffset: markerOffset,
+            includeAudio: includeAudio
         )
         progress(1)
 
@@ -800,6 +803,7 @@ final class LivePhotoComposer {
         identifier: String,
         coverOffset: TimeInterval,
         maximumDuration: TimeInterval,
+        includeAudio: Bool,
         to outputURL: URL
     ) async throws -> TimeInterval {
         let asset = AVURLAsset(url: sourceURL)
@@ -813,9 +817,14 @@ final class LivePhotoComposer {
         }
 
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         guard let videoTrack = videoTracks.first else {
             throw LivePhotoComposerError.noVideoTrack
+        }
+        let audioTracks: [AVAssetTrack]
+        if includeAudio {
+            audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        } else {
+            audioTracks = []
         }
 
         try? fileManager.removeItem(at: outputURL)
@@ -852,6 +861,7 @@ final class LivePhotoComposer {
         }
         writer.add(videoInput)
 
+        // 静音需要从配对 MOV 中彻底省略音频轨，而不是把音量写成 0。
         var audioPair: (output: AVAssetReaderTrackOutput, input: AVAssetWriterInput)?
         if let audioTrack = audioTracks.first {
             let audioOutput = AVAssetReaderTrackOutput(
@@ -1101,7 +1111,8 @@ final class LivePhotoComposer {
         videoURL: URL,
         identifier: String,
         expectedMaximumDuration: TimeInterval,
-        expectedCoverOffset: TimeInterval
+        expectedCoverOffset: TimeInterval,
+        includeAudio: Bool
     ) async throws {
         guard imageHasIdentifier(imageURL, identifier: identifier) else {
             throw LivePhotoComposerError.validationFailed("封面缺少配对标识。")
@@ -1132,6 +1143,13 @@ final class LivePhotoComposer {
         }
         guard abs(marker.seconds - expectedCoverOffset) <= 0.05 else {
             throw LivePhotoComposerError.validationFailed("封面时间标记与所选帧不一致。")
+        }
+
+        if !includeAudio {
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            guard audioTracks.isEmpty else {
+                throw LivePhotoComposerError.validationFailed("静音实况仍包含音频轨。")
+            }
         }
 
         let duration = try await asset.load(.duration)

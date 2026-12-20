@@ -198,6 +198,7 @@ struct PhotoPreviewView: View {
                                         isBurstFrame: isBurstFrame,
                                         isActive: isActive,
                                         isClosing: phase == .closing || phase == .dismissed,
+                                        isLivePhotoEditorPresented: livePhotoEditorItem != nil,
                                         isControlsVisible: areControlsVisible,
                                         isInfoPresented: isShowingInfo || infoProgress > 0.05,
                                         isDraggingToDismiss: isDraggingToDismiss,
@@ -250,9 +251,6 @@ struct PhotoPreviewView: View {
                                                 containerSize: size,
                                                 containerOrigin: origin
                                             )
-                                        },
-                                        onOpenLivePhotoEditor: { target in
-                                            livePhotoEditorItem = target
                                         }
                                     )
                                     .frame(width: size.width, height: size.height)
@@ -926,6 +924,34 @@ struct PhotoPreviewView: View {
                 .glassEffectID("info", in: previewNamespace)
                 .accessibilityLabel(isShowingInfo ? "收起照片信息" : "查看照片信息")
 
+                if item.mediaType?.isVideo == true {
+                    Spacer(minLength: 0)
+
+                    Button {
+                        livePhotoEditorItem = item
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "livephoto")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+                            Text("转实况")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 13)
+                        .frame(height: 44)
+                        .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassClearCapsule(interactive: !isBusy)
+                    .glassEffectID("livephoto", in: previewNamespace)
+                    .disabled(isBusy)
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .accessibilityLabel("将视频转为实况照片")
+                    .accessibilityHint("选择片段起止位置和封面帧")
+                }
+
                 Spacer(minLength: 0)
 
                 Button {
@@ -964,6 +990,7 @@ struct PhotoPreviewView: View {
                 )
             }
         }
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: item.mediaType?.isVideo == true)
         .padding(.horizontal, 20)
         .padding(.bottom, 16)
     }
@@ -1414,6 +1441,7 @@ private struct PreviewPhotoPageView: View {
     let isBurstFrame: Bool
     let isActive: Bool
     let isClosing: Bool
+    let isLivePhotoEditorPresented: Bool
     let isControlsVisible: Bool
     let isInfoPresented: Bool
     let isDraggingToDismiss: Bool
@@ -1426,7 +1454,6 @@ private struct PreviewPhotoPageView: View {
     let onUpgradingChanged: (Bool) -> Void
     let onVerticalPanChanged: (PhotoVerticalPanMode, CGSize) -> Void
     let onVerticalPanEnded: (PhotoVerticalPanMode, CGSize, CGPoint) -> Void
-    let onOpenLivePhotoEditor: (CameraGalleryItem) -> Void
 
     @State private var image: UIImage?
     @State private var imageSource: PreviewImageSource = .thumbnail
@@ -1494,39 +1521,6 @@ private struct PreviewPhotoPageView: View {
                 videoPlayOverlay
                     .offset(dragOffset)
             }
-
-            if isVideo,
-               isControlsVisible,
-               !isInfoPresented,
-               !isDraggingToDismiss,
-               !isClosing {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Button {
-                            beginLivePhotoEditing()
-                        } label: {
-                            Label("转实况", systemImage: "livephoto")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 42)
-                                .contentShape(.capsule)
-                        }
-                        .buttonStyle(.plain)
-                        .liquidGlassClearCapsule(
-                            tint: .accentColor,
-                            interactive: true
-                        )
-                        .accessibilityLabel("将视频转为实况照片")
-                        .accessibilityHint("选择片段起止位置和封面帧")
-                    }
-                    .padding(.trailing, 20)
-                    .padding(.bottom, 92)
-                }
-                .transition(.opacity)
-            }
         }
         .task(id: isActive) {
             if !isActive {
@@ -1543,6 +1537,11 @@ private struct PreviewPhotoPageView: View {
         }
         .onChange(of: isClosing) { _, closing in
             if closing {
+                stopVideoPlayback(cancelBuffering: true)
+            }
+        }
+        .onChange(of: isLivePhotoEditorPresented) { _, presented in
+            if presented {
                 stopVideoPlayback(cancelBuffering: true)
             }
         }
@@ -1639,11 +1638,6 @@ private struct PreviewPhotoPageView: View {
                 }
             }
         }
-    }
-
-    private func beginLivePhotoEditing() {
-        stopVideoPlayback(cancelBuffering: true)
-        onOpenLivePhotoEditor(item)
     }
 
     private func presentVideoPlayer(url: URL) {

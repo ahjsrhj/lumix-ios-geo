@@ -222,6 +222,163 @@ final class LivePhotoComposerTests: XCTestCase {
         XCTAssertNotNil(livePhoto)
     }
 
+    func testPrepareKeepsOrOmitsSourceAudioTrack() async throws {
+        let videoURL = try await makeTestVideo()
+        let audioURL = try makeTestAudio(duration: 1.2)
+        let sourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LivePhotoComposerTests-\(UUID().uuidString)-audio.mov")
+        defer {
+            try? FileManager.default.removeItem(at: videoURL)
+            try? FileManager.default.removeItem(at: audioURL)
+            try? FileManager.default.removeItem(at: sourceURL)
+        }
+
+        _ = try await muxTestAudio(
+            videoURL: videoURL,
+            audioURL: audioURL,
+            to: sourceURL
+        )
+        let sourceAudioTracks = try await AVURLAsset(url: sourceURL)
+            .loadTracks(withMediaType: .audio)
+        XCTAssertEqual(sourceAudioTracks.count, 1)
+
+        let selection = LivePhotoSelection(
+            sourceDuration: 1.2,
+            start: 0,
+            end: 1,
+            cover: 0.5
+        )
+
+        let audibleComposer = LivePhotoComposer()
+        defer {
+            audibleComposer.cleanup()
+        }
+        let audible = try await audibleComposer.prepare(
+            sourceURL: sourceURL,
+            selection: selection,
+            includeAudio: true
+        ) { _ in }
+        let audibleTracks = try await AVURLAsset(url: audible.videoURL)
+            .loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audibleTracks.count, 1)
+
+        let mutedComposer = LivePhotoComposer()
+        defer {
+            mutedComposer.cleanup()
+        }
+        let muted = try await mutedComposer.prepare(
+            sourceURL: sourceURL,
+            selection: selection,
+            includeAudio: false
+        ) { _ in }
+        let mutedTracks = try await AVURLAsset(url: muted.videoURL)
+            .loadTracks(withMediaType: .audio)
+        XCTAssertTrue(mutedTracks.isEmpty)
+    }
+
+    private func makeTestAudio(duration: TimeInterval) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LivePhotoComposerTests-\(UUID().uuidString).caf")
+        guard let format = AVAudioFormat(
+            standardFormatWithSampleRate: 44_100,
+            channels: 1
+        ) else {
+            throw LivePhotoComposerError.videoWriteFailed("测试音频格式创建失败。")
+        }
+        let frameCount = AVAudioFrameCount(duration * format.sampleRate)
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: frameCount
+        ) else {
+            throw LivePhotoComposerError.videoWriteFailed("测试音频缓冲创建失败。")
+        }
+        buffer.frameLength = frameCount
+        if let channel = buffer.floatChannelData?[0] {
+            for frame in 0..<Int(frameCount) {
+                channel[frame] = 0.1
+            }
+        }
+
+        do {
+            let file = try AVAudioFile(
+                forWriting: url,
+                settings: format.settings
+            )
+            try file.write(from: buffer)
+            return url
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    private func muxTestAudio(
+        videoURL: URL,
+        audioURL: URL,
+        to outputURL: URL
+    ) async throws -> URL {
+        let videoAsset = AVURLAsset(url: videoURL)
+        let audioAsset = AVURLAsset(url: audioURL)
+        let composition = AVMutableComposition()
+        let videoDuration = try await videoAsset.load(.duration)
+        let audioDuration = try await audioAsset.load(.duration)
+        guard let sourceVideoTrack = try await videoAsset
+            .loadTracks(withMediaType: .video)
+            .first,
+              let sourceAudioTrack = try await audioAsset
+            .loadTracks(withMediaType: .audio)
+            .first,
+              let compositionVideoTrack = composition.addMutableTrack(
+                withMediaType: .video,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+              ),
+              let compositionAudioTrack = composition.addMutableTrack(
+                withMediaType: .audio,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+              ) else {
+            throw LivePhotoComposerError.videoWriteFailed("测试音视频合成轨道创建失败。")
+        }
+
+        try compositionVideoTrack.insertTimeRange(
+            CMTimeRange(start: .zero, duration: videoDuration),
+            of: sourceVideoTrack,
+            at: .zero
+        )
+        try compositionAudioTrack.insertTimeRange(
+            CMTimeRange(
+                start: .zero,
+                duration: CMTimeMinimum(videoDuration, audioDuration)
+            ),
+            of: sourceAudioTrack,
+            at: .zero
+        )
+        compositionVideoTrack.preferredTransform = try await sourceVideoTrack
+            .load(.preferredTransform)
+
+        guard let session = AVAssetExportSession(
+            asset: composition,
+            presetName: AVAssetExportPresetHighestQuality
+        ) else {
+            throw LivePhotoComposerError.videoWriteFailed("测试音视频导出会话创建失败。")
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+        session.outputURL = outputURL
+        session.outputFileType = .mov
+        session.shouldOptimizeForNetworkUse = false
+        await withCheckedContinuation { continuation in
+            session.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+        guard session.status == .completed else {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw LivePhotoComposerError.videoWriteFailed(
+                session.error?.localizedDescription ?? "测试音视频导出失败。"
+            )
+        }
+        return outputURL
+    }
+
     private func makeTestVideo() async throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("LivePhotoComposerTests-\(UUID().uuidString).mov")

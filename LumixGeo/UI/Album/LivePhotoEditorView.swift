@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
 /// - 底部缩略图时间轴支持拖动首尾黄色手柄裁剪（最长 3 秒），拖拽过程中画面实时定位；
 /// - 点击或拖动选中片段中间即可直接定位实况照片封面帧（主要照片）；
 /// - 超过 12 秒的长视频自动附带全片定位条，避免 3 秒窗口过窄难以操作；
+/// - 可选择是否静音，静音时配对视频不写入音频轨；
 /// - 生成后无缝切换为全尺寸系统 `PHLivePhotoView` 预览，支持保存与系统分享。
 struct LivePhotoEditorView: View {
     @Environment(\.dismiss) private var dismiss
@@ -28,6 +29,7 @@ struct LivePhotoEditorView: View {
     @State private var sourceURL: URL?
     @State private var sourceInfo: LivePhotoVideoInfo?
     @State private var selection: LivePhotoSelection?
+    @State private var isAudioMuted = false
 
     /// 长视频窗口视图起点与时间轴缩略图帧缓存。
     @State private var viewportStart: TimeInterval = 0
@@ -547,6 +549,16 @@ struct LivePhotoEditorView: View {
                     .opacity(isBusy ? 0.52 : 1)
             }
 
+            if !isLoadingSource,
+               sourceError == nil,
+               sourceInfo != nil,
+               selection != nil,
+               sourceURL != nil {
+                audioOptionBar
+                    .disabled(isBusy)
+                    .opacity(isBusy ? 0.52 : 1)
+            }
+
             primaryActionBar
         }
         .padding(.horizontal, 16)
@@ -708,6 +720,54 @@ struct LivePhotoEditorView: View {
         }
     }
 
+    private var audioOptionBar: some View {
+        HStack(spacing: 12) {
+            Image(systemName: isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isAudioMuted ? LivePhotoEditorLayout.trimYellow : .white)
+                .frame(width: 34, height: 34)
+                .background(
+                    isAudioMuted
+                        ? LivePhotoEditorLayout.trimYellow.opacity(0.16)
+                        : Color.white.opacity(0.08),
+                    in: Circle()
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("静音")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Text(isAudioMuted ? "导出时不包含音频" : "导出时保留源视频音频")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.52))
+            }
+
+            Spacer(minLength: 8)
+
+            Toggle(
+                "静音",
+                isOn: Binding(
+                    get: { isAudioMuted },
+                    set: { setAudioMuted($0) }
+                )
+            )
+            .labelsHidden()
+            .tint(LivePhotoEditorLayout.trimYellow)
+            .accessibilityLabel("导出静音")
+            .accessibilityHint("开启后导出的实况照片不包含音频轨")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            .white.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(.white.opacity(0.08), lineWidth: 0.5)
+        }
+    }
+
     @ViewBuilder
     private var primaryActionBar: some View {
         if isGenerating {
@@ -855,6 +915,7 @@ struct LivePhotoEditorView: View {
                 start: initialSelection.start,
                 end: initialSelection.end
             )
+            playback.setMuted(isAudioMuted)
             playback.playRange()
             isLoadingSource = false
             filmstripReloadToken &+= 1
@@ -963,6 +1024,15 @@ struct LivePhotoEditorView: View {
         generationStatus = ""
     }
 
+    private func setAudioMuted(_ muted: Bool) {
+        guard !isBusy, isAudioMuted != muted else {
+            return
+        }
+        isAudioMuted = muted
+        playback.setMuted(muted)
+        discardGeneratedResultIfNeeded()
+    }
+
     // MARK: - Generation & Save
 
     @MainActor
@@ -970,8 +1040,9 @@ struct LivePhotoEditorView: View {
         guard let sourceURL, let selection else {
             return
         }
+        let includeAudio = !isAudioMuted
         albumService.eventLog.log(
-            "点击生成实况照片：片段 \(timecode(selection.start))–\(timecode(selection.end))，封面 \(timecode(selection.cover))。",
+            "点击生成实况照片：片段 \(timecode(selection.start))–\(timecode(selection.end))，封面 \(timecode(selection.cover))，\(includeAudio ? "保留音频" : "静音")。",
             category: "实况"
         )
 
@@ -996,7 +1067,8 @@ struct LivePhotoEditorView: View {
             do {
                 let result = try await newComposer.prepare(
                     sourceURL: sourceURL,
-                    selection: snapshot
+                    selection: snapshot,
+                    includeAudio: includeAudio
                 ) { progress in
                     Task { @MainActor in
                         guard isGenerating else {
@@ -1784,6 +1856,10 @@ private final class LivePhotoPlaybackController: ObservableObject {
         currentTime = rangeStart
         player.replaceCurrentItem(with: AVPlayerItem(url: url))
         scrub(to: rangeStart, exact: true)
+    }
+
+    func setMuted(_ muted: Bool) {
+        player.isMuted = muted
     }
 
     func updateRange(
